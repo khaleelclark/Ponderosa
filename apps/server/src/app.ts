@@ -1994,7 +1994,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
     reconcile:reconcileRuntimeCommunicationProjections,
     capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     notify:()=>coordinationV3Scheduler.notify()});
-  registerAgentBranchesActions(app,{store,branches,tasks:assistantTasks,coordinationV3,outputApps,sources:branchSources,
+  registerAgentBranchesActions(app,{store,branches,tasks:assistantTasks,coordinationV3,outputApps,sources:branchSources,createChat:application.createChat,
+    residentCreated:projectId=>appendWorkspace({type:'project_changed',projectId,action:'updated'}),
     capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     engineAvailable:id=>engines.has(id)&&providerEnabled(id),notify:()=>coordinationV3Scheduler.notify()});
   registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,assistantTasks,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,

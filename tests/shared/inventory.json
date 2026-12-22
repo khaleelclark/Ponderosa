@@ -2114,6 +2114,13 @@
       "requirements": "Node24, built DEV workspaces; owned inert provider, no provider account"
     },
     {
+      "path": "tests/branches/assistant-alder-management.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built native workspaces, inert provider fixture; no provider account"
+    },
+    {
       "path": "tests/branches/assistant-branches.test.mjs",
       "feature": "branches",
       "lane": "server",

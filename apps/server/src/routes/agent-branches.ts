@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { CapabilityPolicyStore, stableJson, validateBranchBindings, validateBranchDefinition,
   type AgentStore, type AssistantTaskStore, type BranchStore, type CoordinationV3Store } from '@ponderosa/agents';
 import { BranchValidationError, CAPABILITY_IDS, PONDEROSA_BRANCHES_TOOL, type BranchDto,
-  branchPagePath, branchExecutionPath, type BranchExecutionDto, type DeployBranchRequest } from '@ponderosa/core';
+  branchPagePath, branchExecutionPath, ownedChatPath, projectAgentPath, type BranchExecutionDto, type DeployBranchRequest } from '@ponderosa/core';
 import type { FastifyInstance } from 'fastify';
 import type { ActiveRun, AgentMessageCapability } from '../app-contracts.js';
 import { assertBranchEditable, validateLocalBranchDeployment } from '../branch-deployment-validation.js';
@@ -11,10 +11,12 @@ import type { BranchTriggerSourceService } from '../branch-trigger-service.js';
 import { exactObjectFields, validatedObject } from '../object-validation.js';
 import type { OutputAgentApps } from '../output-agent-apps.js';
 import { activeChatResourceOwner } from '../branch-resource-owner.js';
+import type { ChatCreator } from './projects.js';
 import { reviewedAssistantBranch, testAssistantBranch } from '../assistant-branch-draft.js';
 
 interface Context {
   store: AgentStore;
+  createChat: ChatCreator;
   branches: BranchStore;
   tasks: AssistantTaskStore;
   coordinationV3: CoordinationV3Store;
@@ -24,17 +26,23 @@ interface Context {
   activeRuns: ReadonlyMap<string, ActiveRun>;
   ownsRun(capability: AgentMessageCapability, run: ActiveRun | undefined): boolean;
   engineAvailable(id: string): boolean;
+  residentCreated?(projectId: string): void;
   notify(): void;
 }
 
 const fields = {
   list: ['search', 'cursor'],
   inspect: ['branchId', 'versionId', 'bindingRevisionId'],
+  list_chats: ['branchId', 'cursor'],
+  create_chat: ['branchId', 'versionId', 'bindingRevisionId', 'label', 'engine', 'idempotencyKey'],
+  list_residents: ['branchId', 'chatId', 'cursor'],
+  create_resident: ['branchId', 'versionId', 'bindingRevisionId', 'chatId', 'name', 'engine', 'instructions', 'idempotencyKey'],
+  stage: ['branchId', 'versionId', 'bindingRevisionId', 'idempotencyKey'],
   execution: ['branchId', 'executionId', 'cursor'],
   create: ['name', 'idempotencyKey'],
-  validate: ['branchId', 'versionId', 'definition', 'bindings', 'configureTrigger'],
-  save: ['branchId', 'versionId', 'definition', 'bindings', 'configureTrigger', 'idempotencyKey', 'draftRevision'],
-  publish: ['branchId', 'versionId', 'draftRevision', 'idempotencyKey'],
+  validate: ['branchId', 'versionId', 'bindingRevisionId', 'draftRevision', 'definition', 'bindings', 'configureTrigger'],
+  save: ['branchId', 'versionId', 'bindingRevisionId', 'definition', 'bindings', 'configureTrigger', 'idempotencyKey', 'draftRevision'],
+  publish: ['branchId', 'versionId', 'bindingRevisionId', 'draftRevision', 'idempotencyKey'],
   test: ['branchId', 'versionId', 'bindingRevisionId', 'input', 'idempotencyKey', 'taskId'],
   review_enable: ['branchId', 'versionId', 'bindingRevisionId'],
   start: ['branchId', 'versionId', 'bindingRevisionId', 'input', 'idempotencyKey', 'taskId'],
@@ -45,6 +53,8 @@ type Receipt = {
   versionId: string;
   bindingRevisionId: string;
   executionId?: string;
+  chatId?: string;
+  agentId?: string;
   state?: BranchExecutionDto['state'];
   watchId?: string;
   draftRevision?: number;
@@ -76,12 +86,17 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
   app.post('/api/agent-branches', { bodyLimit: 1024 * 1024 }, async (request, reply) => {
     try {
       const token = request.headers.authorization?.replace(/^Bearer\s+/i, '');
-      const cap = token ? context.capabilities.get(token) : undefined;
-      const run = cap && context.activeRuns.get(cap.agentId);
-      if (!cap || cap.inputVerificationPending || !context.ownsRun(cap, run) ||
-          run?.messageCapability !== token || !activeChatResourceOwner(store, 'agent', cap.agentId)) {
-        throw failure('Invalid or expired Branches Run capability', 401);
+      const runCapability = token ? context.capabilities.get(token) : undefined;
+      function assertLive() {
+        const cap = token ? context.capabilities.get(token) : undefined;
+        const active = cap && context.activeRuns.get(cap.agentId);
+        if (!cap || cap !== runCapability || cap.inputVerificationPending || !context.ownsRun(cap, active) ||
+          active?.messageCapability !== token || !activeChatResourceOwner(store, 'agent', cap.agentId)) {
+          throw failure('Invalid or expired Branches Run capability', 401);
+        }
+        return cap;
       }
+      const cap = assertLive();
       const speaker = context.outputApps.status().app;
       if (speaker?.agentId !== cap.agentId || !cap.availableToolNames.includes(PONDEROSA_BRANCHES_TOOL.name)) {
         throw failure('Branches tool unavailable for this Run', 403);
@@ -90,13 +105,22 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
       const operation = text(body, 'operation') as Operation;
       if (!Object.hasOwn(fields, operation)) throw failure('Unknown Branches operation', 400);
       exactObjectFields(body, ['operation', 'steeringInjectionId', ...fields[operation]], 'Branches action');
-      const read = operation === 'list' || operation === 'inspect' || operation === 'execution';
-      const required = read ? [CAPABILITY_IDS.workspaceRead] : [CAPABILITY_IDS.workspaceRead, CAPABILITY_IDS.workspaceStartWork];
+      const read = ['list', 'inspect', 'execution', 'list_chats', 'list_residents'].includes(operation);
+      const required: string[] = [CAPABILITY_IDS.workspaceRead];
+      if (!read) required.push(CAPABILITY_IDS.workspaceStartWork);
+      if (operation === 'create_chat') required.push(CAPABILITY_IDS.workspaceCreateChat);
+      if (operation === 'create_resident') required.push(CAPABILITY_IDS.managedAgentCreate);
       const sourcePolicy = policies.resolveForAgent(cap.agentId, cap.runId).restrictedCapabilityIds;
-      const productPolicy = policies.resolveForProduct('branches').restrictedCapabilityIds;
-      if (required.some(id => sourcePolicy.includes(id) || productPolicy.includes(id))) {
-        throw failure('Human workspace settings restrict Branches access', 403);
+      function assertSourceAccess() {
+        const restrictions = [
+          ...policies.resolveForAgent(cap.agentId, cap.runId).restrictedCapabilityIds,
+          ...policies.resolveForProduct('branches').restrictedCapabilityIds,
+        ];
+        if (required.some(id => restrictions.includes(id))) {
+          throw failure('Human workspace settings restrict Branches access', 403);
+        }
       }
+      assertSourceAccess();
       const authorization = { runId: cap.v3SchedulerRunId, agentId: cap.agentId, fencingToken: cap.v3FencingToken };
       const injection = body.steeringInjectionId === undefined ? null : text(body, 'steeringInjectionId');
       coordinationV3.requireCurrentPromptInjection(authorization, injection);
@@ -113,6 +137,13 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
         return branches.getBranch(id)!;
       }
       function validateDefinitionAccess(input: DeployBranchRequest): void {
+        for (const id of Object.values(input.bindings.agents)) {
+          const owner = activeChatResourceOwner(store, 'agent', id);
+          if (owner && owner.branchId === input.branchId && owner.executionId === null &&
+            required.some(capability => policies.resolveForAgent(id).restrictedCapabilityIds.includes(capability))) {
+            throw failure('Bound resident is restricted', 403);
+          }
+        }
         const denied = [...sourcePolicy, ...policies.resolveForBranch(input.branchId!).restrictedCapabilityIds];
         if (input.definition.steps.some(step => step.kind === 'script') &&
             (denied.includes(CAPABILITY_IDS.scripts) || denied.includes(CAPABILITY_IDS.filesystemWrite))) {
@@ -138,6 +169,41 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
 
       const branchId = operation === 'create' ? undefined : text(body, 'branchId');
       const branch = branchId === undefined ? undefined : requireBranch(branchId);
+      function requireChat(id: string, capabilities: readonly string[] = required) {
+        const owner = activeChatResourceOwner(store, 'chat', id);
+        if (!owner || owner.branchId !== branchId || owner.executionId !== null ||
+            capabilities.some(capability => policies.resolveForChat(id).restrictedCapabilityIds.includes(capability))) {
+          throw failure('Persistent Chat unavailable or restricted in this workflow', 404);
+        }
+        return store.getConversation(id)!;
+      }
+      function residentAllowed(id: string, chatId?: string) {
+        const owner = activeChatResourceOwner(store, 'agent', id);
+        return Boolean(owner && owner.branchId === branchId && owner.executionId === null &&
+          (!chatId || store.getAgent(id)?.conversationId === chatId) &&
+          !required.some(capability => policies.resolveForAgent(id).restrictedCapabilityIds.includes(capability)));
+      }
+      if (operation === 'list_chats' || operation === 'list_residents') {
+        const cursor = body.cursor === undefined ? '' : text(body, 'cursor');
+        const chat = operation === 'list_residents' ? requireChat(text(body, 'chatId')) : undefined;
+        const rows = (chat
+          ? store.sqlite.prepare('SELECT id FROM agents WHERE conversation_id=? AND id>? ORDER BY id LIMIT 51').all(chat.id, cursor)
+          : store.sqlite.prepare('SELECT id FROM conversations WHERE branch_id=? AND branch_execution_id IS NULL AND id>? ORDER BY id LIMIT 51').all(branchId!, cursor)
+        ) as {id:string}[];
+        const items = rows.slice(0, 50).flatMap<{id:string; name:string; href:string; chatId?:string; engine?:string; projectId?:string}>(({id}) => {
+          if (chat) {
+            if (!residentAllowed(id, chat.id)) return [];
+            const agent = store.getAgent(id)!;
+            return [{id, name:agent.title, engine:agent.activeEngine, chatId:chat.id,
+              href:ownedChatPath(chat, projectAgentPath(chat.projectId,id))}];
+          }
+          const owner = activeChatResourceOwner(store, 'chat', id);
+          if (!owner || policies.resolveForChat(id).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead)) return [];
+          const item = store.getConversation(id)!;
+          return [{id, name:item.title, projectId:item.projectId, href:ownedChatPath(item)}];
+        });
+        return {items, nextCursor: rows.length > 50 ? rows[49]!.id : undefined};
+      }
       if (operation === 'inspect') {
         const versionId = body.versionId === undefined ? branch!.versionId : text(body, 'versionId');
         const version = versionId ? branches.version(branch!.id, versionId) : undefined;
@@ -202,12 +268,16 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
         throw failure('The Assistant carrier workflow is operator-managed', 403);
       }
       const savedDraft=branchId===undefined?undefined:branches.assistantDraft(branchId);
-      const pins=()=>({branchId:branch!.id,versionId:text(body,'versionId'),bindingRevisionId:text(body,'bindingRevisionId')});
+      const pins=()=>({branchId:branch!.id,versionId:text(body,'versionId',200,true),bindingRevisionId:text(body,'bindingRevisionId',200,true)});
       if(operation==='review_enable'){
         const {review}=reviewedAssistantBranch(context,pins(),speaker.agentId,cap.runId);
         return {review,href:branchLink(branch!.id),enableRequiresOperator:true};
       }
       function deployment(key: string): DeployBranchRequest {
+        if (body.bindingRevisionId !== undefined && branch!.bindingRevisionId !== text(body,'bindingRevisionId',200,true))
+          throw failure('Workflow binding changed; inspect before changing the draft', 409);
+        if (operation === 'validate' && body.draftRevision !== undefined && body.draftRevision !== savedDraft?.revision)
+          throw failure('Draft revision changed; inspect before validating', 409);
         const publish=operation==='publish';
         if(publish&&(!savedDraft||!savedDraft.definition||!savedDraft.bindings))throw failure('Save the draft before publishing',409);
         const definition = validateBranchDefinition(publish&&savedDraft?savedDraft.definition:body.definition);
@@ -251,17 +321,96 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
       const actionId = 'assistant-branches:' + hash([cap.agentId, action, key]);
       const { steeringInjectionId: _injection, idempotencyKey: _key, ...command } = body;
       const fingerprint = hash(command);
+      function exactEditableBranch() {
+        assertLive();
+        assertSourceAccess();
+        if (context.outputApps.status().app?.agentId !== cap.agentId) throw failure('Assistant changed', 403);
+        coordinationV3.requireCurrentPromptInjection(authorization, injection);
+        const current = requireBranch(branchId!);
+        const expected = pins();
+        assertBranchEditable(store, current.id);
+        if (current.versionId !== expected.versionId || current.bindingRevisionId !== expected.bindingRevisionId) {
+          throw failure('Workflow version or binding changed; inspect before changing resources', 409);
+        }
+        return current;
+      }
+      function priorReceipt() {
+        const prior = receipts.get(actionId) as { hash:string; result:string } | undefined;
+        if (!prior) return undefined;
+        if (prior.hash !== fingerprint) throw failure('Branches action idempotency conflict', 409);
+        return JSON.parse(prior.result) as Receipt;
+      }
+      function record(receipt: Receipt) {
+        insertReceipt.run(actionId, cap.agentId, cap.runId, action, key, fingerprint, JSON.stringify(receipt), new Date().toISOString());
+      }
+      function resourceResult(receipt: Receipt, replayed: boolean) {
+        const chat = requireChat(receipt.chatId!, [CAPABILITY_IDS.workspaceRead]);
+        if (receipt.agentId && !residentAllowed(receipt.agentId, chat.id)) throw failure('Resident unavailable or restricted', 404);
+        return {...receipt, projectId:chat.projectId, actionId, replayed,
+          href:ownedChatPath(chat, receipt.agentId ? projectAgentPath(chat.projectId, receipt.agentId) : undefined)};
+      }
+      if (operation === 'create_chat') {
+        const prior = priorReceipt();
+        const current = prior ? branch! : exactEditableBranch();
+        if (prior) requireChat(prior.chatId!, [CAPABILITY_IDS.workspaceRead]);
+        const engine = text(body, 'engine');
+        if (!context.engineAvailable(engine)) throw failure('Selected provider is unavailable', 409);
+        const chat = await context.createChat({label:text(body,'label',240),defaultEngine:engine},
+          'branch-chat-' + hash(actionId), {branchId:current.id}, undefined, id => {
+            exactEditableBranch();
+            record({...branchReceipt(current), chatId:id});
+          });
+        assertLive();
+        assertSourceAccess();
+        if (context.outputApps.status().app?.agentId !== cap.agentId) throw failure('Assistant changed', 403);
+        coordinationV3.requireCurrentPromptInjection(authorization, injection);
+        requireBranch(current.id);
+        const receipt = priorReceipt();
+        if (receipt?.chatId !== chat.id) throw failure('Chat creation receipt could not be reconciled', 409);
+        return resourceResult(receipt, Boolean(prior));
+      }
+      if (operation === 'create_resident') {
+        const chat = requireChat(text(body, 'chatId'));
+        const prior = priorReceipt();
+        const engine = text(body, 'engine');
+        const title = text(body, 'name', 240);
+        const role = body.instructions === undefined ? undefined : text(body, 'instructions', 8000, true);
+        const input = {title,engine,role,conversationId:chat.id,idempotencyKey:actionId};
+        if (prior) {
+          // Finish any catalog filesystem receipt before projecting the recorded resident.
+          if (store.findAgentCreation(chat.projectId,actionId)?.id !== prior.agentId) {
+            throw failure('Resident unavailable or restricted', 404);
+          }
+          const result = resourceResult(prior, true);
+          store.createAgent(chat.projectId,input);
+          return result;
+        }
+        const current = exactEditableBranch();
+        if (!context.engineAvailable(engine)) throw failure('Selected provider is unavailable', 409);
+        const agent = store.createAgent(chat.projectId,input,
+          {agentId:cap.agentId,executionId:cap.runId,idempotencyKey:key,prompt:role??''},
+          undefined, undefined, id => {
+            const creation = store.beginAgentCreationOperation({projectId:chat.projectId,
+              actorScope:'agent:'+cap.agentId+':branch',kind:'managed',idempotencyKey:actionId,payloadHash:fingerprint});
+            store.addAgentCreationOperationMember(creation.operation.id,id,0);
+            store.updateAgentCreationOperation(creation.operation.id,{status:'completed',result:{agentId:id}});
+            record({...branchReceipt(current),chatId:chat.id,agentId:id});
+          });
+        const receipt = priorReceipt();
+        if (receipt?.agentId !== agent.id) throw failure('Resident creation receipt could not be reconciled', 409);
+        context.residentCreated?.(chat.projectId);
+        context.notify();
+        return resourceResult(receipt, false);
+      }
       const publishes=operation==='publish'||operation==='save'&&!savedDraft;
       const priorTrigger = publishes ? branches.trigger(branch!.id) : undefined;
       // Use the Branch unit so its checkpoint publishes only after the receipt commits.
       const committed = branches.unitTransaction((): { receipt: Receipt; replayed: boolean } => {
         coordinationV3.requireCurrentPromptInjection(authorization, injection);
-        const prior = receipts.get(actionId) as { hash: string; result: string } | undefined;
+        const prior = priorReceipt();
         if (prior) {
-          if (prior.hash !== fingerprint) throw failure('Branches action idempotency conflict', 409);
-          const receipt = JSON.parse(prior.result) as Receipt;
-          requireBranch(receipt.branchId);
-          return { receipt, replayed: true };
+          requireBranch(prior.branchId);
+          return { receipt: prior, replayed: true };
         }
 
         if((operation==='save'&&savedDraft||operation==='publish'||operation==='test')&&
@@ -270,6 +419,9 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
         let receipt: Receipt;
         if (operation === 'create') {
           receipt = branchReceipt(branches.create(text(body, 'name', 240), actionId, cap.agentId));
+        } else if (operation === 'stage') {
+          const current = exactEditableBranch();
+          receipt = branchReceipt(branches.stageAssistantDraft(current.id,current.versionId,current.bindingRevisionId,cap.agentId));
         } else if (operation === 'save' && savedDraft) {
           const input=deployment(actionId);
           assertBranchEditable(store,branch!.id);
@@ -310,7 +462,7 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
           receipt = { ...branchReceipt(branch!), executionId: execution.id, state: execution.state,
             watchId: watch.id };
         }
-        insertReceipt.run(actionId, cap.agentId, cap.runId, action, key, fingerprint, JSON.stringify(receipt), new Date().toISOString());
+        record(receipt);
         return { receipt, replayed: false };
       }).immediate();
 

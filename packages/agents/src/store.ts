@@ -1724,6 +1724,7 @@ export class AgentStore extends AgentEventSessionFacade {
     origin?: AgentSpawnOrigin,
     predeterminedId?: string,
     resolvedPresetSnapshot?: AgentDto["presetSnapshot"] | null,
+    onFreshAgentCommit?: (agentId: string) => void,
   ): AgentDto {
     return this.agentCatalog.createAgent(
       projectId,
@@ -1731,6 +1732,7 @@ export class AgentStore extends AgentEventSessionFacade {
       origin,
       predeterminedId,
       resolvedPresetSnapshot,
+      onFreshAgentCommit,
     );
   }
 
