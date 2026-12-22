@@ -1,0 +1,18 @@
+# Documentation verification
+
+Product baseline [PR #125](https://github.com/khaleelclark/Ponderosa/pull/125) at `4a9ac9334dfef3ea8036f80de1a57918a73167f1`. The checks below used Linux x64, Node 24.16.0, pnpm 11.10.0 and owned disposable data. Controlled providers exercise the application and its storage without a subscription account.
+
+| Procedure | Observed result | Evidence path |
+| --- | --- | --- |
+| Source setup | Frozen dependency install, build, workspace typechecks and test discovery passed. The three packaging argument, CI pin and Debian dependency test files passed all 18 checks with dependencies installed. | Root package scripts, [test runner](../tests/shared/run-tests.mjs), [packaging arguments](../tests/installation-release/cli-arguments.test.mjs) |
+| Create a Chat with a folder, attach files, archive and restore | Scoped folder validation, opening-message retry and archive protections passed. | [Chat creation tests](../tests/chats/creation.test.mjs) |
+| Delegate and review work, respond to Decisions | Managed Agents, Join conditions, Decision continuation and prompt authority checks passed. | [Delegation tests](../tests/agents/delegation.test.mjs), [Decision tests](../tests/chats/decision-questions.test.mjs), [prompt fences](../tests/chats/prompt-fences.test.mjs) |
+| Enable Assistant, inspect Chat work and authorize deletion | Controlled tests passed for provider setup, provisioning, naming, scoped access, Decision-bound deletion and restart. | [Assistant workspace tests](../tests/branches/assistant-workspace.test.mjs) |
+| Run a Branch or pause and resume a schedule | Reviewed Run once and elapsed one-time schedule protections passed. | [Branches API tests](../tests/branches/api.test.mjs) |
+| Computer Use, memory and notifications | The selected controlled session, memory configuration and notice reconciliation tests passed. The real Chroma case was skipped. | [Computer Use sessions](../tests/computer-use/session.test.mjs), [Memory config](../tests/memory/startup-config.test.mjs), [Notification reconciliation](../tests/agents/notification-reconciliation.test.mjs) |
+| Open a Chat, find an Agent, save settings | On a disposable Chromium instance, the Chat composer, Agents view and Agent action menu opened. Global Agent Instructions saved, showed confirmation and persisted after reload. | [Browser fixture](../tests/branches/ui-qualification.mjs) |
+| Discover bundled skills | The two packages passed the Agent Skills reference validator. A controlled provider test passed with just the shared skill visible to a worker and both skills visible to the Assistant. Existing inert Codex and Claude tests still passed active, queued and restarted Assistant work after an instructions change. | [Agent Skills specification](https://agentskills.io/specification), [Assistant workspace tests](../tests/branches/assistant-workspace.test.mjs) |
+
+Two extended browser checks failed on the baseline. The [Settings feedback check](../tests/workspace-navigation/settings-feedback-qualification.mjs) timed out waiting for a delayed save response. The [navigation check](../tests/workspace-navigation/core-navigation-startup-qualification.mjs) observed the desktop search value in the mobile drawer after resizing. These results leave the affected sequences unverified.
+
+Live Codex and Claude accounts, populated-state upgrades, native Computer Use, installed-package behavior on macOS and Windows, and physical mobile remain unverified for this documentation baseline. See [maintenance](documentation-maintenance.md) for the scope and evidence to record when rechecking.

@@ -24,5 +24,6 @@ Give each rule one primary home and link to it from other layers. Retain dated d
 ## Release version matching
 
 - Build native installers from a clean checkout and use the installed `build-manifest.json` version and commit as the provenance for bundled material. Verify the installation using the existing release qualification entrypoints and record the tested package identity. See [current qualification](current-qualification.md).
-- Keep each operational skill self-contained as a `SKILL.md` and local references. Ship those files with the installation that supplies the capabilities. Keep any separately published guide labeled for its intended release.
+- Keep each operational skill self-contained as a `SKILL.md` and local references. The native bundle places both under `skills/` beside `build-manifest.json`. Check that all skill files survive packaging. The Engine points Agents at the local entrypoints when preparing a turn. It offers the Assistant entrypoint where the Assistant task tool is available, and the Agent reads references as needed. This uses the files in the running installation and requires no provider profile changes.
+- Keep any separately published guide labeled for its intended release. Include the exact build and scope when recording the outcome of an upgrade exercise.
 - Mark tests unavailable on the current host as unverified. A source check or fixture pass applies only to its tested scope.

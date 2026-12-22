@@ -78,6 +78,11 @@ pass("identity", `${manifest.version} ${manifest.commit} ${manifest.channel} ${p
 pass("node", `${process.version} modules=${process.versions.modules} napi=${process.versions.napi}`);
 verifyFirstPartyNotices(installRoot);
 pass("first-party-notices", "Ponderosa LICENSE and CREDITS.md match the approved release wording exactly");
+for (const name of ["ponderosa", "ponderosa-assistant"]) {
+  const entrypoint = path.join(installRoot, "skills", name, "SKILL.md");
+  assert(statSync(entrypoint).size > 0, `Installed operational skill is empty: ${name}`);
+}
+pass("operational-skills", "Both built-in skill entrypoints ship with this Engine build");
 assert(sha256(path.join(installRoot, "runtime", "LICENSE")) === manifest.nodeSource?.licenseSha256,
   "Official Node license text is missing or differs from its distribution identity.");
 for (const filename of [

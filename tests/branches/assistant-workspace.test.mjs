@@ -9,6 +9,7 @@ import {withFixture,until} from '../shared/fixture.mjs';
 import {inertCodex} from '../shared/inert-codex.mjs';
 import {inertClaudeHandoff} from '../shared/inert-claude-handoff.mjs';
 import {createServer as createTcpServer} from 'node:net';
+import {fileURLToPath} from 'node:url';
 
 async function assistant(f){return f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;}
 async function run(f,store,agent,work){
@@ -22,6 +23,24 @@ async function run(f,store,agent,work){
 }
 async function restrict(f,path,ids){const current=f.ok(await f.api('GET',path));return f.ok(await f.api('PUT',path,{revision:current.policy.revision,restrictedCapabilityIds:ids}));}
 const options={timeout:60000};
+
+test('shared and Assistant skill discovery follows the active tool grant', options, t => {
+  let store;
+  const skillPath = name => JSON.stringify(fileURLToPath(new URL(`../../skills/${name}/SKILL.md`, import.meta.url)));
+  return withFixture(t, async f => {
+    const app = await assistant(f);
+    const chat = await f.createChat('Operational skill discovery fixture');
+    const worker = await f.createIdleAgent(chat, 'Reader');
+    await run(f, store, worker, () => {});
+    await run(f, store, app, () => {});
+    const workerPrompt = f.turns.find(turn => turn.agentId === worker.id).input.prompt;
+    const assistantPrompt = f.turns.find(turn => turn.agentId === app.agentId).input.prompt;
+    assert.ok(workerPrompt.includes(skillPath('ponderosa')));
+    assert.ok(!workerPrompt.includes(skillPath('ponderosa-assistant')));
+    assert.ok(assistantPrompt.includes(skillPath('ponderosa')));
+    assert.ok(assistantPrompt.includes(skillPath('ponderosa-assistant')));
+  }, {storeFactory: directory => store = new AgentStore(directory)});
+});
 
 test('Assistant Chat status uses native health and returns only scoped pending Decisions',options,t=>{
  let store;

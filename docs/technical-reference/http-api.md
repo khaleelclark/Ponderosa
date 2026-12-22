@@ -1,0 +1,34 @@
+# HTTP API and event streams
+
+These routes describe the client/server surface at the [reference baseline](README.md). The Fastify handlers, shared DTOs and web client are the contract for method, payload and response details. Learn the scope and version expectations before integrating another client. [Application registration](../../apps/server/src/routes/application-routes.ts) · [Shared DTOs](../../packages/core/src/dto) · [Web client](../../apps/web/src/api/real.ts)
+
+## Operator routes
+
+| Operation | Method and path | Source |
+| --- | --- | --- |
+| Process and readiness checks | `GET /api/health`, `GET /api/ready` | [Health](../../apps/server/src/routes/health.ts) · [Readiness](../../apps/server/src/routes/server-control.ts) |
+| Create Chat, read a Chat, enumerate Team | `POST /api/chats`, `GET /api/conversations/:id`, `GET /api/projects/:id/team-directory` | [Chat creation](../../apps/server/src/routes/projects.ts) · [Chat and directory](../../apps/server/src/routes/conversations.ts) |
+| Send Chat or Direct Message | `POST /api/conversations/:id/messages`, `POST /api/conversations/:id/direct-messages` | [Deliveries](../../apps/server/src/routes/conversation-deliveries.ts) |
+| Inspect work and stop an Agent Run | `GET /api/projects/:id/agent-work`, `POST /api/agents/:id/cancel` | [Work read model](../../apps/server/src/routes/agent-work.ts) · [Run controls](../../apps/server/src/routes/provider-commands.ts) |
+| List Decisions, inspect the action and respond | `GET /api/decisions`, `GET /api/decisions/:id/action`, `POST /api/decisions/:id/respond` | [Decision routes](../../apps/server/src/routes/application-routes.ts) |
+| List working-folder files | `GET /api/conversations/:id/files`, `GET /api/agents/:id/workspace` | [Working-file routes](../../apps/server/src/routes/workspace-files.ts) |
+| Workspace preferences and access | `GET/PATCH /api/workspace/preferences`, `GET/PUT /api/workspace/capabilities` | [Preferences](../../apps/server/src/routes/workspace-preferences.ts) · [Capabilities](../../apps/server/src/routes/capabilities.ts) |
+| Inbox and notification projections | `GET /api/inbox`, `GET /api/notifications`, `POST /api/notifications/projection`, `POST /api/notifications/read-visible` | [Inbox](../../apps/server/src/routes/search.ts) · [Notifications](../../apps/server/src/routes/notifications.ts) |
+| Preview/deploy workflow and accept an execution | `POST /api/branches/preview`, `POST /api/branches/deploy`, `POST /api/branches/:id/executions` | [Workflow routes](../../apps/server/src/routes/branches.ts) |
+| Inspect, intervene in or cancel an execution | `GET /api/branch-executions/:id`, `POST /api/branch-executions/:id/intervene`, `POST /api/branch-executions/:id/cancel` | [Execution routes](../../apps/server/src/routes/branches.ts) |
+| Assistant and task panel | `GET /api/branches/assistant`, `GET/POST /api/branches/assistant/tasks` | [Assistant status](../../apps/server/src/routes/branches.ts) · [Tasks](../../apps/server/src/routes/assistant-tasks.ts) |
+| Saved browser metadata and Computer Use status | `GET /api/saved-browser`, `GET /api/computer-use` | [Browser routes](../../apps/server/src/routes/browsers.ts) · [Computer Use](../../apps/server/src/routes/computer-use.ts) |
+
+Shared Engine endpoints use `/api/` for Core and `/api/branches/engine/` for Branches. The server rewrites the latter to shared routes with a Branches scope marker. Branch-native routes in the table keep their own paths. The server verifies canonical ownership for both collection and direct-resource access. A Chat's visibility and a valid ID are separate from authority to read or mutate the resource. Legacy `POST /api/projects` returns 410 and points callers to Chat creation. [Product routing](../../apps/server/src/product-scope.ts) · [Chat and Project routes](../../apps/server/src/routes/projects.ts)
+
+The listener defaults to loopback. Host and browser Origin checks apply at the server. The operator controls network access, including any authenticated ingress used for remote access. Operator routes reject Agent capabilities. Admission can return 429 or 503 with `Retry-After`. Stop has its own rate class and can use the reserved concurrency slot when limits are configured and the in-flight limit exceeds one. Agent Stop requires both `targetRunId` and an `idempotencyKey`. A 504 may leave the operation in progress. For a mutation with a documented recovery key, preserve that key and resolve the existing attempt before starting another. [Deployment](../../deploy/README.md) · [Admission hooks](../../apps/server/src/server-request-hooks.ts) · [Capability scoping](capabilities.md)
+
+## Provider tool bridge
+
+The same daemon hosts Agent-only transport routes such as `POST /api/agent-messages`, `/api/agent-coordinate`, `/api/agent-request-updates`, `/api/agent-decisions` and `/api/agent-browser`. The host maps a provider tool call to its route, may add dispatch metadata and validates the active capability. Tool arguments are documented in the [generated catalog](tool-parameters.md). Check the route handler for the transport body and additional validation. The operator path for answering a Decision, for example, is distinct from the provider path for issuing one. [Route classification](../../apps/server/src/agent-tool-route-classification.ts) · [Dynamic tool handler](../../apps/server/src/routes/provider-dynamic-tool-handler.ts)
+
+## SSE
+
+Use `GET /api/workspace/stream` for workspace invalidations and `GET /api/agents/:id/stream` for Agent event updates. Each has its own monotonically increasing cursor within its stream. Reconnect with the last processed ID in `Last-Event-ID` or `?lastEventId=`. The workspace stream emits `workspace_status`, `workspace_cursor`, `message` and heartbeat events. The Agent stream emits `agent_status`, `message` and heartbeat events. Product filtering can advance a workspace cursor past events the client cannot receive. Use the emitted cursor and refetch the relevant resource on a reset or requested snapshot. [Stream handlers](../../apps/server/src/routes/streams.ts) · [SSE writer](../../apps/server/src/sse.ts)
+
+Replay and live queues are bounded. Current replay limits include 5,000 events, 8 MiB total, a 1 MiB event-size ceiling and a two-second preparation budget. A stale or invalid replay window requests a snapshot or reset. Sustained backpressure can close the connection. Heartbeats are sent every five seconds. `GET /api/streams/probe` uses stream admission without allocating another subscriber, so clients can handle admission failures that EventSource cannot inspect directly. The web client handles reconnection and refresh through its own stream and query paths. [Stream handlers](../../apps/server/src/routes/streams.ts) · [Web subscriptions](../../apps/web/src/api/real.ts)
