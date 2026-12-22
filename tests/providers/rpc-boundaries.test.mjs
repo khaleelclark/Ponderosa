@@ -305,27 +305,40 @@ test('Claude native partial text streams once, reconciles completion and preserv
   const { claudeStreamEventMapper } = await import('../../packages/engines/dist/claude-stream-events.js');
   const map = claudeStreamEventMapper();
   const wrap = event => ({ type: 'stream_event', session_id: 'session', parent_tool_use_id: null, event });
+  const preview = (kind, text) => ({
+    type: 'response_text', providerTurnId: 'message-1', itemId: '0', phase: 'unknown', kind, text,
+  });
+  const start = text => wrap({ type: 'content_block_start', index: 0, content_block: { type: 'text', text } });
   map({ type: 'system', subtype: 'init', session_id: 'session' });
   map(wrap({ type: 'message_start', message: { id: 'message-1' } }));
-  assert.deepEqual(map(wrap({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })), []);
-  assert.deepEqual(map(wrap({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello ' } })), [{ type: 'text', delta: 'Hello ' }]);
+  assert.deepEqual(map(start('')), [preview('start', '')]);
+  assert.deepEqual(map(start('duplicate')), []);
+  assert.deepEqual(map(wrap({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello ' } })), [preview('delta', 'Hello '), { type: 'text', delta: 'Hello ' }]);
   assert.deepEqual(map({ ...wrap({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'foreign' } }), session_id: 'foreign' }), []);
   assert.deepEqual(map({ ...wrap({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'child' } }), parent_tool_use_id: 'child-tool' }), []);
   const complete = content => ({ type: 'assistant', session_id: 'session', parent_tool_use_id: null, message: { id: 'message-1', content } });
-  const [text, command] = map(complete([{ type: 'text', text: 'Hello world' }, { type: 'tool_use', id: 'native-call', name: 'Bash', input: { command: 'echo fixture' } }]));
+  const events = map(complete([{ type: 'text', text: 'Hello world' }, { type: 'tool_use', id: 'native-call', name: 'Bash', input: { command: 'echo fixture' } }]));
+  const command = events.at(-1);
   assert.ok(command.providerTurnId);
-  assert.deepEqual([text, command], [
+  assert.deepEqual(events, [
+    preview('complete', 'Hello world'),
     { type: 'text', delta: 'world' },
     { type: 'command', command: 'echo fixture', cwd: '', callId: 'native-call', providerTurnId: command.providerTurnId },
   ]);
   map(wrap({ type: 'message_start', message: { id: 'message-1' } }));
-  map(wrap({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Provisional' } }));
+  assert.deepEqual(map(start('Provisional')), [
+    preview('start', ''), preview('delta', 'Provisional'), { type: 'text', delta: 'Provisional' },
+  ]);
   assert.deepEqual(map(complete([{ type: 'text', text: 'Corrected' }])),
-    [{ type: 'text', delta: '\n[Claude corrected provisional streamed text; complete text follows]\nCorrected' }]);
+    [preview('complete', 'Corrected'), { type: 'text', delta: '\n[Claude corrected provisional streamed text; complete text follows]\nCorrected' }]);
   map(wrap({ type: 'message_start', message: { id: 'message-1' } }));
-  map(wrap({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Old' } }));
+  assert.deepEqual(map(start('Old')), [
+    preview('start', ''), preview('delta', 'Old'), { type: 'text', delta: 'Old' },
+  ]);
   map({ type: 'result', subtype: 'success', is_error: false });
-  assert.deepEqual(map(complete([{ type: 'text', text: 'Full completed fallback' }])), [{ type: 'text', delta: 'Full completed fallback' }]);
+  assert.deepEqual(map(complete([{ type: 'text', text: 'Full completed fallback' }])), [
+    preview('start', ''), preview('complete', 'Full completed fallback'), { type: 'text', delta: 'Full completed fallback' },
+  ]);
 });
 
 for (const persistent of [false, true]) test(`Claude native launch emits partial execution text before completion: retained=${persistent}`, { timeout: 5_000 }, async () => {

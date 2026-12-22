@@ -18,14 +18,18 @@ test('a confirmed human-turn final answer fills a missing reply without duplicat
   await withFixture(t, async f => {
     const chat = await f.createChat('Final answer fallback'), agent = await f.createIdleAgent(chat, 'Reader');
     f.plans.set(agent.id, [
-      { finalAnswer:'Confirmed final answer', run:async()=>{} },
-      { finalAnswer:'Do not duplicate this', run:async s=>{ assert.equal((await s.tool('ponderosa_message',{text:'Published already'})).success,true); } },
+      { finalAnswer:'Confirmed final answer', nativeFinalResult:'Confirmed final answer', run:async()=>{} },
+      { finalAnswer:'Do not duplicate this', nativeFinalResult:'Do not duplicate this', run:async s=>{ assert.equal((await s.tool('ponderosa_message',{text:'Published already'})).success,true); } },
+      { finalAnswer:'Unattested final answer', run:async()=>{} },
+      { hold:true },
     ]);
     await f.send(agent.id, 'First human message');
     await f.settled(agent.id);
     await f.send(agent.id, 'Second human message');
     await until(async ()=>(await f.detail(agent.id)).messages.some(m=>m.text==='Published already'),'explicit reply');
     await f.settled(agent.id);
+    await f.send(agent.id, 'Third human message');
+    await until(() => f.turns.length === 4, 'required reply recovery after unattested output');
     const detail = await f.detail(agent.id);
     assert.deepEqual(detail.messages.filter(m=>m.role==='assistant').map(m=>m.text), ['Confirmed final answer','Published already']);
   });
