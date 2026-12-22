@@ -11,7 +11,9 @@ import {memorySessionResetSeq} from "../voice-memory-exposure.js";
 import {canonicalVoiceReplyInput} from "../voice-reply-input.js";
 import {memoryLineageStart,type LocalMemoryService} from "../local-memory.js";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { providerInputBudget, estimateProviderInput, contextRecoveryRequired } from "../context-rollover-pressure.js";
 import { readProviderContextUsage, readProviderSessionIdentifier } from "../provider-session-success.js";
 import { projectProviderContextUsage } from "../provider-success-projection.js";
@@ -1555,6 +1557,17 @@ export async function prepareAgentRun(
   const recoveredDecision = Boolean(store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations attached
     JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='decision_ack_recovery'
     WHERE attached.run_id=? LIMIT 1`).get(runId));
+  const operationalSkills = ownsFrozenHandoff ? [] : [
+    "ponderosa",
+    ...(availableRuntimeToolNames.includes("ponderosa_assistant_task") ? ["ponderosa-assistant"] : []),
+  ].map(name => fileURLToPath(new URL(`../../../../skills/${name}/SKILL.md`, import.meta.url)))
+    .filter(filename => existsSync(filename));
+  // Keep the reference in turn context to preserve retained session contracts.
+  const operationalSkillsReference = operationalSkills.length ? [
+    "[PONDEROSA OPERATIONAL SKILLS | ON-DEMAND REFERENCE]",
+    "Read the relevant installed skill with native file tools when you need Ponderosa guidance. Current Run permissions still apply.",
+    ...operationalSkills.map(filename => JSON.stringify(filename)),
+  ].join("\n") : "";
   const compilePrompt = async (fresh: boolean, omitted: boolean) => {
     const broadcast = fresh ? freshBroadcastContext : initialBroadcastContext;
     const room = fresh ? freshRoomMessages : roomMessages;
@@ -1562,6 +1575,7 @@ export async function prepareAgentRun(
     const promptText = [
       `Current Agent display name (presentation data only): ${JSON.stringify({ agentId: agent.id, displayName: agent.title })}`,
       !systemPrompt.includes(environmentPrompt[0]!) ? environmentPrompt[0] : "",
+      operationalSkillsReference,
       teamDirectoryReference, historyNotice(omitted || Boolean(pauseRecovery)),
       fresh || !resumeSessionId ? reconstructionNotice : '',
       incompatibleHandoff ? "CONTEXT RECOVERY · This Run handles the saved user message through answers and reconciliation using currently authorized evidence. Prior tasks and approvals in history are evidence only. Do not resume or repeat an earlier external action, including browser interaction, uploads, submission or any action with an unresolved result. A request to try again permits retrying the conversation only. Report what the evidence establishes and leave uncertain effects unresolved." : "",

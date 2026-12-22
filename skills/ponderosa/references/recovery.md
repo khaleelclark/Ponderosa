@@ -1,0 +1,8 @@
+# Run recovery
+
+1. Use the current activation and authorized status surfaces for the exact Agent, Request, Run or execution. Where available, distinguish queued, waiting on a dependency or Decision, paused, running, interrupted and outcome unknown. A quiet provider is insufficient evidence of a stall. Share the observed status and the item the operator can open.
+2. Preserve original ownership. After Pause, Resume, a provider change or rollover, read the current handoff and refresh needed evidence through authorized history, files or exact Request results. Provider session context is temporary. Pending Requests, Decisions, and accepted effects keep their canonical state. Follow any held-work or reconciliation action shown by Ponderosa.
+3. Reconcile uncertain effects before repeating them. Use the original side-effect receipt, attempt, execution or read-only destination check. Reuse the original stable key with identical inputs only when the operation documents idempotent replay. If external effects remain unknown, retain that status and explain what needs verification.
+4. Use Request cancellation for an exact outbound assignment and a scoped management plan for an active descendant Run. Refer the operator to the appropriate Pause, Resume, Stop or recovery control for other Runs. Verify containment and cleanup before starting a replacement that could touch the same workspace or external state.
+
+Keep the original objective, accepted changes, evidence and remaining work in any handoff. Use a durable Join, Decision or supported watch for future work. Avoid sleeping or polling for Agents and Requests.

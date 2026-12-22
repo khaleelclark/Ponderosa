@@ -1,5 +1,7 @@
 # Ponderosa installation and user guide
 
+> **Earlier guide.** Use the [maintained user guide](user-guide/README.md) for the PR #125 baseline and the [release guide](https://ponderosa.khaleelclark.com/ponderosa-guide/) for the public beta. Procedures and labels below may describe earlier builds.
+
 **Ponderosa v0.1.1 public beta.** [Public downloads](https://github.com/khaleelclark/Ponderosa/releases/tag/v0.1.1).
 Start with the [README](../README.md). The [HTML learning
 guide](learning/index.html) explains how agents, assignments and saved work fit together.

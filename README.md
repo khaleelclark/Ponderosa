@@ -1,6 +1,6 @@
 # Ponderosa
 
-[Website](https://ponderosa.khaleelclark.com/) · [User guide](https://ponderosa.khaleelclark.com/ponderosa-guide/) · [Download](https://github.com/khaleelclark/Ponderosa/releases/latest)
+[Website](https://ponderosa.khaleelclark.com/) · [Public beta guide](https://ponderosa.khaleelclark.com/ponderosa-guide/) · [Source documentation](docs/README.md) · [Download](https://github.com/khaleelclark/Ponderosa/releases/latest)
 
 Ponderosa is a self-hosted workspace for continuing work with AI agents. Use
 one agent or organize a team to research a question, coordinate a project,

@@ -236,6 +236,7 @@ for (const filename of Object.keys(firstPartyNotices)) {
   cpSync(path.join(repositoryRoot, filename), path.join(bundleRoot, filename));
 }
 verifyFirstPartyNotices(bundleRoot);
+cpSync(path.join(repositoryRoot, "skills"), path.join(bundleRoot, "skills"), { recursive: true });
 
 const serverTarget = path.join(bundleRoot, "app", "server");
 mkdirSync(path.dirname(serverTarget), { recursive: true });
