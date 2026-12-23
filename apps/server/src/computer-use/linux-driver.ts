@@ -1,3 +1,4 @@
+import { desktopStartupDiagnostics } from "../desktop-startup-diagnostics.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
@@ -115,15 +116,18 @@ function keyChord(key: unknown): string {
 }
 
 
-const editor = `import tkinter as tk
-window = tk.Tk(className="PonderosaEditor")
-window.title("Ponderosa Editor")
+function editorScript(diagnostics: boolean): string {
+  const marker = (message: string) => diagnostics ? `print("${message}", file=sys.stderr, flush=True)\n` : "";
+  return `${diagnostics ? "import sys\n" : ""}${marker("sandbox-python-entered")}import tkinter as tk
+${marker("tk-imported")}window = tk.Tk(className="PonderosaEditor")
+${marker("tk-connected")}window.title("Ponderosa Editor")
 window.geometry("${width}x${height}+0+0")
 text = tk.Text(window, wrap="word", font=("Sans", 16), undo=True)
 text.pack(fill="both", expand=True)
 text.focus_set()
 window.mainloop()
 `;
+}
 
 export function linuxComputerUseAvailable(app = "editor"): boolean {
   return app === "editor" && process.platform === "linux" && process.getuid?.() !== 0 &&
@@ -143,6 +147,7 @@ export async function startLinuxComputerUse(options: {
   options.signal?.throwIfAborted();
   if (options.stateDir) await assertPrivateDirectory(options.stateDir);
   const root = await mkdtemp(path.join(path.resolve(options.stateDir ?? tmpdir()), "ponderosa-computer-"));
+  const diagnostics = desktopStartupDiagnostics("private-editor");
   const authority = path.join(root, "Xauthority");
   const lost = new AbortController();
   let display: Awaited<ReturnType<typeof spawnHostedDisplay>> | undefined;
@@ -166,10 +171,12 @@ export async function startLinuxComputerUse(options: {
         display = undefined;
       }
       await rm(root, { force: true, recursive: true });
+      diagnostics?.phase("cleanup-complete");
     })().catch(error => { draining = undefined; throw error; });
     return draining;
   };
 
+  let phase = "sandbox-preparation";
   try {
     const uid = process.getuid!(), gid = process.getgid!();
     const passwd = path.join(root, "passwd"), group = path.join(root, "group");
@@ -193,46 +200,63 @@ export async function startLinuxComputerUse(options: {
       "--chdir", "/home/desktop",
     ];
     const script = path.join(root, "editor.py");
-    await writeFile(script, editor, { mode: 0o600 });
+    await writeFile(script, editorScript(Boolean(diagnostics)), { mode: 0o600 });
     sandbox.push("--ro-bind", script, "/run/editor.py");
 
+    phase = "display-startup";
     display = await spawnHostedDisplay("/usr/bin/Xvfb", pending => {
       display = pending;
       return true;
     }, { width, height }, options.signal, (binary, args, spawnOptions) => {
       writeFileSync(authority, xAuthority(args[0]!), { mode: 0o600 });
-      return spawn(binary, [...args, "-auth", authority, "-fbdir", root], { ...spawnOptions, stdio: "ignore" });
+      const child = spawn(binary, [...args, "-auth", authority, "-fbdir", root], {
+        ...spawnOptions, stdio: diagnostics ? ["ignore", "ignore", "pipe"] : "ignore",
+      });
+      diagnostics?.observe(child, "display");
+      return child;
     });
     const socket = "/tmp/.X11-unix/X" + display.display.slice(1);
     sandbox.push("--ro-bind", socket, socket, "--ro-bind", authority, "/run/computer.Xauthority",
       "--setenv", "DISPLAY", display.display);
     const hostEnv = { DISPLAY: display.display, XAUTHORITY: authority, HOME: root, LANG: "C.UTF-8", PATH: "/usr/bin:/bin" };
     const xdo = (args: string[]) => run("/usr/bin/xdotool", args, { env: hostEnv, timeout: 1000, killSignal: "SIGKILL", maxBuffer: 8192 });
-    await run("/usr/bin/xset", ["q"], { env: hostEnv, timeout: 3000, maxBuffer: 8192 });
+    phase = "host-x-connection";
+    await run("/usr/bin/xset", ["q"], { env: hostEnv, timeout: 3000, maxBuffer: 8192 }).catch(error => {
+      diagnostics?.phase("xset-failed", diagnostics.commandError(error));
+      throw error;
+    });
+    diagnostics?.phase("host-x-connected");
     options.signal?.throwIfAborted();
 
     const observeLoss = () => { if (!closed) lost.abort(Error("Private desktop process exited.")); };
     display.child.once("exit", observeLoss);
+    phase = "application-startup";
     application = spawn("/usr/bin/bwrap", [...sandbox, "--", "/usr/bin/python3", "-I", "/run/editor.py"], {
-      cwd: root, env: {}, detached: true, stdio: "ignore",
+      cwd: root, env: {}, detached: true, stdio: diagnostics ? ["ignore", "ignore", "pipe"] : "ignore",
     });
+    diagnostics?.observe(application, "editor");
     application.once("error", observeLoss);
     application.once("exit", observeLoss);
     const deadline = Date.now() + 8000;
     let windowId: string | undefined;
+    let searchError: object | undefined;
     while (!lost.signal.aborted && Date.now() < deadline) {
       options.signal?.throwIfAborted();
-      const found = await xdo(["search", "--onlyvisible", "--name", "^Ponderosa Editor$"]).catch(() => undefined);
+      const found = await xdo(["search", "--onlyvisible", "--name", "^Ponderosa Editor$"]).catch(error => { searchError = diagnostics?.commandError(error); return undefined; });
       windowId = found?.stdout.trim().split("\n").at(-1);
       if (windowId && /^\d+$/u.test(windowId)) break;
       await delay(40);
     }
     if (!windowId || lost.signal.aborted) {
+      diagnostics?.phase("editor-window-missing", { searchError });
       throw new Error("The application could not start in the private desktop sandbox.");
     }
+    diagnostics?.phase("editor-window-found");
+    phase = "editor-focus";
     await xdo(["windowfocus", windowId]);
     options.signal?.throwIfAborted();
     lost.signal.throwIfAborted();
+    diagnostics?.finish("startup-complete");
 
     function assertCurrent(signal?: AbortSignal): void {
       signal?.throwIfAborted();
@@ -284,6 +308,7 @@ export async function startLinuxComputerUse(options: {
       }, signal),
     };
   } catch (error) {
+    diagnostics?.finish("startup-failed", { phase });
     try { await close(); }
     catch (cleanup) { throw new LinuxComputerUseStartupCleanupError(error, cleanup, close); }
     throw error;

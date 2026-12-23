@@ -132,6 +132,7 @@ jobs:
         timeout-minutes: 30
         env:
           PONDEROSA_QUALIFICATION_SHARD_MS: 1680000
+          PONDEROSA_QUALIFICATION_DESKTOP_DIAGNOSTICS: "1"
           SHARD: ${{ matrix.shard }}
         run: node tests/shared/qualify-tests.mjs "$SHARD" "$RUNNER_TEMP/qualification/tests"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

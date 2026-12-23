@@ -1427,14 +1427,19 @@ export class AssetStore {
     } catch { return undefined; }
   }
 
-  private async removeUntracked(
+  async remove(
     projectId: string, agentId: string, id: string, protectedNow?: (id: string) => boolean,
   ): Promise<boolean> {
     const asset = await this.read(projectId, agentId, id);
     if (!asset || asset.state !== "staged" || protectedNow?.(id)) return false;
-    const receipt = this.authority.beginDelete(id, projectId, agentId);
-    await this.completeDeletion(receipt);
-    return true;
+    return this.requestAndCompleteDeletion(projectId, agentId, id);
+  }
+
+  private async requestAndCompleteDeletion(projectId: string, agentId: string, id: string): Promise<boolean> {
+    return withSourceMutation(async () => {
+      await this.completeDeletion(this.authority.beginDelete(id, projectId, agentId));
+      return true;
+    });
   }
 
   private async enqueueRemovalUntracked(projectId: string, agentId: string, id: string): Promise<boolean> {
@@ -1505,6 +1510,7 @@ export class AssetStore {
   private async withAssetReconciliationLease(
     guard: AssetReconciliationGuard | undefined, work: () => Promise<boolean>,
   ): Promise<boolean> {
+    // Lease the protection check and its effect together. Only effects open a source writer.
     if (!guard) return work();
     if (!guard.shouldContinue()) return false;
     const release = guard.acquire();
@@ -1513,24 +1519,23 @@ export class AssetStore {
     finally { release(); }
   }
 
-  reconcileDeletionReceipts(
+  async reconcileDeletionReceipts(
     projectId: string, agentId: string, protectedNow: (id: string) => boolean,
     guard?: AssetReconciliationGuard,
   ): Promise<number> {
-    return withSourceMutation(async () => {
-      let removed = 0;
-      for (const receipt of this.authority.pendingDeletions(projectId, agentId)) {
-        if (await this.withAssetReconciliationLease(guard, async () => {
-          if (protectedNow(receipt.assetId)) return false;
-          await this.completeDeletion(receipt);
-          return true;
-        })) removed += 1;
-      }
-      return removed;
-    });
+    let removed = 0;
+    for (const receipt of this.authority.pendingDeletions(projectId, agentId)) {
+      if (await this.withAssetReconciliationLease(guard, async () => {
+        if (protectedNow(receipt.assetId) ||
+            this.authority.runtimeAssociatedAssetIds(projectId, agentId).has(receipt.assetId)) return false;
+        await withSourceMutation(() => this.completeDeletion(receipt));
+        return true;
+      })) removed += 1;
+    }
+    return removed;
   }
 
-  private async reconcileUntracked(
+  async reconcile(
     projectId: string,
     agentId: string,
     reachability: AssetReconciliationReachability,
@@ -1576,10 +1581,9 @@ export class AssetStore {
           if (old && (rawId || temporary) && await this.withAssetReconciliationLease(guard, async () => {
             if (rawId) {
               if (isProtected(rawId)) return false;
-              await this.completeDeletion(this.authority.beginDelete(rawId, projectId, agentId));
-            } else {
-              await rm(target, { force: true });
+              return this.requestAndCompleteDeletion(projectId, agentId, rawId);
             }
+            await withSourceMutation(() => rm(target, { force: true }));
             return true;
           })) removed++;
           continue;
@@ -1637,13 +1641,12 @@ export class AssetStore {
       if (old && rawId && !metadataIds.has(rawId) &&
           await this.withAssetReconciliationLease(guard, async () => {
             if (isProtected(rawId)) return false;
-            await this.completeDeletion(this.authority.beginDelete(rawId, projectId, agentId));
-            return true;
+            return this.requestAndCompleteDeletion(projectId, agentId, rawId);
           })) removed++;
-      if (old && temporary && await this.withAssetReconciliationLease(guard, async () => removeSecureFile({
+      if (old && temporary && await this.withAssetReconciliationLease(guard, () => withSourceMutation(async () => removeSecureFile({
         root: this.dataDir, relativeDirectory: relative,
         leaf: entry.name, expectedIdentity: entry.identity,
-      }))) removed++;
+      })))) removed++;
       if (!entry.name.endsWith(".json") || !ID.test(entry.name.slice(0, -5))) continue;
       const id = entry.name.slice(0, -5);
       const asset = this.readPortable(projectId, agentId, id);
@@ -1682,16 +1685,8 @@ export class AssetStore {
     return withSourceMutation(() => this.associateUntracked(...args));
   }
 
-  remove(...args: Parameters<AssetStore["removeUntracked"]>): ReturnType<AssetStore["removeUntracked"]> {
-    return withSourceMutation(() => this.removeUntracked(...args));
-  }
-
   enqueueRemoval(...args: Parameters<AssetStore["enqueueRemovalUntracked"]>): ReturnType<AssetStore["enqueueRemovalUntracked"]> {
     return withSourceMutation(() => this.enqueueRemovalUntracked(...args));
-  }
-
-  reconcile(...args: Parameters<AssetStore["reconcileUntracked"]>): ReturnType<AssetStore["reconcileUntracked"]> {
-    return withSourceMutation(() => this.reconcileUntracked(...args));
   }
 
 }

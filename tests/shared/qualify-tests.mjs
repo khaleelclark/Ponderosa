@@ -118,6 +118,9 @@ for (const [index, entry] of files.entries()) {
       PONDEROSA_BROWSER_MULTI_PAGE: '1',
     } : { PONDEROSA_REGRESSION_MENTION_BROWSER: '1' }),
   } : {};
+  const desktopDiagnostics = process.env.PONDEROSA_QUALIFICATION_DESKTOP_DIAGNOSTICS === '1' &&
+    ((shard === 'server-2' && entry.path === 'tests/browser/hosted-submission-fence.test.mjs') ||
+      (shard === 'server-7' && entry.path === 'tests/browser/linux-computer-driver.test.mjs'));
   const args = ['--max-old-space-size=' + (scale ? 8192 : 3072)];
   if (entry.lane === 'web') args.push('--experimental-transform-types', '--import', './tests/shared/resolve-typescript.mjs');
   args.push('--import', './tests/shared/workspace-resolution.mjs', '--test', '--test-concurrency=1',
@@ -128,7 +131,8 @@ for (const [index, entry] of files.entries()) {
   try {
     child = spawn(supervisor, [String(process.pid), process.execPath, ...args], {
       cwd: root, stdio: ['ignore', log, log], detached: true,
-      env: { ...fixtureEnvironment, ...browserEnvironment, HOME: owned, USERPROFILE: owned, LOCALAPPDATA: owned,
+      env: { ...fixtureEnvironment, ...browserEnvironment,
+        PONDEROSA_TEST_DESKTOP_STARTUP_DIAGNOSTICS: desktopDiagnostics ? '1' : '0', HOME: owned, USERPROFILE: owned, LOCALAPPDATA: owned,
         APPDATA: owned, TMPDIR: owned, TEMP: owned, TMP: owned, GIT_CONFIG_NOSYSTEM: '1',
         GIT_TERMINAL_PROMPT: '0', PONDEROSA_TEST_EVENTS: events },
     });

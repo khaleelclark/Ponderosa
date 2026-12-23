@@ -111,8 +111,8 @@ export function readRepairableJsonl<T>(file: string, label: string, repair = fal
   }
 }
 
-export function appendFsyncedJsonl(file: string, records: unknown[]): void {
-  touchSourceMutation();
+export function appendFsyncedJsonl(file: string, records: unknown[], options?: { observationOnly: true }): void {
+  if (!options?.observationOnly) touchSourceMutation();
   if (records.length === 0) return;
   const identity = resolve(file);
   if (uncertainAppends.has(identity)) {
@@ -135,6 +135,7 @@ export function appendFsyncedJsonl(file: string, records: unknown[]): void {
       try { closeSync(fd); } catch { /* retain original failure */ }
     }
     // Even close or directory-fsync errors leave durability uncertain.
+    if (options?.observationOnly) touchSourceMutation();
     uncertainAppends.add(identity);
     throw error;
   }

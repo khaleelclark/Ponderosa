@@ -1009,7 +1009,9 @@ export class WorkspaceStore {
       event,
       ...(mutation ? { mutation } : {}),
     };
-    appendFsyncedJsonl(this.file, [record]);
+    // A provider observation only invalidates the status view. No package input changes.
+    const statusObservation = event.type === "provider_status_changed" && !mutation && !event.usageCreditsInvalidated && !event.creditRevokedThrough;
+    appendFsyncedJsonl(this.file, [record], statusObservation ? { observationOnly: true } : undefined);
     this.rememberEvent(record);
     this.project(record);
     return record;
