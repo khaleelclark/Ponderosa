@@ -1,4 +1,4 @@
-import type { AgentStore, WorkspaceStore } from "@ponderosa/agents";
+import { observeIndependentSourceWrite, type AgentStore, type WorkspaceStore } from "@ponderosa/agents";
 
 type Scope = "activation" | "agent" | "chat" | "project" | "policy";
 type ScopeChange = { scope: Scope; id: string };
@@ -65,7 +65,7 @@ export class ContextTransitionWake {
     const clear = db.prepare("DELETE FROM transition_dirty");
     this.changed = () => {
       const changes = read.all() as ScopeChange[];
-      if (changes.length) clear.run();
+      if (changes.length) observeIndependentSourceWrite(db, null, () => clear.run());
       return changes;
     };
   }

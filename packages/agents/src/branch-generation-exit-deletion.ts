@@ -34,6 +34,31 @@ export function requireGenerationExitDeletionReady(db:Database.Database,scope:{a
     !source||!receipt||expert.finalVerifiedSha256!==receipt.sha256||source.sourceChatId!==input.conversationId||source.intent.executionId!==input.executionId||
     source.intent.resourceStepId!==input.stepExecutionId||source.intent.resourceGeneration!==input.generation||
     stableJson([...source.agentIds].sort())!==stableJson(input.agentIds)||!receiptMatchesSource(receipt,source))fail();
+   // Compare the live resource and both sides of membership, including original
+   // Agents that are still live elsewhere. Tombstones can resume exact cleanup.
+   const resource=db.prepare(`SELECT r.chat_id,r.generation,r.creation_key,r.root_agent_id,r.retry_draining,r.state,e.branch_id
+      FROM branch_resources r JOIN branch_executions e ON e.id=r.execution_id
+      WHERE r.execution_id=? AND r.step_execution_id=?`).get(input.executionId,input.stepExecutionId) as
+      {chat_id:string;generation:number;creation_key:string;root_agent_id:string;retry_draining:number;state:string;branch_id:string}|undefined;
+   if(!resource||resource.chat_id!==input.conversationId||resource.generation!==input.generation||
+    resource.branch_id!==retained.resource.original_branch_id||resource.creation_key!==retained.resource.creation_key||
+    resource.root_agent_id!==expert?.copyAgentId||resource.retry_draining||!['active','draining','retired'].includes(resource.state))fail();
+   const members=db.prepare('SELECT agent_id FROM branch_resource_members WHERE step_execution_id=? ORDER BY agent_id')
+      .all(input.stepExecutionId) as Array<{agent_id:string}>;
+   if(stableJson(members.map(member=>member.agent_id))!==stableJson(input.agentIds))fail();
+   const live=db.prepare(`SELECT id,project_id,conversation_id FROM agents WHERE deleted_at IS NULL
+      AND (conversation_id=? OR id IN (SELECT agent_id FROM branch_resource_members WHERE step_execution_id=?))`)
+      .all(input.conversationId,input.stepExecutionId) as Array<{id:string;project_id:string;conversation_id:string}>;
+   if(live.some(agent=>agent.project_id!==input.projectId||agent.conversation_id!==input.conversationId||!input.agentIds.includes(agent.id)))fail();
+   if(live.length!==input.agentIds.length&&db.prepare(`SELECT 1 FROM branch_resource_members m
+    WHERE m.step_execution_id=? AND NOT EXISTS(SELECT 1 FROM agents a WHERE a.id=m.agent_id AND a.deleted_at IS NULL)
+     AND NOT EXISTS(SELECT 1 FROM agent_deletion_receipts d,json_each(d.deleted_agent_ids_json) deleted
+       WHERE d.project_id=? AND deleted.value=m.agent_id) LIMIT 1`).get(input.stepExecutionId,input.projectId))fail();
+   const chat=db.prepare('SELECT project_id,branch_id,branch_execution_id FROM conversations WHERE id=?').get(input.conversationId) as
+      {project_id:string;branch_id:string;branch_execution_id:string}|undefined;
+   if(chat ? chat.project_id!==input.projectId||chat.branch_id!==resource?.branch_id||chat.branch_execution_id!==input.executionId :
+    live.length||!db.prepare(`SELECT 1 FROM conversation_deletion_receipts WHERE conversation_id=? AND project_id=? AND branch_id=?
+      AND canonical_deletion_completed=1`).get(input.conversationId,input.projectId,resource?.branch_id))fail();
    continue;
   }
   if(retained.purpose==='final-resource'){

@@ -191,7 +191,7 @@ export {BRANCH_LIVE_REQUEST_LINEAGE_CTE,BRANCH_EFFECTIVE_STATUSES,branchStartedR
 
 export { ContextRecoveryConflictError } from "./coordination-v3-context-recovery-authority.js";
 
-export { beginSourceCapture, assertSourceCapture, commitSourceCapture, releaseSourceCapture, beginSourceMutation, withSourceMutation, touchSourceMutation, SourceCaptureChangedError } from "./source-capture-boundary.js";
+export { beginSourceCapture, beginProjectSourceCapture, observeIndependentSourceWrite, assertSourceCapture, commitSourceCapture, releaseSourceCapture, beginSourceMutation, withSourceMutation, touchSourceMutation, SourceCaptureChangedError } from "./source-capture-boundary.js";
 export type { SourceCaptureToken } from "./source-capture-boundary.js";
 export {sourceMutationState,reconcileSourceMutation} from './source-capture-boundary.js';
 
@@ -260,3 +260,5 @@ export { chatArchiveBlocksAgent, chatArchiveBlocksChat, chatArchiveActivationSql
 export { configureBranchAdmissionHold, branchAdmissionHeld, branchAdmissionHoldsAgent, branchAdmissionHoldActivationSql, branchAdmissionHoldsRun } from "./branch-admission-hold.js";
 export { AssistantTaskStore, type AssistantGmailArrivalSource } from "./assistant-task-store.js";
 export { assistantWorkerAvailable } from "./assistant-worker-availability.js";
+
+export { EXPERT_FINAL_RETRY_STATUS, EXPERT_FINAL_UNKNOWN_STATUS } from "./branch-expert-copy.js";

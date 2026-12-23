@@ -21,7 +21,7 @@ import type {
   ManagedArtifactAccess,
   WorkspaceStore,
 } from "@ponderosa/agents";
-import { stableJson } from "@ponderosa/agents";
+import { observeIndependentSourceWrite, stableJson } from "@ponderosa/agents";
 import { ASSET_LIMITS, AssetError, type AssetStore } from "../assets.js";
 import { associatedAssetDto } from "../asset-contracts.js";
 import { cleanupUncommittedCommunicationArtifact } from "../communication-artifacts.js";
@@ -491,7 +491,8 @@ export function registerConversationDeliveryRoutes(
     };
     let intake;
     try {
-      intake = coordinationV3.recordRuntimeCommunication({
+      const preparedMessage = prepared;
+      const record = () => coordinationV3.recordRuntimeCommunication({
         id: eventId,
         projectId: master.projectId,
         sender: communicationInput.sender,
@@ -507,12 +508,12 @@ export function registerConversationDeliveryRoutes(
               sourceChannel: "main" as const,
               shareWithOrganization: true,
               communicationEventId: eventId,
-              text: prepared.publishedText,
-              conversationText: renderScopedMessage("broadcast", prepared.publishedText),
+              text: preparedMessage.publishedText,
+              conversationText: renderScopedMessage("broadcast", preparedMessage.publishedText),
               conversationAttachmentIds: validatedAssets.map((attachment) => attachment.id),
-              ...(prepared.artifact ? {
-                artifactId: prepared.artifact.id,
-                resultRef: `ponderosa://artifact/${prepared.artifact.id}`,
+              ...(preparedMessage.artifact ? {
+                artifactId: preparedMessage.artifact.id,
+                resultRef: `ponderosa://artifact/${preparedMessage.artifact.id}`,
               } : {}),
               activeRunDelivery,
               ...runtimeSelection,
@@ -528,7 +529,7 @@ export function registerConversationDeliveryRoutes(
             },
           } : {}),
         },
-        ...(prepared.artifact ? { artifacts: [runtimeArtifactMetadata(prepared.artifact)] } : {}),
+        ...(preparedMessage.artifact ? { artifacts: [runtimeArtifactMetadata(preparedMessage.artifact)] } : {}),
         ...(recipientAgentIds.length ? {
           activations: recipientAgentIds.map((agentId, index) => ({
             agentId,
@@ -541,6 +542,10 @@ export function registerConversationDeliveryRoutes(
         } : {}),
         now: createdAt,
       });
+      // A passive text-only intake owns one Project row and no provider work
+      // or artifact/attachment effects. All other intake remains conservative.
+      intake = !recipientAgentIds.length && !validatedAssets.length && !preparedMessage.artifact
+        ? observeIndependentSourceWrite(store.sqlite, master.projectId, record) : record();
       artifactCommitted = true;
     } catch (error) {
       return reply.code(409).send({ error: error instanceof Error ? error.message : "broadcast conflict" });

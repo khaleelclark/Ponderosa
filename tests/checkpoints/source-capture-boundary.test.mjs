@@ -5,11 +5,89 @@ const Database=createRequire(new URL('../../apps/server/package.json',import.met
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beginSourceCapture, assertSourceCapture, releaseSourceCapture,
-  beginSourceMutation, withSourceMutation, touchSourceMutation, commitSourceCapture,
+import { beginSourceCapture, beginProjectSourceCapture, observeIndependentSourceWrite, assertSourceCapture, releaseSourceCapture,
+  beginSourceMutation, withSourceMutation, touchSourceMutation, commitSourceCapture, sourceMutationState,
   SourceCaptureChangedError } from '../../packages/agents/dist/source-capture-boundary.js';
 
 import {readRepairableJsonl} from '../../packages/agents/dist/append-jsonl.js';
+test('expert cut credits only continuous acknowledged effects outside its Project', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'expert-source-cut-'));
+  const db = new Database(join(dir, 'data.sqlite'));
+  const other = new Database(join(dir, 'data.sqlite'));
+  const memory = new Database(join(dir, 'memory.sqlite'));
+  const cuts = [];
+  t.after(() => {
+    for (const cut of cuts) releaseSourceCapture(cut);
+    memory.close(); other.close(); db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  db.exec("CREATE TABLE history(project TEXT, body TEXT); CREATE TEMP TABLE wake(id INTEGER)");
+  memory.exec("CREATE TABLE receipts(id INTEGER)");
+  db.exec("CREATE TABLE foreign_writes(project TEXT PRIMARY KEY, body TEXT); INSERT INTO foreign_writes VALUES ('selected','initial'), ('other','initial')");
+  const start = () => {
+    const cut = beginProjectSourceCapture('selected', db, memory);
+    cuts.push(cut);
+    return cut;
+  };
+  const write = (project) => observeIndependentSourceWrite(db, project, () => {
+    touchSourceMutation();
+    db.prepare('INSERT INTO history VALUES (?,?)').run(project, 'event');
+  });
+  const clean = start();
+  const sameSource = start();
+  const legacy = beginSourceCapture(db);
+  const overlapping = beginProjectSourceCapture('other', db, memory);
+  cuts.push(legacy, overlapping);
+  write('other');
+  write('other');
+  observeIndependentSourceWrite(db, null, () => db.exec('INSERT INTO wake VALUES (1)'));
+  write('other');
+  assertSourceCapture(clean);
+  assert.throws(() => assertSourceCapture(legacy), SourceCaptureChangedError);
+  assert.throws(() => assertSourceCapture(overlapping), SourceCaptureChangedError);
+  releaseSourceCapture(legacy);
+  releaseSourceCapture(overlapping);
+  assertSourceCapture(clean);
+  commitSourceCapture(clean, () => assert.equal(db.prepare("SELECT count(*) n FROM history WHERE project='other'").get().n, 3));
+  assertSourceCapture(sameSource);
+  releaseSourceCapture(sameSource);
+
+  for (const project of ['selected', 'other']) {
+    const cut = start();
+    const epoch = sourceMutationState().epoch;
+    const changes = db.prepare('SELECT total_changes() AS n').get().n;
+    const dataVersion = db.pragma('data_version', { simple: true });
+    const schemaVersion = db.pragma('schema_version', { simple: true });
+    assert.equal(other.prepare("UPDATE foreign_writes SET body='committed' WHERE project=?").run(project).changes, 1);
+    assert.equal(db.prepare('SELECT body FROM foreign_writes WHERE project=?').get(project).body, 'committed');
+    assert.equal(sourceMutationState().epoch, epoch);
+    assert.equal(db.prepare('SELECT total_changes() AS n').get().n, changes);
+    assert.equal(db.pragma('schema_version', { simple: true }), schemaVersion);
+    assert.notEqual(db.pragma('data_version', { simple: true }), dataVersion);
+    assert.throws(() => assertSourceCapture(cut), SourceCaptureChangedError);
+    write('other');
+    assert.throws(() => commitSourceCapture(cut, () => assert.fail('a foreign commit was credited')), SourceCaptureChangedError);
+  }
+
+  for (const mutate of [
+    () => write('selected'),
+    () => touchSourceMutation(),
+    () => db.exec("INSERT INTO history VALUES ('selected','unclassified')"),
+    () => db.exec('CREATE TABLE extra_schema(id INTEGER)'),
+    () => memory.exec('INSERT INTO receipts VALUES (1)'),
+    () => { const done = beginSourceMutation(); done(); },
+    () => assert.throws(() => observeIndependentSourceWrite(db, 'other', () => {
+      touchSourceMutation();
+      throw Error('incomplete custody effect');
+    }), /incomplete custody effect/),
+  ]) {
+    const cut = start();
+    mutate();
+    write('other');
+    assert.throws(() => commitSourceCapture(cut, () => assert.fail('stale cut published')), SourceCaptureChangedError);
+  }
+});
+
 test('source cut refuses any SQL/file overlap and validates only retained stable reads', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'source-cut-'));
   const db = new Database(join(dir, 'source.sqlite'));

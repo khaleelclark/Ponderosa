@@ -1407,10 +1407,11 @@ export class AssetStore {
     return associated.map(publicDto);
   }
 
-  async content(projectId: string, agentId: string, id: string, preview: boolean): Promise<{ asset: StoredAsset; body: Buffer } | undefined> {
+  async content(projectId: string, agentId: string, id: string, preview: boolean, observe?: (pathname: string) => void): Promise<{ asset: StoredAsset; body: Buffer } | undefined> {
     const asset = await this.read(projectId, agentId, id);
     const file = preview ? asset?.previewFile : asset?.originalFile;
     if (!asset || !file) return undefined;
+    observe?.(path.join(this.dir(projectId, agentId), file));
     if (this.portableFiles) {
       try {
         const relative = this.secureDirectory(projectId, agentId);

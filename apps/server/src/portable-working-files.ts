@@ -518,7 +518,7 @@ function validateRetainedGitCurrent(files:readonly {path:string;data:Buffer;sha2
 }
 
 /** Explicit selection only; no implicit traversal of user folders or native profiles. */
-export async function exportWorkingFiles(rootPath:string,selected:readonly string[],maxBytes:number,links:readonly PortableWorkingLinkDto[]=[],reviewedSelection?:ReviewedUserDataSelection,retainedOriginal?:{data:Buffer;mode?:number;mtime?:string;canonicalGeneratedHooksProof?:CanonicalGeneratedHooksProof},gitCapture?:GitExportCapture,rootMappings?:ReadonlyMap<string,string>,capturedInventory?:WorkingFolderInventory):Promise<{files:Array<{path:string;artifactRef:string;mode?:number;mtime?:string;parts?:{schema:'ponderosa.working-file-parts.v1';refs:string[];byteLength:number;sha256:string}}>;artifacts:PortableArtifactDto[];bytes:number;verify?:()=>Promise<void>}> {
+export async function exportWorkingFiles(rootPath:string,selected:readonly string[],maxBytes:number,links:readonly PortableWorkingLinkDto[]=[],reviewedSelection?:ReviewedUserDataSelection,retainedOriginal?:{data:Buffer;mode?:number;mtime?:string;canonicalGeneratedHooksProof?:CanonicalGeneratedHooksProof},gitCapture?:GitExportCapture,rootMappings?:ReadonlyMap<string,string>,capturedInventory?:WorkingFolderInventory, observe?: (pathname:string, stat:import("node:fs").BigIntStats)=>void):Promise<{files:Array<{path:string;artifactRef:string;mode?:number;mtime?:string;parts?:{schema:'ponderosa.working-file-parts.v1';refs:string[];byteLength:number;sha256:string}}>;artifacts:PortableArtifactDto[];bytes:number;verify?:()=>Promise<void>}> {
   const root=await fs.realpath(rootPath),files:Array<{path:string;artifactRef:string;mode?:number;mtime?:string;parts?:{schema:'ponderosa.working-file-parts.v1';refs:string[];byteLength:number;sha256:string}}>=[],artifacts:PortableArtifactDto[]=[];
   const gitStorage=gitCapture?gitCapture.exclusions(root):reviewedSelection?.git&&reviewedSelection.source!=='retained_originals'?await selectedReviewedGitStorage(root):[];
   if(selected.some(name=>gitStorage.some(storage=>storage==='.'||name===storage||name.startsWith(storage+'/'))))throw new Error('Selected Git storage cannot also be exported as ordinary working files');
@@ -552,6 +552,7 @@ export async function exportWorkingFiles(rootPath:string,selected:readonly strin
     let data:Buffer,mode:number,mtime:string;
     try{
       const before=await handle.stat({bigint:true});
+      observe?.(current,before);
       if(!before.isFile()||before.nlink!==(capturedInventory?.linkCounts.get(relative)??BigInt(1+links.filter(link=>link.kind==='hardlink'&&!link.targetRootRef&&link.target===relative).length))||before.size>BigInt(maxBytes-bytes))throw new Error(`Working file lacks a bounded complete regular-link inventory: ${relative}`);
       if(await fs.realpath(path.dirname(current))!==path.dirname(current))throw new Error('Working-file directory changed during export');
       // Import already uses this budget for retained decoded originals. Apply
@@ -967,7 +968,7 @@ export function workingNativeAliasEvidence(pkg:AgentPortablePackageDto,destinati
 
 /** Explicit whole-folder selection. Omit native ownership/credential paths and report every omission. */
 export interface WorkingFolderInventory {mode:number;mtime:string;paths:string[];directories:Array<{path:string;mode:number;mtime:string}>;excludedPaths:string[];links:PortableWorkingLinkDto[];persistentPaths:string[];linkCounts:Map<string,bigint>;validationPaths:Map<string,string[]>}
-export async function inventoryWorkingFolder(rootPath:string,reviewedSelection?:ReviewedUserDataSelection,gitCapture?:GitExportCapture,rootMappings?:ReadonlyMap<string,string>,sharedHardlinks?:WorkingHardlinkCapture,selectedChildRoots:readonly string[]=[], omitNodeModules=false):Promise<WorkingFolderInventory> {
+export async function inventoryWorkingFolder(rootPath:string,reviewedSelection?:ReviewedUserDataSelection,gitCapture?:GitExportCapture,rootMappings?:ReadonlyMap<string,string>,sharedHardlinks?:WorkingHardlinkCapture,selectedChildRoots:readonly string[]=[], omitNodeModules=false,observe?: (pathname:string, stat:import("node:fs").BigIntStats)=>void):Promise<WorkingFolderInventory> {
   const root=await fs.realpath(rootPath),paths:string[]=[],directories:Array<{path:string;mode:number;mtime:string}>=[],excludedPaths:string[]=[];
   const gitStorage=gitCapture?gitCapture.exclusions(root):reviewedSelection?.git&&reviewedSelection.source!=='retained_originals'?await selectedReviewedGitStorage(root):[];
   const persistentPaths:string[]=[],links:PortableWorkingLinkDto[]=[],linkCounts=new Map<string,bigint>(),validationPaths=new Map<string,string[]>(),originals=new Map<string,{path:string;nlink:bigint;count:number}>();
@@ -976,6 +977,7 @@ export async function inventoryWorkingFolder(rootPath:string,reviewedSelection?:
     const directory=relative?path.join(root,relative):root;
     if(await fs.realpath(directory)!==directory)throw new Error('Working folder changed during inventory');
     const before=await fs.lstat(directory,{bigint:true});
+    observe?.(directory,before);
     for(const entry of (await fs.readdir(directory,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){
       if(++entries>10000)throw new Error('Whole working folder exceeds 10000 entries');
       const name=relative?`${relative}/${entry.name}`:entry.name;
@@ -992,7 +994,8 @@ export async function inventoryWorkingFolder(rootPath:string,reviewedSelection?:
         continue;
       }
       try{portableWorkingPath(name);}catch{excludedPaths.push(name);continue;}
-      const stat=await fs.lstat(path.join(root,name),{bigint:true});
+      const pathname=path.join(root,name),stat=await fs.lstat(pathname,{bigint:true});
+      observe?.(pathname,stat);
       if(!stat.isSymbolicLink()&&(stat.mode&0o7000n)!==0n&&!reviewedSelection?.extendedMetadata)throw new Error('Select filesystem metadata to preserve setgid/sticky/setuid mode semantics');
       if(stat.isSymbolicLink()){
         const sourceTarget=await fs.readlink(path.join(root,name)),link:PortableWorkingLinkDto={path:name,kind:'symlink',target:sourceTarget,mtime:stat.mtime.toISOString()};

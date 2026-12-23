@@ -3,7 +3,8 @@ import test from 'node:test';
 import {randomUUID,createHash} from 'node:crypto';
 import {writeFile,readFile} from 'node:fs/promises';
 import path from 'node:path';
-import {AgentStore,BranchStore,CoordinationV3Store,readBranchExpertCopy,CapabilityPolicyStore,publishManagedArtifactContentAsync,readManagedArtifactContent} from '@ponderosa/agents';
+import hostFs from '../../packages/native-host/dist/fs.js';
+import {AgentStore,BranchStore,CoordinationV3Store,readBranchExpertCopy,CapabilityPolicyStore,publishManagedArtifactContentAsync,readManagedArtifactContent,sourceMutationState} from '@ponderosa/agents';
 import {withFixture,until} from '../shared/fixture.mjs';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {checkpointPackageCustody} from '../../apps/server/dist/checkpoint-agent-packages.js';
@@ -107,6 +108,9 @@ test('temporary copy starts with fresh workspace when its source retains a multi
  let store;
  await withFixture(t,async f=>{
   const chat=await f.createChat('Imported source'),seed=await f.createIdleAgent(chat,'Seed expert');
+  const independentChat=await f.createChat('Independent Project');
+  assert.notEqual(independentChat.projectId,chat.projectId);
+  const independentAgent=await f.createIdleAgent(independentChat,'Independent Agent');
   await f.send(seed.id,'HISTORICAL_EXPERT_OBJECTIVE');await f.settled(seed.id);
   const bytes=Buffer.alloc(64*1024*1024+17,0x61);bytes[0]=0;bytes[bytes.length-1]=23;
   const digest=createHash('sha256').update(bytes).digest('hex'),root=store.getAgent(seed.id).workingCopy.rootPath;
@@ -162,12 +166,48 @@ test('temporary copy starts with fresh workspace when its source retains a multi
   const copyAgent=store.getAgent(active.copyAgentId);
   await writeFile(path.join(copyAgent.workingCopy.rootPath,'copy-generated-large.bin'),bytes);
   const session=await until(()=>f.sessions.get(active.copyAgentId),'copy provider session',30000);
-  const done=await f.tool(session,'ponderosa_update_request',{kind:'completed',text:'Copy job finished'});
-  assert.equal(done.status,200,JSON.stringify(done.body));session.finish();
-  await until(()=>branches.execution(job.id)?.state==='completed','copy job completion',60000);
+  const rename=hostFs.promises.rename;
+  let editedCut, independentMessage;
+  const confirmedTitles=[];
+  hostFs.promises.rename=async function(from,to,...args){
+   const result=await rename.call(this,from,to,...args);
+   const current=readBranchExpertCopy(store.sqlite,job.id,resource.step_execution_id);
+   if(editedCut||!current?.finalSnapshotSource||current.finalSnapshotReceipt)return result;
+   const checkpointId=current.finalSnapshotSource.checkpointId;
+   const payloadName=createHash('sha256').update(checkpointId).digest('hex')+'.payload';
+   if(path.basename(String(to))!==payloadName||path.basename(path.dirname(String(to)))!=='checkpoint-package-custody')return result;
+   editedCut=checkpointId;
+   assert.notEqual(independentChat.projectId,active.copyProjectId);
+   for(let edit=1;edit<=3;edit++){
+    const title='Independent Agent edit '+edit;
+    assert.equal(f.ok(await f.api('PATCH',`/api/agents/${independentAgent.id}`,{title})).title,title);
+    assert.equal(store.getAgent(independentAgent.id).title,title);
+    const pending=readBranchExpertCopy(store.sqlite,job.id,resource.step_execution_id);
+    assert.equal(pending.finalSnapshotSource.checkpointId,editedCut);
+    assert.equal(pending.finalSnapshotReceipt,undefined,'the edit is confirmed before the gated seal');
+    assert.equal(sourceMutationState().activeCaptures,1);
+    confirmedTitles.push(title);
+   }
+   independentMessage=await f.api('POST',`/api/conversations/${independentChat.id}/messages`,{
+    text:'Independent Chat message during final custody',idempotencyKey:randomUUID(),
+   });
+   return result;
+  };
+  try{
+   const done=await f.tool(session,'ponderosa_update_request',{kind:'completed',text:'Copy job finished'});
+   assert.equal(done.status,200,JSON.stringify(done.body));session.finish();
+   await until(()=>branches.execution(job.id)?.state==='completed','copy job completion',60000);
+  }finally{hostFs.promises.rename=rename;}
   await until(()=>store.sqlite.prepare('SELECT state FROM branch_resources WHERE step_execution_id=?').get(resource.step_execution_id)?.state==='retired','copy retirement after final custody',90000);
   const final=readBranchExpertCopy(store.sqlite,job.id,resource.step_execution_id);
   assert.ok(final.finalSnapshotReceipt);assert.equal(final.finalVerifiedSha256,final.finalSnapshotReceipt.sha256);
+  assert.deepEqual(confirmedTitles,['Independent Agent edit 1','Independent Agent edit 2','Independent Agent edit 3']);
+  assert.equal(final.finalSnapshotSource.checkpointId,editedCut,'independent Project work preserves the active cut');
+  assert.equal(final.finalSnapshotFailures?.length??0,0);
+  assert.equal(store.getAgent(independentAgent.id).title,'Independent Agent edit 3');
+  const saved=f.ok(await independentMessage);
+  assert.equal(store.getCommunicationEvent(independentChat.projectId,saved.communicationEventId)?.text,
+   'Independent Chat message during final custody');
   const finalHistory=await f.api('GET',url+'/copy-history');assert.equal(finalHistory.status,200,'final custody remains readable after cleanup: '+JSON.stringify(finalHistory.body));
   assert.ok(finalHistory.body.runs.some(run=>run.agentId===seed.id),'the approved source snapshot retains the earlier imported Run archive');
   assert.ok(finalHistory.body.runs.some(run=>run.agentId===active.copyAgentId),'the temporary copy Run remains visible');

@@ -1009,9 +1009,14 @@ export class WorkspaceStore {
       event,
       ...(mutation ? { mutation } : {}),
     };
-    // A provider observation only invalidates the status view. No package input changes.
-    const statusObservation = event.type === "provider_status_changed" && !mutation && !event.usageCreditsInvalidated && !event.creditRevokedThrough;
-    appendFsyncedJsonl(this.file, [record], statusObservation ? { observationOnly: true } : undefined);
+    // These notifications carry no source data. Canonical metadata and text
+    // are written and fenced separately by the owning stores.
+    const observation = !mutation && (
+      event.type === "provider_status_changed" && !event.usageCreditsInvalidated && !event.creditRevokedThrough ||
+      event.type === "conversation_changed" && event.action === "message" && !event.importedTitleHistory ||
+      event.type === "project_changed" && event.action === "updated"
+    );
+    appendFsyncedJsonl(this.file, [record], observation ? { observationOnly: true } : undefined);
     this.rememberEvent(record);
     this.project(record);
     return record;

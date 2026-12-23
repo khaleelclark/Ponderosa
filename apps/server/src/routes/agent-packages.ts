@@ -62,14 +62,14 @@ import type {
   ModelOption,
 } from "@ponderosa/core";
 import {
-  beginSourceCapture,commitSourceCapture,releaseSourceCapture,
+  beginSourceCapture,beginProjectSourceCapture,assertSourceCapture,commitSourceCapture,releaseSourceCapture,SourceCaptureChangedError,
   publishManagedArtifactContentsAsync,
   readManagedArtifactContentsAsync,
   readManagedArtifactContent,
   removeManagedArtifactContent,
   makeWorkingFileTransportPart,
   stableJson,
-  importedAgentHistoryPath,
+  importedAgentHistoryPath,managedArtifactContentPath,
   type AgentStore,
   type CoordinationV3Store,
 } from "@ponderosa/agents";
@@ -130,6 +130,7 @@ export interface BranchPackageEngine {
   prepareWorkingDataChild(input:PrepareBranchWorkingDataChildInput,onReceipt:(receipt:BranchWorkingDataPreparation)=>void):Promise<NonNullable<BranchWorkingDataPreparation['reservation']>>;
   applyWorkingData(input:ApplyBranchWorkingDataInput,onReceipt:(receipt:BranchWorkingDataApplication)=>void,signal?:AbortSignal):Promise<BranchWorkingDataApplication>;
   inspectCheckpoint(source:CheckpointPackageSource):Promise<CheckpointPackageStatus>;
+  reconcileExpertFinal(source:CheckpointPackageSource,expected:"capturing"|"retained",replace:()=>void):void;
   captureCheckpoint(source:CheckpointPackageSource,seal?:(receipt:CheckpointPackageReceipt)=>void,options?:{wholeWorkingFolder?:boolean;expertFinal?:()=>void;omitMemory?:boolean}):Promise<CheckpointPackageReceipt>;
   captureExpertSnapshot(source:CheckpointPackageSource,sourceProjectId:string,seal:(receipt:CheckpointPackageReceipt)=>void,attemptId:string,beforeCapture:()=>void):Promise<CheckpointPackageReceipt>;
   expertSourceHoldWitness():string|undefined;
@@ -211,6 +212,27 @@ interface AgentPackageRoutesContext {
   createOperationalNotification: ReturnType<
     typeof createOperationalNotifications
   >["createOperationalNotification"];
+}
+
+/** Descriptor/path signatures bind the retained bytes to the final publication cut. */
+function expertSourceBytes() {
+  const observations = new Map<string, string>();
+  const signature = (stat?: import('node:fs').BigIntStats) => stat
+    ? [stat.dev, stat.ino, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
+    : 'missing';
+  const current = (pathname: string) => signature(syncFs.lstatSync(pathname, { bigint: true, throwIfNoEntry: false }));
+  const record = (pathname: string, sample: string) => {
+    const before = observations.get(pathname);
+    if (before !== undefined && before !== sample) throw new SourceCaptureChangedError();
+    observations.set(pathname, sample);
+  };
+  return {
+    observe: (pathname: string, stat: import('node:fs').BigIntStats) => record(pathname, signature(stat)),
+    read: (pathname: string) => record(pathname, current(pathname)),
+    verify: () => {
+      for (const [pathname, before] of observations) if (current(pathname) !== before) throw new SourceCaptureChangedError();
+    },
+  };
 }
 
 export function registerAgentPackageRoutes(
@@ -883,6 +905,7 @@ export function registerAgentPackageRoutes(
     expertFinal?:()=>void,
     omitMemory=false,
     operatorExport=false,
+    captureBytes?: ReturnType<typeof expertSourceBytes>,
   ): Promise<AgentPortablePackageDto> => {
     if(!Array.isArray(selectedWorkingFiles)||selectedWorkingFiles.some(item=>typeof item!=='string'))throw new AssetError(400,'Select working files as an array of relative paths');
     if(selectedWorkingFiles.length&&requestedMode==='template')throw new AssetError(400,'Selected working files require a full export');
@@ -976,7 +999,7 @@ export function registerAgentPackageRoutes(
     }
     if(!organizationWorkingFolders&&wholeWorkingFolder){
       const sourceRoot=path.resolve(root.workingCopy.rootPath);
-      folderInventories.set(sourceRoot,await inventoryWorkingFolder(sourceRoot,await reviewedSelectionForRoot(sourceRoot),gitCapture,new Map([[sourceRoot,root.id]]),hardlinkCapture,[],operatorExport));
+      folderInventories.set(sourceRoot,await inventoryWorkingFolder(sourceRoot,await reviewedSelectionForRoot(sourceRoot),gitCapture,new Map([[sourceRoot,root.id]]),hardlinkCapture,[],operatorExport,captureBytes?.observe));
     }
     if(hardlinkCapture)await verifyWorkingHardlinkCapture(hardlinkCapture);
     const included = new Set(nodes.map((agent) => agent.id));
@@ -1009,6 +1032,7 @@ export function registerAgentPackageRoutes(
     let retainedImportedBytes = 0;
     for (const agent of workingSet?[]:nodes) {
       const pathname = importedAgentHistoryPath(context.dataDir, agent.projectId, agent.id);
+      captureBytes?.read(pathname);
       try {
         await fs.access(pathname);
       } catch (error) {
@@ -1109,6 +1133,7 @@ export function registerAgentPackageRoutes(
       const flushArtifacts = async (): Promise<void> => {
         if (pendingArtifacts.length === 0) return;
         const batch = pendingArtifacts.splice(0);
+        for (const {artifact} of batch) captureBytes?.read(managedArtifactContentPath(context.dataDir, agent.projectId, artifact.id));
         const bodies = await readManagedArtifactContentsAsync(
           context.dataDir,
           agent.projectId,
@@ -1197,7 +1222,7 @@ export function registerAgentPackageRoutes(
             const key=`${attachment.agentId}:${attachment.id}`;
             let ref=originals.get(key);
             if(!ref) {
-              const content=await assets.content(agent.projectId,attachment.conversationId??attachment.agentId,attachment.id,false);
+              const content=await assets.content(agent.projectId,attachment.conversationId??attachment.agentId,attachment.id,false,captureBytes?.read);
               if(!content||content.body.length!==attachment.size||(attachment.sha256&&createHash('sha256').update(content.body).digest('hex')!==attachment.sha256))throw new AssetError(409,`Attachment ${attachment.id} original is unavailable or changed`);
               reservedArtifactBytes+=content.body.length;
               if(reservedArtifactBytes>AGENT_PACKAGE_ARTIFACT_MAX_BYTES)throw new AssetError(413,'Portable attachment originals exceed the artifact byte limit');
@@ -1240,7 +1265,7 @@ export function registerAgentPackageRoutes(
         retainedOriginal={data,mode:binding.mode,mtime:binding.mtime,...(canonicalGeneratedHooksProof?{canonicalGeneratedHooksProof}:{})};
       }
       const workingFiles=capturesWorkingFiles
-        ? await exportWorkingFiles(agent.workingCopy.rootPath,selectedPaths,AGENT_PACKAGE_ARTIFACT_MAX_BYTES-reservedArtifactBytes,folderInventory?.links,folderInventory?rootReviewedSelection:undefined,retainedOriginal,gitCapture,workingRoots,folderInventory):undefined;
+        ? await exportWorkingFiles(agent.workingCopy.rootPath,selectedPaths,AGENT_PACKAGE_ARTIFACT_MAX_BYTES-reservedArtifactBytes,folderInventory?.links,folderInventory?rootReviewedSelection:undefined,retainedOriginal,gitCapture,workingRoots,folderInventory,captureBytes?.observe):undefined;
       if(workingFiles?.verify)retainedWorkingVerifiers.push(workingFiles.verify);
       if(workingFiles){if(mode!=='full')throw new AssetError(400,'Selected working files require a full export');for(const artifact of workingFiles.artifacts)artifacts.push(admitArtifact(artifact));reservedArtifactBytes+=workingFiles.bytes;}
       portableArtifactBytes = reservedArtifactBytes;
@@ -3429,6 +3454,9 @@ export function registerAgentPackageRoutes(
     prepareWorkingDataChild:(input,onReceipt)=>prepareBranchWorkingDataChild(store,context.workingCopies!,input,onReceipt),
     applyWorkingData:(input,onReceipt,signal)=>withAgentImportAdmission(()=>applyBranchWorkingData(context.dataDir,store,context.workingCopies!,input,onReceipt,signal)),
     inspectCheckpoint:source=>checkpointCustody.inspect(source),
+    reconcileExpertFinal:(source,expected,replace)=>store.sqlite.transaction(
+      ()=>{context.assertLifecycleEffectsSettled();checkpointCustody.reconcileExpertFinal(source,expected,replace);},
+    ).immediate(),
     captureCheckpoint:(source,seal,options)=>withAgentImportAdmission(async()=>{
       const frozen={...source,agentIds:[...source.agentIds],intent:{...source.intent}};
       const status=await checkpointCustody.inspect(frozen);
@@ -3436,15 +3464,27 @@ export function registerAgentPackageRoutes(
       if(status.state!=='missing')throw new Error(`Checkpoint custody ${status.state}; cannot recapture this intent`);
       const memory=options?.omitMemory?undefined:localMemoryFor(app);
       const memoryDatabases=memory?await memory.checkpointSourceDatabases():[];
-      const token=beginSourceCapture(store.sqlite,...memoryDatabases);
+      const expertSource=options?.expertFinal?store.getConversation(frozen.sourceChatId):undefined;
+      const sourceBytes=expertSource?expertSourceBytes():undefined;
+      const token=expertSource
+        ? beginProjectSourceCapture(expertSource.projectId,store.sqlite,...memoryDatabases)
+        : beginSourceCapture(store.sqlite,...memoryDatabases);
       const admit=()=>{
         options?.expertFinal?.();
         const chat=store.getConversation(frozen.sourceChatId);
         if(!chat||!activeChatResourceOwner(store,'chat',chat.id))throw new Error('Checkpoint source Chat unavailable');
         assertCheckpointMembership(frozen.sourceChatId,frozen.agentIds,store.listAgents(chat.projectId,{includePendingCreation:true}));
         for(const id of frozen.agentIds){const agent=store.getAgent(id);if(!agent||!activeChatResourceOwner(store,'agent',id)||store.agentCreationPending(id)||deletingAgentIds.has(id)||deletingConversationIds.has(agent.conversationId)||deletingProjectIds.has(agent.projectId))throw new Error('Checkpoint source membership unavailable');}
-        memory?.assertCheckpointSourceSettled();
+        try{memory?.assertCheckpointSourceSettled();}
+        catch(error){if(expertSource&&error instanceof MemorySourceMutationHold)throw new SourceCaptureChangedError();throw error;}
       };
+      let nextProbe=0;
+      const checkStaging=expertSource?()=>{
+        const now=performance.now();
+        if(now<nextProbe)return;
+        nextProbe=now+50;
+        assertSourceCapture(token);
+      }:undefined;
       try{return await checkpointCustody.capture(frozen,token.boundaryId,async()=>{
         admit();
         const inputs:AgentPackageCompositionInput[]=[];
@@ -3452,13 +3492,19 @@ export function registerAgentPackageRoutes(
         for(const id of frozen.agentIds){
           const agent=store.getAgent(id);
           if(!agent||agent.conversationId!==frozen.sourceChatId||store.agentCreationPending(id)||deletingAgentIds.has(id)||deletingConversationIds.has(agent.conversationId)||deletingProjectIds.has(agent.projectId))throw new Error('Checkpoint source membership unavailable');
-          const portable=await buildPortablePackage(id,'full',false,[],options?.wholeWorkingFolder===true,false,undefined,undefined,undefined,false,options?.expertFinal,options?.omitMemory===true);
+          const portable=await buildPortablePackage(id,'full',false,[],options?.wholeWorkingFolder===true,false,undefined,undefined,undefined,false,options?.expertFinal,options?.omitMemory===true,false,sourceBytes).catch((error:unknown)=>{
+            if(expertSource&&error instanceof MemorySourceMutationHold)throw new SourceCaptureChangedError();
+            sourceBytes?.verify();
+            if(expertSource)assertSourceCapture(token);
+            throw error;
+          });
+          if(expertSource)assertSourceCapture(token);
           capturedBytes+=agentPackageJsonUtf8Bytes(portable);
           if(capturedBytes>AGENT_PACKAGE_MAX_BYTES)throw new Error('Checkpoint source packages exceed package byte limit');
           inputs.push({ref:id,...(agent.managerAgentId&&frozen.agentIds.includes(agent.managerAgentId)?{managerRef:agent.managerAgentId}:{}),package:portable});
         }
         return (await composeAgentPackages(inputs)).package;
-      },(publish,receipt)=>commitSourceCapture(token,()=>{admit();const result:unknown=seal?.(receipt);if(result&&typeof result==='object'&&'then' in result)throw new Error('Checkpoint sealing must be synchronous');publish();}));}finally{releaseSourceCapture(token);}
+      },(publish,receipt)=>commitSourceCapture(token,()=>{admit();sourceBytes?.verify();const result:unknown=seal?.(receipt);if(result&&typeof result==='object'&&'then' in result)throw new Error('Checkpoint sealing must be synchronous');publish();}),checkStaging);}finally{releaseSourceCapture(token);}
     }),
     captureExpertSnapshot:(source,sourceProjectId,seal,attemptId,beforeCapture)=>withAgentImportAdmission(async()=>{
       const frozen={...source,agentIds:[...source.agentIds],intent:{...source.intent}};

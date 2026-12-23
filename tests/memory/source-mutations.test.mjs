@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {spawnSync} from 'node:child_process';
 import Database from 'better-sqlite3';
 import {AuthorityStorage} from '../../apps/server/dist/local-memory-authority.js';
 import {memorySourceMutations} from '../../apps/server/dist/memory-source-mutations.js';
@@ -20,6 +21,19 @@ test('remote writes invalidate capture and failed settlement remains held across
     const restarted=memorySourceMutations(directory);
     assert.equal(restarted.hasActiveMutation(),false);
     assert.throws(()=>restarted.assertSettled(),/reconciliation/);
+    const journal=new URL('../../apps/server/dist/memory-source-mutations.js',import.meta.url).href;
+    const boundary=new URL('../../packages/agents/dist/source-capture-boundary.js',import.meta.url).href;
+    const child=spawnSync(process.execPath,['--input-type=module','-e',`
+      import assert from 'node:assert/strict';
+      import {memorySourceMutations} from ${JSON.stringify(journal)};
+      import {sourceMutationState} from ${JSON.stringify(boundary)};
+      assert.equal(sourceMutationState().uncertainWriters,0);
+      const reopened=memorySourceMutations(process.argv[1]);
+      assert.equal(reopened.hasActiveMutation(),false);
+      assert.throws(()=>reopened.assertSettled(),/reconciliation/);
+    `,directory],{encoding:'utf8',timeout:10000});
+    assert.ifError(child.error);
+    assert.equal(child.status,0,child.stderr);
   }finally{db.close();await rm(directory,{recursive:true,force:true});}
 });
 

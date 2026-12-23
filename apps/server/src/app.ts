@@ -1699,7 +1699,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
   });
 
   const branches=new BranchStore(store.sqlite,coordinationV3,(projectId,eventId)=>store.getCommunicationEvent(projectId,eventId));
-  const deleteBranchAgents=async(ids:string[])=>{
+  const deleteBranchAgents=async(ids:string[],requireCurrentOwner?:()=>void)=>{
+    requireCurrentOwner?.();
     const selected=new Set(ids);
     for(const receipt of store.listPendingAgentDeletionReceipts()){
       if(receipt.deletedAgentIds.some(id=>selected.has(id))){
@@ -1707,6 +1708,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
         if(!await processAgentDeletionCleanup(receipt)){const current=store.getAgentDeletionReceiptByPreviewHash(receipt.previewHash);throw new Error(isMemoryCleanupHold(current?.lastError)?current!.lastError!:'Branch Agent cleanup remains pending');}
       }
     }
+    requireCurrentOwner?.();
     const roots=ids.filter(id=>store.getAgent(id));if(!roots.length)return;
     const owner=store.getConversation(store.getAgent(roots[0]!)!.conversationId??'');
     if(!owner?.branchId)throw new Error('Branch Agent owner is unavailable');
@@ -1716,7 +1718,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
       if(chat?.branchId!==owner.branchId||chat.executionId!==owner.executionId)throw new Error('Branch cleanup would affect an unrelated Agent');
       if(!owner.executionId&&!store.sqlite.prepare("SELECT 1 FROM branch_installation_resources WHERE branch_id=? AND local_id=? AND state IN ('staging','retiring')").get(owner.branchId,agent.id))throw new Error('Branch cleanup would affect an active or unowned installed Agent');
     }
-    const result=await commitAgentDeletion(roots,preview.previewHash);
+    const result=await commitAgentDeletion(roots,preview.previewHash,undefined,undefined,requireCurrentOwner);
     if(!result.deleted||result.cleanupPending){const receipt=store.getAgentDeletionReceiptByPreviewHash(preview.previewHash);throw new Error(isMemoryCleanupHold(receipt?.lastError)?receipt!.lastError!:'Branch Agent cleanup remains pending');}
   };
   const deleteBranchChat=async(id:string,expectedAgentIds?:string[])=>{

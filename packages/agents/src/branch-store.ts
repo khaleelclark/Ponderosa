@@ -2519,11 +2519,11 @@ export class BranchStore {
       (SELECT 1 FROM branch_paths p WHERE p.execution_id=e.id AND p.state IN ('active','waiting','joining','canceling'))))
       OR (r.state='retired' AND (EXISTS(SELECT 1 FROM conversations c WHERE c.id=r.chat_id)
         OR EXISTS(SELECT 1 FROM conversation_deletion_receipts d WHERE d.conversation_id=r.chat_id AND (d.storage_cleanup_completed=0 OR d.server_cleanup_completed=0)))))`;
-  resourceCleanupCandidates(): Array<{ stepExecutionId: string; agentIds: string[]; chatId?: string; branchId: string; executionId: string }> {
+  resourceCleanupCandidates(): Array<{ stepExecutionId: string; generation: number; agentIds: string[]; chatId?: string; branchId: string; executionId: string }> {
     let rows=this.rows(`SELECT r.rowid position,r.* ${this.resourceCleanupQuery} AND r.rowid>? AND r.rowid<=? ORDER BY r.rowid LIMIT 20`,this.cleanupCursor,this.cleanupCeiling);
     if(!rows.length){this.cleanupCursor=0;this.cleanupCeiling=this.row("SELECT COALESCE(MAX(rowid),0) n FROM branch_resources")!.n;rows=this.rows(`SELECT r.rowid position,r.* ${this.resourceCleanupQuery} AND r.rowid<=? ORDER BY r.rowid LIMIT 20`,this.cleanupCeiling)}
     if(rows.length)this.cleanupCursor=rows.at(-1)!.position;
-    return rows.map(r=>({stepExecutionId:r.step_execution_id,chatId:r.chat_id??undefined,branchId:this.execution(r.execution_id)!.branchId,executionId:r.execution_id,agentIds:this.rows("SELECT agent_id FROM branch_resource_members WHERE step_execution_id=? ORDER BY agent_id",r.step_execution_id).map(m=>m.agent_id)}));
+    return rows.map(r=>({stepExecutionId:r.step_execution_id,generation:r.generation,chatId:r.chat_id??undefined,branchId:this.execution(r.execution_id)!.branchId,executionId:r.execution_id,agentIds:this.rows("SELECT agent_id FROM branch_resource_members WHERE step_execution_id=? ORDER BY agent_id",r.step_execution_id).map(m=>m.agent_id)}));
   }
   generationExitCapture(executionId:string,stepId:string,generation:number){return readGenerationExitCapture(this.sqlite,executionId,stepId,generation);}
   fenceGenerationExit(stepId:string){return this.unitTransaction(()=>fenceGenerationExitCapture(this.sqlite,stepId)).immediate();}
@@ -2662,8 +2662,9 @@ export class BranchStore {
       reserveBranchExpertFinal(this.sqlite,executionId,stepId,source,fenceSha256);return source;
     }).immediate();
   }
-  retryExpertFinal(executionId:string,stepId:string,previous:import('@ponderosa/core').CheckpointPackageSource):void {
-    this.unitTransaction(()=>renewBranchExpertFinal(this.sqlite,executionId,stepId,previous,{...previous,checkpointId:randomUUID()}))();
+  retryExpertFinal(executionId:string,stepId:string,previous:import('@ponderosa/core').CheckpointPackageSource,reason:import("./branch-expert-copy.js").ExpertFinalRetryReason="source_changed"):void {
+    const replacement=reason==="source_changed"||reason==="interrupted"?{...previous,checkpointId:randomUUID()}:undefined;
+    this.unitTransaction(()=>renewBranchExpertFinal(this.sqlite,executionId,stepId,previous,reason,replacement))();
   }
   sealExpertFinal(executionId:string,stepId:string,receipt:import('@ponderosa/core').CheckpointPackageReceipt):void {
     if(!this.sqlite.inTransaction)throw Error('Expert final seal requires the package owner transaction');
@@ -2718,6 +2719,8 @@ export class BranchStore {
     if(actionProvenance&&stableJson(actionProvenance)!==stableJson(BRANCH_RESOURCE_RETIREMENT_ACTION_PROVENANCE))throw Error('Unknown resource retirement provenance');
     this.unitTransaction(()=>{
       const r=this.row("SELECT * FROM branch_resources WHERE step_execution_id=?",stepExecutionId); if(!r)return;
+      const expert=readBranchExpertCopy(this.sqlite,r.execution_id,stepExecutionId);
+      if(expert?.state==='active'&&expert.copyChatId)requireGenerationExitDeletionReady(this.sqlite,{conversationId:expert.copyChatId});
       if(r.state==='retired'){this.run('UPDATE branch_resources SET error=NULL WHERE step_execution_id=?',stepExecutionId);this.run('DELETE FROM branch_retirement_errors WHERE resource_id=?',r.chat_id);return;}
       const ids=this.rows("SELECT agent_id FROM branch_resource_members WHERE step_execution_id=?",stepExecutionId).map(m=>m.agent_id);
       if(!this.resourceCanRetire(stepExecutionId,ids) || this.row("SELECT 1 FROM branch_resource_members m JOIN agents a ON a.id=m.agent_id WHERE m.step_execution_id=? AND a.deleted_at IS NULL",stepExecutionId))throw new Error("Resource retirement is no longer eligible");

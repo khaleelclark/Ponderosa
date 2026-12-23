@@ -5,9 +5,11 @@ import {randomUUID} from 'node:crypto';
  * This is not a provider checkpoint or a lock on user working folders. */
 export interface SourceCaptureToken { readonly kind: "source_capture";readonly boundaryId:string }
 type Stamp = { changes: bigint; data: bigint; schema: bigint };
-const cuts = new WeakMap<SourceCaptureToken, { epoch: bigint; databases: Array<{ db: Database.Database; stamp: Stamp }> }>();
+type Cut = { epoch: bigint; projectId?: string; databases: Array<{ db: Database.Database; stamp: Stamp }> };
+const cuts = new WeakMap<SourceCaptureToken, Cut>();
 const activeCaptures=new Set<SourceCaptureToken>();
 let epoch = 0n;
+let asyncEpoch = 0n;
 const writers = new Set<object>();
 const uncertain = new Set<string>();
 
@@ -28,6 +30,7 @@ function stamp(db: Database.Database, allowTransaction = false): Stamp {
 export function beginSourceMutation(): (unknownOutcome?: string) => void {
   const writer = {};
   writers.add(writer);
+  asyncEpoch++;
   epoch++;
   let finished = false;
   return (unknownOutcome?: string) => {
@@ -49,11 +52,54 @@ export async function withSourceMutation<T>(work: () => Promise<T>): Promise<T> 
 export function touchSourceMutation(): void { epoch++; }
 
 export function beginSourceCapture(...databases: Database.Database[]): SourceCaptureToken {
+  return beginCapture(databases);
+}
+
+export function beginProjectSourceCapture(projectId: string, ...databases: Database.Database[]): SourceCaptureToken {
+  if (!projectId) throw new SourceCaptureChangedError();
+  return beginCapture(databases, projectId);
+}
+
+function beginCapture(databases: Database.Database[], projectId?: string): SourceCaptureToken {
   if (!databases.length || writers.size || uncertain.size) throw new SourceCaptureChangedError();
   const token: SourceCaptureToken = Object.freeze({ kind: "source_capture",boundaryId:randomUUID() });
-  cuts.set(token, { epoch, databases: [...new Set(databases)].map(db => ({ db, stamp: stamp(db) })) });
+  cuts.set(token, { epoch, projectId, databases: [...new Set(databases)].map(db => ({ db, stamp: stamp(db) })) });
   activeCaptures.add(token);
   return token;
+}
+
+/**
+ * Credit an audited synchronous effect on one exact connection. Calling this
+ * requires proof that all canonical and derived effects belong to projectId,
+ * or are transient bookkeeping with no capture inputs when projectId is null.
+ * Only continuously valid cuts are advanced. A rollback, async writer, foreign
+ * connection commit, or unclassified gap cannot be credited by a later write.
+ */
+export function observeIndependentSourceWrite<T>(db: Database.Database, projectId: string | null, write: () => T): T {
+  if (!activeCaptures.size || writers.size || uncertain.size || db.inTransaction) return write();
+  const witnessed = [...activeCaptures].flatMap(token => {
+    const cut = cuts.get(token);
+    if (!cut?.projectId || cut.projectId === projectId || !cut.databases.some(entry => entry.db === db)) return [];
+    try { validate(token); } catch { return []; }
+    return [cut];
+  });
+  const beforeAsync = asyncEpoch;
+  const result = write();
+  if (beforeAsync !== asyncEpoch || writers.size || uncertain.size ||
+      result && typeof (result as {then?: unknown}).then === 'function') return result;
+  for (const cut of witnessed) {
+    try {
+      const observed = cut.databases.map(entry => {
+        const after = stamp(entry.db);
+        if (after.data !== entry.stamp.data || after.schema !== entry.stamp.schema ||
+            entry.db !== db && after.changes !== entry.stamp.changes) throw new SourceCaptureChangedError();
+        return { db: entry.db, stamp: after };
+      });
+      cut.databases = observed;
+      cut.epoch = epoch;
+    } catch { /* Preserve the original stamps so publication fails closed. */ }
+  }
+  return result;
 }
 
 /** Call after fsync of every independently retained byte, without an await

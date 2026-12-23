@@ -1,3 +1,4 @@
+import { observeIndependentSourceWrite } from './source-capture-boundary.js';
 import type {WorkingFileTransportPart} from "./working-file-transport.js";
 import { uncertainContextRecoverySourceSql, stoppedContextSourceSql, stoppedContextRecoverySourceSql } from './coordination-v3-context-recovery-authority.js';
 import type {CanonicalGeneratedHooksProof} from '@ponderosa/core';
@@ -420,7 +421,7 @@ export class AgentStore extends AgentEventSessionFacade {
    * making transport retries idempotent while detecting identity collisions.
    */
   appendCommunicationEvent(input: CommunicationEvent): { event: CommunicationEvent; replayed: boolean } {
-    return this.projectionProgress.run([
+    const append = () => this.projectionProgress.run([
       communicationEventsPath(this.dataDirectory, input.projectId),
       communicationProjectionsPath(this.dataDirectory, input.projectId),
     ], () => {
@@ -441,6 +442,10 @@ export class AgentStore extends AgentEventSessionFacade {
       );
       return result;
     });
+    // Plain human broadcasts only append to the validated Project journal and its indexes.
+    return input.intent === "broadcast" && input.sender.kind === "user" &&
+      !input.attachments?.length && !input.artifactIds?.length && !input.document
+      ? observeIndependentSourceWrite(this.client, input.projectId, append) : append();
   }
 
   private ensureCommunicationBehaviorProjections(event: CommunicationEvent): void {
@@ -1658,7 +1663,7 @@ export class AgentStore extends AgentEventSessionFacade {
   ): ConversationMessageDto | undefined {
     const conversation = this.getConversation(conversationId);
     if (!conversation) return undefined;
-    return this.projectionProgress.run([
+    const append = () => this.projectionProgress.run([
       conversationJsonPath(this.dataDirectory, conversation.projectId, conversationId),
       messageDispatchesPath(this.dataDirectory, conversation.projectId),
       communicationProjectionsPath(this.dataDirectory, conversation.projectId),
@@ -1672,6 +1677,13 @@ export class AgentStore extends AgentEventSessionFacade {
         messageReceiptKey,
         communicationEventId,
       ));
+    // This projection touches only the validated Chat, its Project journals
+    // and the append-only delivery order cursor (not an export input).
+    const event = communicationEventId && this.getCommunicationEvent(conversation.projectId, communicationEventId);
+    return event && event.intent === "broadcast" && event.sender.kind === "user" &&
+      event.conversationId === conversationId && channel === "main" && !authorAgentId &&
+      !input.attachments?.length && !input.artifactIds?.length && !deliveryIntents?.length
+      ? observeIndependentSourceWrite(this.client, conversation.projectId, append) : append();
   }
 
   getConversationDeliveryIntents(conversationId: string, createdAtOrAfter?: string): Array<{
@@ -1952,8 +1964,11 @@ export class AgentStore extends AgentEventSessionFacade {
   updateAgent(id: string, patch: UpdateAgentRequest): AgentDto | undefined {
     const agent = this.getAgent(id);
     if (!agent) return undefined;
-    return this.projectionProgress.run([agentJsonPath(this.dataDirectory, agent.projectId, id)],
+    const update = () => this.projectionProgress.run([agentJsonPath(this.dataDirectory, agent.projectId, id)],
       () => this.agentManagement.updateAgent(id, patch));
+    // A title edit writes this Agent and its Project-local handle reservation.
+    return patch.title !== undefined && Object.entries(patch).every(([key, value]) => key === "title" || value === undefined)
+      ? observeIndependentSourceWrite(this.client, agent.projectId, update) : update();
   }
 
   /** Internal installation compensation; preserves the exact reserved handle. */
