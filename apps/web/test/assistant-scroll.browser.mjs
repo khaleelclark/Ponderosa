@@ -70,24 +70,39 @@ test(`Assistant follows the bottom through resize and elastic scroll in ${engine
     await region.focus();
     await wheelUp(440);
     await latest.waitFor();
-    await region.evaluate(el => {
+    await region.evaluate((el, delayEnd) => {
       const row = el.querySelector('.chat-message-frame:last-of-type');
+      let trustedEnd = false;
+      if (delayEnd) el.addEventListener('keydown', event => {
+        trustedEnd = event.isTrusted && event.key === 'End' && document.activeElement === el;
+      }, {once:true});
       const content = el.firstElementChild;
       // Simulate a row expanding before React processes the scroll at the old end.
-      const grow = () => {
+      const grow = event => {
         if (el.scrollHeight-el.clientHeight-el.scrollTop > 1) return;
         el.removeEventListener('scroll',grow,true);
         content.style.paddingBottom = `${(parseInt(content.style.paddingBottom,10) || 0) + 96}px`;
         row.dataset.resizedDuringScroll = 'true';
+        if (delayEnd && trustedEnd && event.isTrusted) {
+          // Delay consumption of the final native sample past the gesture window.
+          const start = performance.now();
+          while (performance.now() - start < 260) { /* Hold the renderer. */ }
+          row.dataset.endStallMs = String(performance.now() - start);
+        }
       };
       el.addEventListener('scroll',grow,true);
-    });
+    }, input === 'End');
     if (input === 'wheel') {
       await wheel(600);
     } else {
       await page.keyboard.press('End');
     }
-    await region.locator('[data-resized-during-scroll]').waitFor();
+    const resized = region.locator('[data-resized-during-scroll]');
+    await resized.waitFor();
+    if (input === 'End') {
+      assert(Number(await resized.getAttribute('data-end-stall-ms')) >= 260,
+        'A focused trusted End reaches the old boundary before the delayed notification');
+    }
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert(await distance() <= 1, `${input} returned to a ${await distance()}px gap`);
     assert(await latest.isHidden());
@@ -107,7 +122,9 @@ test(`Assistant follows the bottom through resize and elastic scroll in ${engine
       return stable;
     },'settled reading position');
     const anchor = await region.evaluate(el => {
-      el.querySelector('[data-resized-during-scroll]').removeAttribute('data-resized-during-scroll');
+      const resized = el.querySelector('[data-resized-during-scroll]');
+      delete resized.dataset.endStallMs;
+      delete resized.dataset.resizedDuringScroll;
       const top = el.getBoundingClientRect().top;
       const row = [...el.querySelectorAll('.chat-message-frame')].find(row => row.getBoundingClientRect().bottom > top);
       const body = row.querySelector('.chat-message-body');

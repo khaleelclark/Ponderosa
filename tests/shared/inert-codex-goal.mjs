@@ -48,7 +48,13 @@ function nativeProcess(config){
    // A real persisted active goal may resume autonomous work: the host must
    // inspect it before issuing thread/resume after an uncertain interruption.
    if(request.method==='thread/resume'&&saved.goal?.status==='active')after=()=>start('unowned-resumed-goal');
-  }else if(request.method==='turn/start'){result={turn:{id:'ordinary-'+(sequence+1)}};after=()=>start('ordinary');}
+  }else if(request.method==='turn/start'){
+   if(config.bufferPriorOrdinaryTurn){
+    start('prior');text('Prior result must not settle the new Run.');complete();
+   }
+   result={turn:{id:'ordinary-'+(sequence+1)}};
+   if(!config.bufferPriorOrdinaryTurn)after=()=>start('ordinary');
+  }
   else if(request.method==='thread/goal/get')result={goal:saved.goal};
   else if(request.method==='thread/goal/set'){
    if(request.params.threadId!==saved.threadId)throw Error('Wrong goal thread');
@@ -68,6 +74,7 @@ function nativeProcess(config){
   let input;try{input=JSON.parse(fs.readFileSync(config.command,'utf8'));if(input.targetPid!==process.pid)return;fs.unlinkSync(config.command);}catch{return;}
   try{
    if(input.op==='reply'){if(!turn)throw Error('No current native turn');emit({id:910001,method:'item/tool/call',params:{threadId:saved.threadId,turnId:turn,callId:'canonical-reply-'+sequence,tool:'ponderosa_message',arguments:{text:input.text}}});}
+   else if(input.op==='start-ordinary'&&config.bufferPriorOrdinaryTurn&&!turn)start('ordinary');
    else if(input.op==='text')text(input.text);
    else if(input.op==='complete'){if(input.text)text(input.text);complete();}
    else if(input.op==='next'){if(saved.goal.status!=='active'||turn)throw Error('Native campaign is not between active cycles');start('goal');}
@@ -78,11 +85,11 @@ function nativeProcess(config){
  },10);
 }
 
-export async function inertCodexGoal(root,{dropResumeAcknowledgement=false,freshGoal=false,normalizeObjective=false}={}){
+export async function inertCodexGoal(root,{dropResumeAcknowledgement=false,freshGoal=false,normalizeObjective=false,bufferPriorOrdinaryTurn=false}={}){
  const bin=path.join(root,'inert-codex-goal'),log=bin+'.jsonl',state=bin+'.state.json',command=bin+'.command.json';
  const threadId='inert-goal-thread';
  await writeFile(state,JSON.stringify({threadId,goal:freshGoal?null:{threadId,objective:'Preserve the entire original goal objective.',status:'paused',tokenBudget:1000,tokensUsed:0,timeUsedSeconds:0,createdAt:1700000000,updatedAt:1700000000}}));
- await writeFile(bin,'#!'+process.execPath+'\n('+nativeProcess.toString()+')('+JSON.stringify({log,state,command,dropResumeAcknowledgement,normalizeObjective})+');\n');await chmod(bin,0o700);
+ await writeFile(bin,'#!'+process.execPath+'\n('+nativeProcess.toString()+')('+JSON.stringify({log,state,command,dropResumeAcknowledgement,normalizeObjective,bufferPriorOrdinaryTurn})+');\n');await chmod(bin,0o700);
  const requests=async()=>{try{return (await readFile(log,'utf8')).split('\n').filter(Boolean).map(JSON.parse);}catch(error){if(error.code==='ENOENT')return [];throw error;}};
  return {adapter:new CodexAdapter({bin,killGraceMs:100}),threadId,requests,state:async()=>JSON.parse(await readFile(state,'utf8')),
   async control(op,fields={}){

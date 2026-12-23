@@ -556,7 +556,9 @@ export class CodexAppServerSession implements RuntimeSession {
   private terminalCheckAt?: number;
   private closingNativeTasks = false;
   private activeTurnId?: string;
+  private streamAdmission?: { turnId: string };
   private observedTurnStarts = 0;
+  private submittingTurns?: Map<string, { observedAt: number; completed: boolean }>;
   private goalOwned = false;
   private goalStatus?: NativeGoalSnapshot["status"];
   private goalMarkerEmitted = false;
@@ -1034,6 +1036,15 @@ export class CodexAppServerSession implements RuntimeSession {
         this.observedTurnStarts++;
       }
       if (notification.method === "turn/completed" && turn?.id === this.activeTurnId) this.activeTurnId = undefined;
+      if (this.submittingTurns && typeof turn?.id === "string" && turn.id && turn.id.length <= 1024 &&
+          (notification.method === "turn/started" || notification.method === "turn/completed")) {
+        const prior = this.submittingTurns.get(turn.id);
+        if (!prior && this.submittingTurns.size >= 1_000) throw new Error("Too many native turns before acceptance");
+        this.submittingTurns.set(turn.id, {
+          observedAt: prior?.observedAt ?? this.observedTurnStarts,
+          completed: notification.method === "turn/completed",
+        });
+      }
     }
     if (compact && !compact.closed && params?.threadId === this.engineAgentId) {
       const turn = object(params.turn);
@@ -1161,6 +1172,7 @@ export class CodexAppServerSession implements RuntimeSession {
           (create && Object.hasOwn(create,"tokenBudget") && goal.tokenBudget !== create.tokenBudget))
         throw new Error("Native goal activation changed the requested objective or budget");
       input.assertCurrent?.();
+      this.streamAdmission = undefined;
     } catch (error) {
       try { await this.close(); } catch { /* host cleanup retains the registered process */ }
       throw new Error("Native goal activation outcome is unknown; do not repeat it", {cause:error});
@@ -1193,6 +1205,7 @@ export class CodexAppServerSession implements RuntimeSession {
       if (this.activeTurnId) throw new Error("Native review requires an idle session");
       const turnId = await startCodexReview(this.rpc, this.engineAgentId, input.nativeAction);
       this.activeTurnId = this.lastCompletedTurnId === turnId ? undefined : turnId;
+      this.streamAdmission = { turnId };
       return { turnId };
     }
     const prompt = this.seedHistory.length > 0
@@ -1211,6 +1224,8 @@ export class CodexAppServerSession implements RuntimeSession {
     this.seedHistory.splice(0);
     const providerModelGeneration = this.providerModelGeneration;
     input.beforeSubmit?.();
+    const submittingTurns = new Map<string, { observedAt: number; completed: boolean }>();
+    this.submittingTurns = submittingTurns;
     const response = await this.rpc.request<TurnResponse>("turn/start", {
       threadId: this.engineAgentId,
       input: content,
@@ -1219,10 +1234,14 @@ export class CodexAppServerSession implements RuntimeSession {
       serviceTier: serviceTierForSpeed(input.speed),
       ...(input.effort ? { effort: input.effort } : {}),
       ...(input.nativeAction?.kind === "structured" ? { outputSchema: input.nativeAction.outputSchema } : {}),
-    }, null);
+    }, null).finally(() => { this.submittingTurns = undefined; });
     if(typeof response?.turn?.id!=="string"||!response.turn.id.trim()||response.turn.id.length>1024)
       throw new Error("Native turn acceptance has no valid turn identity");
-    this.activeTurnId = this.lastCompletedTurnId === response.turn.id ? undefined : response.turn.id;
+    const accepted = submittingTurns.get(response.turn.id);
+    // Only lifecycle evidence for the accepted ID can supersede the RPC receipt.
+    if (!accepted || this.observedTurnStarts === accepted.observedAt) {
+      this.activeTurnId = (accepted?.completed ?? this.lastCompletedTurnId === response.turn.id) ? undefined : response.turn.id;
+    }
     const acceptedModel = input.model?.trim() || this.activeModel;
     // A matching-thread model notification is more authoritative than RPC
     // success, including when it arrives before this continuation resumes.
@@ -1231,6 +1250,7 @@ export class CodexAppServerSession implements RuntimeSession {
       this.invalidateCapabilities();
     }
     input.assertCurrent?.();
+    this.streamAdmission = { turnId: response.turn.id };
     input.onVerifiedInput?.();
     return { turnId: response.turn.id };
   }
@@ -1333,6 +1353,7 @@ export class CodexAppServerSession implements RuntimeSession {
   private async *eventStream(): AsyncIterable<AgentEvent> {
     // The transport may have observed completion before this queued reader advances.
     let eventTurnId = this.activeTurnId;
+    let streamAdmission: typeof this.streamAdmission;
     let consumedTurnStarts = 0;
     let heldCompletion: Extract<AgentEvent, {type:"turn_done"}> | undefined;
     let heldCompletionTurnId: string | undefined;
@@ -1376,6 +1397,11 @@ export class CodexAppServerSession implements RuntimeSession {
     const responseText = new CodexResponseText(this.engineAgentId);
     let finalSnapshot: Extract<AgentEvent, {type:"response_text"}> | undefined;
     for await (const notification of this.rpc.notifications) {
+      if (streamAdmission !== this.streamAdmission) {
+        streamAdmission = this.streamAdmission;
+        eventTurnId = streamAdmission?.turnId;
+        finalSnapshot = undefined;
+      }
       if (this.goalOwned && !this.goalMarkerEmitted) {
         this.goalMarkerEmitted = true;
         yield goalMarker("running");
@@ -1419,9 +1445,13 @@ export class CodexAppServerSession implements RuntimeSession {
         if (notification.method === "turn/started") {
           const turn = object(params.turn);
           if (typeof turn?.id !== "string" || !turn.id) throw new Error("Native turn start has no identity");
+          consumedTurnStarts++;
+          // A buffered start cannot replace the accepted turn. Native goal
+          // continuations may advance only after a held completion.
+          if (streamAdmission && turn.id !== eventTurnId &&
+              (eventTurnId || !this.goalOwned || !heldCompletion)) continue;
           eventTurnId = turn.id;
           finalSnapshot = undefined;
-          consumedTurnStarts++;
         } else if (notification.method === "turn/completed") {
           if (object(params.turn)?.id !== eventTurnId || !eventTurnId) continue;
         } else if (params.turnId !== eventTurnId || !eventTurnId) continue;

@@ -1228,15 +1228,29 @@ for(const engine of ['codex','claude'])test(`UI026 legacy invoked recovery recon
   const progress={phase:'held',updatedAt:new Date().toISOString(),sourceWork:'held_unknown',nativeInvoked:true};
   store.sqlite.prepare('UPDATE provider_context_recovery_requests SET progress_json=? WHERE id=?').run(JSON.stringify(progress),request.request.id);
   assert.equal(store.sqlite.prepare("SELECT count(*) n FROM events WHERE agent_id=? AND type='context_usage' AND json_extract(payload_json,'$.providerCommand.invocationId')=?").get(agent.id,request.request.id).n,0);
-  await f.send(agent.id,'Reply to this new independent message.',{attachmentIds:[currentAsset.id]});
-  const reply=await until(async()=>{const detail=await f.detail(agent.id);return detail.messages.some(message=>message.role==='assistant'&&message.text)&&detail;},'new ordinary reply after automatic canonical reconstruction',5000);
+  const sent=await f.send(agent.id,'Reply to this new independent message.',{attachmentIds:[currentAsset.id]});
+  const savedAt=performance.now();
+  const reply=await until(()=>store.sqlite.prepare(`SELECT reply.run_id,reply.satisfied_communication_id
+    FROM required_reply_obligations reply JOIN agent_activations a ON a.id=reply.source_activation_id
+    WHERE a.agent_id=? AND json_extract(a.payload_json,'$.communication.eventId')=?
+      AND reply.state='satisfied' AND reply.satisfied_communication_id IS NOT NULL`).get(agent.id,sent.communicationEventId),
+    'exact new ordinary reply after automatic canonical reconstruction');
+  const canonicalAt=performance.now();
+  const projection=await until(async()=>(await f.detail(agent.id)).messages.find(message=>
+    message.role==='assistant'&&message.communicationEventId===reply.satisfied_communication_id),
+    'projection of the exact new ordinary reply');
+  assert.ok(projection.text);
+  assert.equal(store.getCommunicationEvent(chat.projectId,reply.satisfied_communication_id)?.text,projection.text);
+  assert.equal(store.sqlite.prepare("SELECT count(*) n FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn' AND state='acknowledged'").get(reply.run_id).n,1);
+  t.diagnostic(`Saved input to canonical reply: ${Math.round(canonicalAt-savedAt)} ms. Reply receipt to observed projection: ${Math.round(performance.now()-canonicalAt)} ms.`);
   assert.ok(JSON.stringify(f.turns.at(-1).history).includes('historical.txt'),'Authorized frozen history preserves its attachment reference');
   const paths=runtimeAttachmentPaths(f.turns.at(-1).input.prompt);
   assert.ok(paths.length);assert.ok((await Promise.all(paths.map(path=>readFile(path,'utf8')))).includes('Current attachment bytes'));
   const recovered=store.sqlite.prepare('SELECT state,progress_json FROM provider_context_recovery_requests WHERE id=?').get(request.request.id),p=JSON.parse(recovered.progress_json);
   assert.equal(p.phase,'canonical_reconstructed');assert.equal(p.usedTokens,undefined);assert.equal(p.contextUsageEventSequence,undefined);assert.equal(recovered.state,'dismissed');assert.ok(p.reconstructionRolloverId);
   assert.equal(f.commands.length,1,'Already-invoked compaction is never repeated');assert.equal(f.turns.length,2,'One old turn and one independent new turn');assert.notEqual(f.turns.at(-1).sessionId,boundary.providerSessionId);
-  assert.match(f.turns.at(-1).input.prompt,/uncertain.*history|history.*uncertain/i);assert.match(f.turns.at(-1).input.prompt,/Reply to this new independent message/);
+  assert.ok(/uncertain.*history|history.*uncertain/i.test(f.turns.at(-1).input.prompt),'Fresh packet frames the uncertain work as history');
+  assert.ok(f.turns.at(-1).input.prompt.includes('Reply to this new independent message'),'Fresh packet includes the independent marker');
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId),original);
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_run_activations WHERE run_id=? ORDER BY activation_id').all(boundary.sourceRunId),links);
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_prompt_injections WHERE run_id=? ORDER BY id').all(boundary.sourceRunId),injections);

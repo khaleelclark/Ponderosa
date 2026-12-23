@@ -17,6 +17,29 @@ const quiet = detail => !detail.coordinationV3.activeRun &&
   !detail.coordinationV3.activations.some(a => ['pending','retry_pending','leased','attached'].includes(a.state));
 const reconciliation = (f, chat) => f.api('GET', `/api/projects/${chat.projectId}/communication-reconciliation`);
 
+async function settleCompletedHandoff(f, manager, worker, managerSession) {
+  const final = 'The controlled worker result has been integrated.';
+  // The result callback inherits the initiating user's final-reply obligation.
+  f.plans.set(manager.id, [{output: false, run: async session => {
+    f.ok(await f.tool(session, 'ponderosa_message', {
+      intent: 'direct_to_user', text: final, taskDelivery: 'final',
+    }));
+  }}]);
+  f.sessions.get(worker.id).finish();
+  managerSession.finish();
+  await until(async () => quiet(await f.detail(manager.id)) && quiet(await f.detail(worker.id)),
+    'owned work settled after the final handoff');
+  const detail = await f.detail(manager.id);
+  assert.equal(detail.messages.filter(message => message.text === final).length, 1);
+  assert.equal(f.turns.filter(turn => turn.agentId === manager.id).length, 2);
+  assert.equal(f.turns.filter(turn => turn.agentId === worker.id).length, 1);
+  const activations = detail.coordinationV3.activations;
+  assert.deepEqual(activations.filter(activation => activation.kind === 'coordination_outcome')
+    .map(activation => activation.state), ['consumed']);
+  assert.equal(activations.some(activation => activation.kind === 'required_reply_recovery'), false);
+}
+
+
 const recoveryCases=['replay','restart'].flatMap(recover=>[0,1,2,3,'team-metadata','author-metadata','peer-metadata'].map(after=>[recover,after,'codex']));
 recoveryCases.push(['replay','author-metadata','claude'], ['restart','author-metadata','claude']);
 for (const [recover,after,engine] of recoveryCases) {
@@ -84,9 +107,9 @@ for (const [recover,after,engine] of recoveryCases) {
         assert.deepEqual(afterReplay[i].coordinationV3.activations,before[i].coordinationV3.activations);
       }
     } else {
-      f.plans.set(manager.id,[{output:false,run:async()=>{}}]);
-      f.sessions.get(worker.id).finish();managerSession.finish();
-      await until(async()=>quiet(await f.detail(manager.id))&&quiet(await f.detail(worker.id)),'owned work settled before restart');
+      await settleCompletedHandoff(f, manager, worker, managerSession);
+      assert.equal((await reconciliation(f,chat)).body.missingProjectionMetadataEventIds.includes(eventId),after!==3,
+        'the durable projection cut is still present before restart');
       const before=[await f.detail(manager.id),await f.detail(worker.id)];
       await f.reopen();
       await until(async()=>(await f.api('GET','/api/ready')).body.checks.communicationMigration.ok,
@@ -371,11 +394,7 @@ test('a no-op passive replay refreshes cached drift after a completed metadata w
   const readinessStarted = performance.now();
   await until(async()=>(await cachedMigration()).ok,'a true no-op replay refreshes cached drift without a diagnostic GET');
   t.diagnostic(`Readiness converged ${Math.round(performance.now() - readinessStarted)} ms after no-op replay`);
-  f.plans.set(manager.id, [{output: false, run: async () => {}}]);
-  f.sessions.get(worker.id).finish();
-  managerSession.finish();
-  await until(async () => quiet(await f.detail(manager.id)) && quiet(await f.detail(worker.id)),
-    'both Agents settled before measuring idle Server work');
+  await settleCompletedHandoff(f, manager, worker, managerSession);
   await until(async () => (await cachedMigration()).ok, 'readiness verified after all work settled');
   const reconcile = ownedStore.reconcileCommunicationEventsCooperatively;
   let idleVerifications = 0;

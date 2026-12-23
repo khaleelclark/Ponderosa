@@ -1232,6 +1232,51 @@ echo lookup >> "${marker}"
 test('Pine systemd fixture observes quick sign-in and tears down a timed-out descendant', {
  timeout:20000,skip:process.platform!=='linux'||process.env.PONDEROSA_TEST_SYSTEMD!=='1',
 },async t=>{
+ const {execFileSync}=await import('node:child_process');
+ const {randomUUID}=await import('node:crypto');
+ const {lstat}=await import('node:fs/promises');
+ const uid=process.getuid();
+ const runtimeDir=process.env.PONDEROSA_TEST_SYSTEMD_RUNTIME_DIR;
+ assert.equal(runtimeDir,`/run/user/${uid}`,
+   'Set PONDEROSA_TEST_SYSTEMD_RUNTIME_DIR to this user’s /run/user/<uid> directory');
+ const socket=path.join(runtimeDir,'bus');
+ const [directory,bus]=await Promise.all([lstat(runtimeDir),lstat(socket)]);
+ assert.ok(directory.isDirectory()&&directory.uid===uid&&bus.isSocket()&&bus.uid===uid,
+   'The systemd fixture requires this user’s real session bus');
+ const fixtureId='ponderosatest'+randomUUID().replaceAll('-','');
+ const slice=fixtureId+'.slice';
+ const configuration={
+   XDG_RUNTIME_DIR:runtimeDir,
+   DBUS_SESSION_BUS_ADDRESS:'unix:path='+socket,
+   PONDEROSA_AGENT_SCOPE_MODE:'systemd',
+   PONDEROSA_AGENT_PARENT_UNIT:fixtureId+'.service',
+   PONDEROSA_AGENT_WORKLOAD_SLICE:slice,
+   PONDEROSA_AGENT_MEMORY_MAX_MIB:'8192',
+ };
+ const previous=Object.fromEntries(Object.keys(configuration).map(key=>[key,process.env[key]]));
+ const systemctl=(...args)=>execFileSync('systemctl',['--user',...args],{
+   env:{...process.env,...configuration},encoding:'utf8',timeout:3000,
+ }).trim();
+ assert.ok(systemctl('show','--property=Version','--value'),'The user systemd manager must respond');
+ t.after(()=>{
+   try {
+     const active=systemctl('show',slice,'--property=ActiveState','--value');
+     if(active!=='inactive'){
+       const tasks=systemctl('show',slice,'--property=TasksCurrent','--value');
+       systemctl('stop',slice);
+       assert.equal(tasks,'0','All owned processes must exit before stopping the disposable slice');
+     }
+     assert.equal(systemctl('show',slice,'--property=ActiveState','--value'),'inactive');
+     t.diagnostic(`Disposable systemd slice ${slice} is inactive after owned scope cleanup`);
+   } finally {
+     for(const [key,value] of Object.entries(previous)){
+       if(value===undefined) delete process.env[key];
+       else process.env[key]=value;
+     }
+   }
+ });
+ // Containment reads process.env. Scope configuration belongs to this case alone.
+ Object.assign(process.env,configuration);
  const {codexAuthStatus}=await import('../../packages/engines/dist/auth.js');
  const {observeRetainedDiagnosticExit,runtimeProcessHandle}=await import('../../packages/engines/dist/process-termination.js');
  const {spawnContainedCli}=await import('../../packages/engines/dist/contained-spawn.js');

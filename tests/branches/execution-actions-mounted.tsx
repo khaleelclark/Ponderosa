@@ -102,26 +102,33 @@ export async function executionSkipWithoutReasonRegression():Promise<void>{
  const host=document.createElement('div');document.body.append(host);const root=createRoot(host),original=globalThis.fetch;
  const client=new QueryClient({defaultOptions:{queries:{retry:false,refetchOnWindowFocus:false,gcTime:Infinity},mutations:{retry:false}}});
  const detail:any={execution:{id:'skip-run',branchId:'skip-branch',versionId:'version',bindingRevisionId:'binding',state:'running',revision:4,input:'Input',inputHash:'hash',createdAt:'2026-11-11T12:00:00Z',updatedAt:'2026-11-11T12:00:00Z'},steps:[],attempts:[],gates:[],paths:[],resources:[],decisions:[],waits:[]};
- const posts:{path:string;body:any}[]=[];let failNext=true;
+ const base='/api/branch-executions/skip-run';
+ const posts:{path:string;body:any}[]=[],unexpected:string[]=[];
+ let failNext=true,operationsReads=0,actionsReads=0;
  const json=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status,headers:{'content-type':'application/json'}});
  globalThis.fetch=async(raw,init)=>{
   const url=new URL(String(raw),location.origin),method=init?.method??'GET';
-  if(method==='POST'){
+  if(url.origin===location.origin&&method==='POST'&&url.pathname===base+'/intervene'&&!url.search){
    posts.push({path:url.pathname,body:JSON.parse(String(init?.body))});
    // First submission fails after the request left; the retry must resend the same command.
    if(failNext){failNext=false;return json({error:'Engine temporarily unavailable'},503);}
    return json(detail);
   }
+  if(url.origin===location.origin&&method==='GET'&&!url.search){
+   if(url.pathname==='/api/asset-limits')return json(DEFAULT_ASSET_LIMITS);
+   if(url.pathname===base+'/operations'){operationsReads++;return json({executionId:'skip-run',revision:detail.execution.revision,state:'running',label:'Running',observedAt:detail.execution.updatedAt,counts:{completed:0,running:1,retrying:0,failed:0,waitingAgent:0,waitingHuman:0,needsReconciliation:0,mapItems:0,mapSettled:0},agentWaits:[],additionalAgentWaits:0});}
+   if(url.pathname===base+'/actions'){actionsReads++;return json({executionId:'skip-run',revision:4,generation:'generation-4',items:[]});}
+  }
+  const request=method+' '+url.href;
+  unexpected.push(request);
   assert(!/checkpoint|disclosure|issued-destinations|resource-group/.test(url.pathname),'Advanced review reads stay closed: '+url.pathname);
-  if(url.pathname.includes('limits'))return json(DEFAULT_ASSET_LIMITS);
-  if(url.pathname.endsWith('/operations'))return json({executionId:'skip-run',revision:detail.execution.revision,state:'running',label:'Running',observedAt:detail.execution.updatedAt,counts:{completed:0,running:1,retrying:0,failed:0,waitingAgent:0,waitingHuman:0,needsReconciliation:0,mapItems:0,mapSettled:0},agentWaits:[],additionalAgentWaits:0});
-  if(url.pathname.endsWith('/actions'))return json({executionId:'skip-run',revision:4,generation:'generation-4',items:[]});
-  throw Error('Unexpected projection read '+url.pathname);
+  throw Error('Unexpected request '+request);
  };
  const button=(text:string,scope:ParentNode=document)=>Array.from(scope.querySelectorAll('button')).find(node=>node.textContent===text) as HTMLButtonElement|undefined;
  try{
   root.render(<QueryClientProvider client={client}><MutationNotificationProvider><ExecutionPanel detail={detail} viewStates={new Map()}/></MutationNotificationProvider></QueryClientProvider>);
-  await until(()=>Boolean(button('Run actions',host)),'Run actions did not become available');
+  await until(()=>Boolean(button('Run actions',host))&&operationsReads>0&&actionsReads>0&&client.isFetching()===0,'Initial scoped projections did not settle');
+  const initialOperationsReads=operationsReads,initialActionsReads=actionsReads;
   assert(!button('Review Saved Work')&&!button('Review Resource Group'),'Advanced reviews are not mounted outside Technical Details');
   button('Run actions',host)!.click();
   const skip=()=>Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(item=>item.textContent==='Skip Run');
@@ -143,7 +150,12 @@ export async function executionSkipWithoutReasonRegression():Promise<void>{
   assert(!button('Review Saved Work')&&!button('Review Resource Group'),'Recovery launchers start collapsed');
   button('Recovery options')!.click();
   await until(()=>Boolean(button('Review Saved Work')&&button('Review Resource Group')),'Recovery options did not reveal advanced reviews');
+  await until(()=>operationsReads>initialOperationsReads&&actionsReads>initialActionsReads&&client.isFetching()===0,'Skip refreshes the same Run projections before teardown');
  }finally{
-  root.unmount();await client.cancelQueries();client.clear();host.remove();globalThis.fetch=original;
+  root.unmount();
+  // Cancelling Query state alone does not drain reads already queued for admission.
+  await Promise.allSettled(client.getQueryCache().getAll().map(query=>query.promise));
+  client.clear();host.remove();globalThis.fetch=original;
+  assert(unexpected.length===0,'Unexpected fixture requests: '+unexpected.join(', '));
  }
 }

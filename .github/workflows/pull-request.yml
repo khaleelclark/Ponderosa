@@ -4,6 +4,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A manual run owns the scale lane until all five shards settle.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'pr-qualification-scale' || format('pr-qualification-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -35,6 +40,7 @@ jobs:
           printf 'shards=%s\nscale=%s\n' "$shards" "$scale" >> "$GITHUB_OUTPUT"
 
   functional:
+    if: github.event_name == 'pull_request'
     needs: inventory
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -72,10 +78,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y acl attr
           git lfs install --skip-repo
-          python3 -m venv "$RUNNER_TEMP/chroma"
-          "$RUNNER_TEMP/chroma/bin/pip" install 'chromadb==1.3.1'
-          echo "PONDEROSA_TEST_CHROMA_BIN=$RUNNER_TEMP/chroma/bin/chroma" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/chroma/bin" >> "$GITHUB_PATH"
           command -v google-chrome
           echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Install and build
@@ -85,13 +87,19 @@ jobs:
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/qualification/install.log"
           pnpm build 2>&1 | tee "$RUNNER_TEMP/qualification/build.log"
+      - name: Provision disposable test memory
+        if: startsWith(matrix.shard, 'server-')
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          bash tests/shared/provision-qualification-memory.sh 2>&1 | tee "$RUNNER_TEMP/qualification/memory-prerequisites.log"
       - name: Typecheck
         if: matrix.shard == 'tooling'
         run: |
           set -o pipefail
           pnpm -r typecheck 2>&1 | tee "$RUNNER_TEMP/qualification/typecheck.log"
       - name: Run complete shard
-        if: success() || (failure() && steps.build.outcome == 'success')
+        if: success() || (failure() && matrix.shard == 'tooling' && steps.build.outcome == 'success')
         timeout-minutes: 30
         env:
           PONDEROSA_QUALIFICATION_SHARD_MS: 1680000
@@ -106,6 +114,7 @@ jobs:
           retention-days: 14
 
   mounted:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -214,6 +223,12 @@ jobs:
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/qualification/install.log"
           pnpm build 2>&1 | tee "$RUNNER_TEMP/qualification/build.log"
+      - name: Provision disposable test memory
+        if: matrix.shard == 'scale-2'
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          bash tests/shared/provision-qualification-memory.sh 2>&1 | tee "$RUNNER_TEMP/qualification/memory-prerequisites.log"
       - name: Run resourced scale tests
         timeout-minutes: 24
         env:

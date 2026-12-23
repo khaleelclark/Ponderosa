@@ -28,14 +28,14 @@ async function managedTask({store,native,agent,originalText,initialTurns=1,expec
  assert.ok(['pending','retry_pending'].includes(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(pending.id).state));
  assert.deepEqual(taskRunIds(),[]);
  const summary='Original objective and completed work retained for the next session.';
- await native.sendAnswer(summary);
+ await native.sendAnswer(summary,handoff.params.threadId);
  const confirmation=await until(async()=>{const turns=await providerTurns();return turns.length>=initialTurns+2?turns[initialTurns+1]:undefined;},'replacement confirmation',20000);
  assert.notEqual(confirmation.params.threadId,source.params.threadId,'replacement uses a separate thread');
  if(expectedModel)assert.equal(confirmation.params.model,expectedModel);
  assert.ok(JSON.stringify(confirmation).includes(summary),'replacement receives the actual handoff');
  assert.ok(!JSON.stringify(confirmation).includes(originalText),'confirmation does not execute the queued task');
  assert.ok(['pending','retry_pending'].includes(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(pending.id).state));
- await native.sendAnswer('Continuity context received.');
+ await native.sendAnswer('Continuity context received.',confirmation.params.threadId);
  const task=await until(async()=>{const turns=await providerTurns();return turns.length>=initialTurns+3?turns[initialTurns+2]:undefined;},'original queued task',20000);
  assert.equal(task.params.threadId,confirmation.params.threadId);
  if(expectedModel)assert.equal(task.params.model,expectedModel);
@@ -101,16 +101,18 @@ for (const source of ['peer message', 'scheduler claim']) test(`a Codex model ch
   const peer=source==='peer message'?await f.createIdleAgent(chat,'Peer'):undefined;
   const turns=async()=>(await native.requests()).filter(row=>row.method==='turn/start');
   await f.send(agent.id,'First objective.');
-  await until(async()=>(await turns())[0],'first turn');
-  await native.sendTool('ponderosa_message',{text:'First task complete.'});
+  const first=await until(async()=>(await turns())[0],'first turn');
+  await native.sendTool('ponderosa_message',{text:'First task complete.'},{threadId:first.params.threadId});
   await f.settled(agent.id);
   const accepted=store.resumeSessionId(agent.id),text='Continue the objective on the new model.';
-  let excludeThread;
+  let excludeThread,peerRun;
   if(peer){
    f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{model:'fixture-next'}));
    await f.send(peer.id,'Send the next task to Worker.');
    excludeThread=(await until(async()=>(await turns())[1],'peer turn')).params.threadId;
-   await native.sendTool('ponderosa_message',{intent:'collaboration',recipientAgentIds:[agent.id],text,idempotencyKey:randomUUID()});
+   peerRun=await until(()=>store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status='running'").get(peer.id),'peer Run');
+   await native.sendTool('ponderosa_message',{intent:'collaboration',recipientAgentIds:[agent.id],text,idempotencyKey:randomUUID()},
+    {threadId:excludeThread,keepTurnOpen:true});
   }else{
    const claim=CoordinationV3Store.prototype.leaseNextRun;
    let racedRun;
@@ -135,8 +137,13 @@ for (const source of ['peer message', 'scheduler claim']) test(`a Codex model ch
   }
   const moved=await managedTask({store,native,agent,originalText:text,expectedModel:'fixture-next',excludeThread});
   assert.equal(moved.source.params.threadId,accepted);
-  await native.sendTool('ponderosa_message',{text:'Second task complete.'});
+  await native.sendTool('ponderosa_message',{text:'Second task complete.'},{threadId:moved.task.params.threadId});
   await f.settled(agent.id);
+  if(peer){
+   assert.equal(store.sqlite.prepare("SELECT status FROM scheduler_runs WHERE id=?").get(peerRun.id)?.status,'running');
+   await native.sendAnswer('The next task was sent to Worker.',excludeThread);
+   await f.settled(peer.id);
+  }
  },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
 });
 

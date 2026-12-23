@@ -60,11 +60,17 @@ export async function decisionPanelDraftAndDismissalMountedRegression():Promise<
   f.holdUpload();chooseFile(panel,new File(['Exact answer bytes'],'retained-answer.txt',{type:'text/plain'}));await until(()=>f.calls.upload.length===1,'Existing uploader accepts one original File');
   const send=[...panel.querySelectorAll<HTMLButtonElement>('button')].find(node=>node.textContent==='Send Response');assert(send?.disabled,'Submission waits for durable attachment identity');
   button(panel,'Cancel');await until(()=>!panel.open,'Cancel dismisses to compact Answer Question');assert(f.calls.respond.length===0,'Dismissal is never an answer or Skip');
+  await until(()=>f.timers.size===0,'Dismissal clears the previous idle timer');
   f.releaseUpload();await until(()=>panel.textContent?.includes('retained-answer.txt')===true,'Late upload remains with its original hidden question');
   panel.querySelector('summary')!.click();await until(()=>panel.open&&Boolean(panel.querySelector<HTMLTextAreaElement>('textarea')?.getClientRects().length),'Compact action reopens the same form');
   assert(panel.querySelector<HTMLTextAreaElement>('textarea')?.value==='Retained multiline answer λ😀\nsecond line','Reopen retains exact answer');await until(()=>document.activeElement===panel.querySelector('textarea'),'Reopen restores editor focus after native toggle');
   assert(f.calls.reads.length===1&&f.calls.upload.length===1,'Reopen neither reloads nor duplicates the answer upload');
-  const idle=[...f.timers.values()];assert(idle.length===1,'One owner-scoped idle timer');idle[0]();await until(()=>!panel.open,'Approved idle interval collapses presentation');assert(f.calls.respond.length===0,'Elapsed time cannot answer, skip or approve');
+  await until(()=>f.timers.size>0,'The reopened question has installed its idle timer');
+  const idle=[...f.timers.values()];
+  assert(idle.length===1,'One owner-scoped idle timer');
+  idle[0]();
+  await until(()=>!panel.open&&f.timers.size===0,'Approved idle interval collapses presentation and releases its timer');
+  assert(f.calls.respond.length===0,'Elapsed time cannot answer, skip or approve');
   panel.querySelector('summary')!.click();await until(()=>panel.open,'Question remains reachable');await until(()=>{const b=[...panel.querySelectorAll<HTMLButtonElement>('button')].find(node=>node.textContent==='Send Response');return Boolean(b&&!b.disabled);},'Durable uploaded answer can submit');
   const reopened=panel.querySelector<HTMLTextAreaElement>('textarea')!;
   assert(!press(reopened) && !press(reopened),'Enter uses the response action and consumes a competing key press');

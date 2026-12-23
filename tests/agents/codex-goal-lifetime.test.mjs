@@ -12,11 +12,12 @@ async function fixture(t, mode, resume = false) {
 const fs=require('node:fs'),readline=require('node:readline');
 const mode=${JSON.stringify(mode)},log=${JSON.stringify(log)};
 let status=['resume','pause','lost'].includes(mode)?'paused':mode==='active-before-resume'?'active':null, reads=0, budget=null;
-const emit=m=>process.stdout.write(JSON.stringify(m)+'\\n');
+let batch;
+const emit=m=>{const line=JSON.stringify(m)+'\\n';if(batch)batch.push(line);else process.stdout.write(line);};
 const goal=()=>status===null?null:{threadId:'thread',objective:'Saved objective',status,tokenBudget:budget,tokensUsed:0,timeUsedSeconds:0,createdAt:1,updatedAt:2};
 const note=(turnId=null)=>emit({method:'thread/goal/updated',params:{threadId:'thread',turnId,goal:goal()}});
-const started=id=>emit({method:'turn/started',params:{threadId:'thread',turn:{id}}});
-const finished=id=>emit({method:'turn/completed',params:{threadId:'thread',turn:{id,status:'completed'}}});
+const started=(id,threadId='thread')=>emit({method:'turn/started',params:{threadId,turn:{id}}});
+const finished=(id,threadId='thread')=>emit({method:'turn/completed',params:{threadId,turn:{id,status:'completed'}}});
 const usage=id=>{const n=id==='one'?1:2;emit({method:'thread/tokenUsage/updated',params:{threadId:'thread',turnId:id,tokenUsage:{total:{inputTokens:10*n,outputTokens:2*n,totalTokens:12*n},last:{inputTokens:10,outputTokens:2,totalTokens:12},modelContextWindow:1000}}});};
 
 readline.createInterface({input:process.stdin}).on('line',line=>{
@@ -40,13 +41,26 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    return;
  }
  if(m.method==='thread/start'||m.method==='thread/resume'){emit({id:m.id,result:{thread:{id:'thread'},model:'fixture'}});return;}
+ if(m.method==='turn/steer'){
+   emit({id:m.id,result:{turnId:m.params.expectedTurnId}});started('one');return;
+ }
  if(m.method==='turn/start'){
+   if(mode==='prior-same-thread'||mode==='prior-foreign-thread'){
+    batch=[];
+    const threadId=mode==='prior-same-thread'?'thread':'other-thread';
+    started('prior',threadId);finished('prior',threadId);
+    emit({id:m.id,result:{turn:{id:'one'}}});
+    process.stdout.write(batch.join(''));batch=undefined;
+    return;
+   }
+   // Keep both turns in the same transport read, ahead of the awaiting caller.
+   if(mode==='fast')batch=[];
    emit({id:m.id,result:{turn:{id:'one'}}});started('one');
    if(['auto','fast','foreign-terminal','usage-full','usage-partial'].includes(mode)){status='active';note();}
    if(mode==='usage-full')usage('one');
    if(mode==='foreign-terminal'){status='complete';note('different-turn');}
    finished('one');
-   if(mode==='fast'){started('two');status='complete';note('two');finished('two');}
+   if(mode==='fast'){started('two');status='complete';note('two');finished('two');process.stdout.write(batch.join(''));batch=undefined;}
    return;
  }
  emit({id:m.id,result:{}});
@@ -81,6 +95,12 @@ test('buffered goal continuation completion cannot release the prior turn early'
  assert.equal(events.filter(e=>e.type==='turn_done').length,1);
  assert.ok(events.some(e=>e.type==='work_item_update'&&e.status==='done'&&e.title==='Native goal: complete'));
  assert.equal((await f.calls()).filter(c=>c.method==='thread/goal/get').length,2,'both exact turns were observed');
+});
+for(const mode of ['prior-same-thread','prior-foreign-thread'])test(`accepted turn remains steerable before its own start after ${mode} notifications`,{timeout:12000},async t=>{
+ const f=await fixture(t,mode),session=await f.open();
+ assert.equal((await session.startTurn(input)).turnId,'one');
+ assert.deepEqual(await session.steer(input),{status:'accepted',turnId:'one'});
+ assert.equal((await f.calls()).find(call=>call.method==='turn/steer').params.expectedTurnId,'one');
 });
 test('a terminal receipt for a different turn cannot settle the owned goal',{timeout:12000},async t=>{
  const f=await fixture(t,'foreign-terminal'),session=await f.open();

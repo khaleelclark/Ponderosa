@@ -129,67 +129,102 @@ for (const operation of ['claim', 'reserve']) test('Q07 hosted ' + operation + '
   await assert.rejects(p[operation](operation === 'claim' ? '/owned-claim' : 123), error => error === failure); assert.equal(p.calls.close, 1);
 });
 
-test('startup serves health during attachment maintenance and keeps historical recovery ordered', fixtureTestOptions, t => withFixture(t, async f => {
-  const chat = await f.createChat('Startup maintenance order');
-  await f.createIdleAgent(chat, 'Retained owner');
-  let reconcilingAssets = false, assetPasses = 0, overlappingHistoryReads = 0, laterHistoryReads = 0;
-  let releaseSweep;
-  const sweepGate = new Promise(resolve => { releaseSweep = resolve; });
-  const reconcile = AssetStore.prototype.reconcile, read = AgentStore.prototype.readCommunicationEvents;
-  AssetStore.prototype.reconcile = async function (...args) {
-    reconcilingAssets = true;
-    try { await sweepGate; return await reconcile.apply(this, args); }
-    finally { reconcilingAssets = false; assetPasses++; }
-  };
-  AgentStore.prototype.readCommunicationEvents = function (...args) {
-    if (reconcilingAssets) overlappingHistoryReads++;
-    if (assetPasses > 0 && !reconcilingAssets) laterHistoryReads++;
-    return read.apply(this, args);
-  };
-  try {
-    await f.reopen();
-    await until(() => reconcilingAssets, 'background attachment sweep');
-    assert.equal((await f.api('GET', '/api/health')).status, 200);
-    assert.equal(assetPasses, 0);
-    releaseSweep();
-    await until(() => laterHistoryReads > 0, 'historical recovery after startup asset work');
-    assert.equal(overlappingHistoryReads, 0);
-  } finally {
-    releaseSweep();
-    AssetStore.prototype.reconcile = reconcile;
-    AgentStore.prototype.readCommunicationEvents = read;
-  }
-}));
+test('startup serves health during attachment maintenance and keeps historical recovery ordered', fixtureTestOptions, async t => {
+  let store;
+  await withFixture(t, async f => {
+    const chat = await f.createChat('Startup maintenance order');
+    await f.createIdleAgent(chat, 'Retained owner');
+    const owners = new Set([...store.listAgents(chat.projectId), ...store.listConversations(chat.projectId)].map(owner => owner.id));
+    assert.ok(owners.size > 1, 'The project sweep covers the Chat and its Agent');
+    await f.shutdownProduct();
+
+    const completedOwners = new Set();
+    let sweepStarted = false, prematureVerifications = 0, laterVerifications = 0;
+    let releaseSweep;
+    const sweepGate = new Promise(resolve => { releaseSweep = resolve; });
+    const reconcile = AssetStore.prototype.reconcile;
+    const verify = AgentStore.prototype.reconcileCommunicationEventsCooperatively;
+    AssetStore.prototype.reconcile = async function (projectId, ownerId, ...args) {
+      if (projectId !== chat.projectId || !owners.has(ownerId)) return reconcile.call(this, projectId, ownerId, ...args);
+      sweepStarted = true;
+      await sweepGate;
+      const result = await reconcile.call(this, projectId, ownerId, ...args);
+      completedOwners.add(ownerId);
+      return result;
+    };
+    AgentStore.prototype.reconcileCommunicationEventsCooperatively = function (projectId, ...args) {
+      if (this === store && projectId === chat.projectId) {
+        if (completedOwners.size < owners.size) prematureVerifications++;
+        else laterVerifications++;
+      }
+      return verify.call(this, projectId, ...args);
+    };
+    try {
+      await f.restartAfterProductShutdown();
+      await until(() => sweepStarted, 'background attachment sweep');
+      assert.equal((await f.api('GET', '/api/health')).status, 200);
+      assert.equal(completedOwners.size, 0);
+      releaseSweep();
+      await until(() => laterVerifications > 0, 'historical recovery after startup asset work');
+      assert.deepEqual(completedOwners, owners);
+      assert.equal(prematureVerifications, 0, 'Verification began before the first project attachment sweep completed');
+    } finally {
+      releaseSweep();
+      AssetStore.prototype.reconcile = reconcile;
+      AgentStore.prototype.reconcileCommunicationEventsCooperatively = verify;
+    }
+  }, { storeFactory: root => (store = new AgentStore(root)) });
+});
 
 test('historical recovery waits for later startup hooks before scanning any project', fixtureTestOptions, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-late-startup-hook-'));
   const store = new AgentStore(root);
-  store.createProject({ label: 'Later startup owner', hostPath: root, defaultEngine: 'codex' });
-  let app, laterHookCompleted = false, prematureScans = 0, completedScans = 0;
-  const reconcile = AgentStore.prototype.reconcileCommunicationEvents;
+  const project = store.createProject({ label: 'Later startup owner', hostPath: root, defaultEngine: 'codex' });
+  const sqlite = store.sqlite;
+  let app, laterHookCompleted = false;
+  let prematureReads = 0, laterReads = 0, prematureVerifications = 0, laterVerifications = 0;
+  let prematureSchedulerPasses = 0, laterSchedulerPasses = 0;
+  const read = AgentStore.prototype.readCommunicationEvents;
+  const reconcile = AgentStore.prototype.reconcileCommunicationEventsCooperatively;
   const drain = CoordinationV3Scheduler.prototype.drainOnce;
-  let prematureSchedulerPasses = 0;
-  CoordinationV3Scheduler.prototype.drainOnce = function (...args) {
-    if (!laterHookCompleted) prematureSchedulerPasses++;
-    return drain.apply(this, args);
-  };
-  AgentStore.prototype.reconcileCommunicationEvents = function (...args) {
-    if (!laterHookCompleted) prematureScans++; else completedScans++;
-    return reconcile.apply(this, args);
-  };
   try {
     app = createServer({ dataDir: root, store, engines: [], logger: false, allowedBrowseRoots: [root] });
     app.addHook('onReady', async () => {
-      await new Promise(resolve => setTimeout(resolve, 35));
+      await new Promise(resolve => setTimeout(resolve, 150));
       laterHookCompleted = true;
     });
+    AgentStore.prototype.readCommunicationEvents = function (projectId, ...args) {
+      if (this === store && projectId === project.id) {
+        if (!laterHookCompleted) prematureReads++;
+        else laterReads++;
+      }
+      return read.call(this, projectId, ...args);
+    };
+    AgentStore.prototype.reconcileCommunicationEventsCooperatively = function (projectId, ...args) {
+      if (this === store && projectId === project.id) {
+        if (!laterHookCompleted) prematureVerifications++;
+        else laterVerifications++;
+      }
+      return reconcile.call(this, projectId, ...args);
+    };
+    CoordinationV3Scheduler.prototype.drainOnce = async function (...args) {
+      if (this.store.sqlite !== sqlite) return drain.apply(this, args);
+      const readyAtStart = laterHookCompleted;
+      if (!readyAtStart) prematureSchedulerPasses++;
+      const result = await drain.apply(this, args);
+      if (readyAtStart) laterSchedulerPasses++;
+      return result;
+    };
     await app.ready();
-    await until(() => completedScans > 0, 'historical repair after all startup hooks');
-    assert.equal(prematureScans, 0, 'Another startup owner was still inside its readiness barrier');
+    await until(() => laterReads > 0 && laterVerifications > 0, 'historical read and verification after all startup hooks');
+    await until(() => laterSchedulerPasses > 0, 'completed scheduler pass after all startup hooks');
+    assert.equal(prematureVerifications, 0, 'Project verification crossed the startup barrier');
+    assert.equal(prematureReads, 0, 'Historical Communication reads crossed the startup barrier');
     assert.equal(prematureSchedulerPasses, 0, 'Scheduler polling crossed the startup barrier');
   } finally {
     if (app) { app.prepareForShutdown(); await app.close(); } else store.close();
-    AgentStore.prototype.reconcileCommunicationEvents = reconcile;
+    AgentStore.prototype.readCommunicationEvents = read;
+    AgentStore.prototype.reconcileCommunicationEventsCooperatively = reconcile;
     CoordinationV3Scheduler.prototype.drainOnce = drain;
     await rm(root, { recursive: true, force: true });
   }

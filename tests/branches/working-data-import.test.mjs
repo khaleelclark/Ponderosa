@@ -25,9 +25,9 @@ async function preview(f,value,live=false){
  const fileSelections={[key('a')]:{workingRootDestinations:{[value.refs.a]:first},...(live?{workingFilesActivation:{},newManagedChatFolderName:'Physical first'}:{})},[key('b')]:{...(value.refs.a!==value.refs.b?{workingRootDestinations:{[value.refs.b]:second}}:{}),...(live?{workingFilesActivation:{},...(value.refs.a===value.refs.b||value.pkg.workingData.package.workingRootNesting?{}:{newManagedChatFolderName:'Physical second'})}:{})}};
  const plan=f.ok(await f.api('POST','/api/branches/install-preview',{package:value.pkg,bindings:{agents:{},directories:{workspace:f.root},engines:{codex:'codex'}},fileSelections}));return {plan,first,second};
 }
-async function finish(f,plan,live=false){
+async function finish(f,plan,live=false,timeout=45_000){
  f.ok(await f.api('POST',route(plan.id)+'/confirm',{acknowledgeFullImport:true}));
- return until(async()=>{const current=f.ok(await f.api('GET',route(plan.id)));if(live&&current.workingRootReview){const {chatRef,agentRef,sharedRoot}=current.workingRootReview;f.ok(await f.api('POST',route(plan.id)+'/working-root-review',{chatRef,agentRef,sharedRoot}));return false;}assert.notEqual(current.state,'review_required',JSON.stringify(current));assert.notEqual(current.workingDataApplication?.state,'incomplete',JSON.stringify(current));return current.state==='completed'&&current;},'closed physical installation');
+ return until(async()=>{const current=f.ok(await f.api('GET',route(plan.id)));if(live&&current.workingRootReview){const {chatRef,agentRef,sharedRoot}=current.workingRootReview;f.ok(await f.api('POST',route(plan.id)+'/working-root-review',{chatRef,agentRef,sharedRoot}));return false;}assert.notEqual(current.state,'review_required',JSON.stringify(current));assert.notEqual(current.workingDataApplication?.state,'incomplete',JSON.stringify(current));return current.state==='completed'&&current;},'closed physical installation',timeout);
 }
 test('live shared roots refuse incompatible member ownership before creating destinations',async()=>{
  for(const modes of [['shared','separate_git'],['separate_git','separate_git']]){
@@ -107,7 +107,18 @@ test('acyclic physical nesting with cross-Chat Separate parents does not form a 
  assert.equal(await readFile(path.join(roots[value.refs.b].livePath,'hard'),'utf8'),'complete original');await f.reopen();assert.equal(await readFile(path.join(roots[value.refs.a].livePath,'original'),'utf8'),'complete original');
 }));
 
-test('interrupted exact final Project metadata binding reopens consistently while physical outcome remains held',{skip:process.platform==='win32'},async t=>{
+test('physical installation readiness times out while exact root review is withheld',{skip:process.platform==='win32',timeout:60_000},async t=>withFixture(t,async f=>{
+ const value=installation({nested:true}),{plan,first}=await preview(f,value,true);
+ await assert.rejects(finish(f,plan,false,500),/Timed out waiting for closed physical installation/);
+ const status=f.ok(await f.api('GET',route(plan.id)));
+ assert.equal(status.state,'applying');
+ assert.equal(status.workingRootReview?.chatRef,'chat-a');
+ assert.equal(status.workingRootReview?.agentRef,'a');
+ assert.equal(status.workingDataApplication,undefined);
+ await assert.rejects(lstat(first),error=>error.code==='ENOENT');
+}));
+
+test('interrupted exact final Project metadata binding reopens consistently while physical outcome remains held',{skip:process.platform==='win32',timeout:60_000},async t=>{
  let store;await withFixture(t,async f=>{
   const value=installation({nested:true}),{plan}=await preview(f,value,true),complete=await finish(f,plan,true);
   const resource=store.sqlite.prepare("SELECT local_id FROM branch_installation_resources WHERE branch_id=? AND chat_ref='chat-b' AND agent_ref='b'").get(complete.branchId),agent=store.getAgent(resource.local_id),projectFile=path.join(f.dataDir,'projects',agent.projectId,'project.json'),project=JSON.parse(await readFile(projectFile,'utf8')),intent=project.importedRootBinding;
@@ -225,7 +236,12 @@ test('Branch working data refuses a changed large original before publishing par
 test('Branch package HTTP export retains a live large working original',{skip:process.platform==='win32',timeout:120000},async t=>{
  let store;await withFixture(t,async f=>{
   const {value,content,digest}=await largeBranchPackage(f);
-  const {plan}=await preview(f,value,true),complete=await finish(f,plan,true);
+  const {plan}=await preview(f,value,true);
+  // Both live-root reviews, retained parts, and final filesystem checks precede export.
+  const complete=await finish(f,plan,true,90_000);
+  assert.equal(complete.workingDataApplication?.state,'completed');
+  assert.equal(complete.workingDataApplication.phase,'completed');
+  assert.ok(complete.workingDataApplication.roots.some(root=>root.ref===value.refs.a&&root.livePath));
   const resource=store.sqlite.prepare("SELECT local_id FROM branch_installation_resources WHERE branch_id=? AND chat_ref='chat-a' AND agent_ref='a'").get(complete.branchId);
   assert.ok(resource);
   const selections=encodeURIComponent(JSON.stringify({[resource.local_id]:{wholeWorkingFolder:true}}));

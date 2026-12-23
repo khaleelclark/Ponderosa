@@ -114,7 +114,7 @@ test('checks 103, 104 (4 on Linux): host Chrome acts, reads the selected upload 
 
 test('unattended hosted navigation waits for the destination form and fills its unique control', {
   timeout: 30_000,
-  skip: !enabled ? 'Set PONDEROSA_REGRESSION_NATIVE_BROWSER=1 with an existing host browser' : false,
+  skip: !enabled && process.env.PONDEROSA_TEST_NATIVE_BROWSER_HEADLESS !== '1' ? 'Set PONDEROSA_REGRESSION_NATIVE_BROWSER=1 with an existing host browser' : false,
 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-hosted-form-'));
   let releaseScript;

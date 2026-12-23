@@ -310,28 +310,38 @@ export async function readingMotionSnapshotRegression():Promise<void>{await fixt
  f.pane(history,true);
  const region=f.host.querySelector<HTMLElement>('.chat-scroll-region')!;
  await until(()=>region.scrollTop>1200&&region.scrollHeight-region.clientHeight-region.scrollTop<1,'Timeline starts at latest');
- // Isolate snapshot ordering from the compositor's platform-specific animation.
- const start=region.scrollTop;
- const moved=Promise.withResolvers<void>();
- const acknowledge=()=>{
-  if(region.scrollTop>=start-1)return;
-  region.removeEventListener('scroll',acknowledge);
-  moved.resolve();
- };
- region.addEventListener('scroll',acknowledge);
- region.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));
- region.scrollTop-=120;
- await moved.promise;
- const anchor=region.querySelector<HTMLElement>('#message-motion-5 .chat-message-body')!;
- const offset=()=>anchor.getBoundingClientRect().top-region.getBoundingClientRect().top;
- // Model the compositor advancing again before its scroll notification and a
- // concurrent layout change below the new viewport but above the old anchor.
- (region.firstElementChild as HTMLElement).style.paddingBottom='64px';
- region.scrollTop+=offset()+20;
- const before=offset();
- f.pane(history.map((item,i)=>i===9?{...item,text:item.text+'\n\n'+('New body below the reader. '.repeat(400))}:item),true);
- const drift=offset()-before;
- assert(anchor.isConnected&&Math.abs(drift)<2,`The commit keeps the latest gesture position (${drift} CSS px)`);
+ // Keep the modeled gesture on its own clock through the snapshot. Rendering
+ // the replacement timeline can itself take longer than the gesture window.
+ const originalClock=Object.getOwnPropertyDescriptor(performance,'now');
+ let sampleTime=performance.now();
+ performance.now=()=>sampleTime;
+ try{
+  const start=region.scrollTop;
+  const moved=Promise.withResolvers<void>();
+  const acknowledge=()=>{
+   if(region.scrollTop>=start-1)return;
+   region.removeEventListener('scroll',acknowledge);
+   moved.resolve();
+  };
+  region.addEventListener('scroll',acknowledge);
+  region.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));
+  region.scrollTop-=120;
+  await moved.promise;
+  sampleTime+=16;
+  const anchor=region.querySelector<HTMLElement>('#message-motion-5 .chat-message-body')!;
+  const offset=()=>anchor.getBoundingClientRect().top-region.getBoundingClientRect().top;
+  // Model the compositor advancing again before its scroll notification and a
+  // concurrent layout change below the new viewport but above the old anchor.
+  (region.firstElementChild as HTMLElement).style.paddingBottom='64px';
+  region.scrollTop+=offset()+20;
+  const before=offset();
+  f.pane(history.map((item,i)=>i===9?{...item,text:item.text+'\n\n'+('New body below the reader. '.repeat(400))}:item),true);
+  const drift=offset()-before;
+  assert(anchor.isConnected&&Math.abs(drift)<2,`The commit keeps the latest gesture position (${drift} CSS px)`);
+ }finally{
+  if(originalClock)Object.defineProperty(performance,'now',originalClock);
+  else Reflect.deleteProperty(performance,'now');
+ }
 
  const latest=()=>f.host.querySelector<HTMLButtonElement>('[aria-label="Scroll to latest"]');
  latest()!.click();

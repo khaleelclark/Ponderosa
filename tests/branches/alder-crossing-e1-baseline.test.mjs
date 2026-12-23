@@ -96,11 +96,22 @@ test('Alder Crossing runs the original resident chain and refuses the five Core-
   const intent = { occurrenceKey: 'alder-baseline-heartbeat', expectedVersionId: published.versionId, input: seed };
   const admitted = await post(`${branchUrl}/executions`, intent);
   assert.equal((await post(`${branchUrl}/executions`, intent)).id, admitted.id);
-  const detail = await until(async () => {
-    const detail = await get(`/api/branch-executions/${admitted.id}/full-detail`);
-    assert.notEqual(detail.execution.state, 'failed', JSON.stringify(detail));
-    return detail.execution.state === 'completed' && detail;
-  }, 'baseline heartbeat to complete', 12_000).catch(async error => {
+  const readDetail = async () => {
+    const current = await get(`/api/branch-executions/${admitted.id}/full-detail`);
+    assert.notEqual(current.execution.state, 'failed', JSON.stringify(current));
+    return current;
+  };
+  const detail = await (async () => {
+    // Bound a stalled step separately from the five serial handoffs.
+    for (const { id } of definition.steps) {
+      await until(async () => (await readDetail()).steps.some(step =>
+        step.stepId === id && step.state === 'completed'), `baseline heartbeat step ${id}`, 12_000);
+    }
+    return until(async () => {
+      const current = await readDetail();
+      return current.execution.state === 'completed' && current;
+    }, 'baseline heartbeat to complete', 12_000);
+  })().catch(async error => {
     const blocked = await get(`/api/branch-executions/${admitted.id}/full-detail`);
     t.diagnostic(JSON.stringify({ execution: blocked.execution, steps: blocked.steps,
       turns: f.turns.map(turn => ({ agentId: turn.agentId, promptTail: turn.input.prompt.slice(-1500) })) }));

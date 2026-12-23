@@ -1698,12 +1698,27 @@ test("Assistant specialists retain exact identity across interruption and isolat
     assert.equal((await finished(first.id)).result,'116');
     await f.settled(reserved.id,[],product);
 
-
+    const sourceRun = (workerId, sessionId) => {
+      const row = store.sqlite.prepare(`SELECT id FROM scheduler_runs WHERE agent_id=? AND provider_session_id=?
+        AND status='completed' AND prompt_injection_state='injected' ORDER BY fencing_token DESC LIMIT 1`).get(workerId,sessionId);
+      assert.ok(row,'A completed, acknowledged Run owns the old provider session');
+      return row.id;
+    };
+    const historicalId=randomUUID(), historicalMarker='Obsolete specialist handoff sentinel';
+    store.appendEvent(reserved.id,{type:'continuation_handoff',handoffId:historicalId,
+      executionId:sourceRun(reserved.id,warm.sessionId),text:historicalMarker});
+    const savedHandoff = id => store.sqlite.prepare('SELECT * FROM continuation_handoffs WHERE id=?').get(id);
+    const historical=savedHandoff(historicalId);
+    assert.ok(historical);
+    await f.reopen();
+    assert.deepEqual(savedHandoff(historicalId),historical);
     const second = await submit('Second calculation: 341 plus 11.', 'pool-second');
     const reused = await turn('Second calculation:');
     assert.equal(reused.agentId,reserved.id,'same eligible specialist');
     assert.notEqual(reused.sessionId,original.sessionId,'independent objectives use a fresh native session');
     assert(!JSON.stringify([reused.input,reused.history]).includes('HAWK-137'));
+    assert.ok(!JSON.stringify([reused.input,reused.history]).includes(historicalMarker),'Fresh packet excludes the obsolete handoff');
+    assert.deepEqual(savedHandoff(historicalId),historical);
     assert.equal(store.findAgentCreation(assistant.projectId,'assistant-assignment:'+second.id),undefined);
     const third = await submit('Third calculation: 32 plus 12.', 'pool-third');
     assert.equal(third.dispatch,'queued');
@@ -1712,13 +1727,14 @@ test("Assistant specialists retain exact identity across interruption and isolat
     const correction = f.ok(await f.api('POST',path+'/'+first.id+'/feedback',{
       text:'Recheck the first calculation with 4 instead of 7.',idempotencyKey:'pool-correction',
     },headers)).task.corrections.at(-1);
-    const coordination = new CoordinationV3Store(store.sqlite);
+    let coordination = new CoordinationV3Store(store.sqlite);
     assert.equal(coordination.getRequest(correction.requestId).recipientAgentId,reserved.id);
     assert.equal(coordination.requestDelivery(correction.requestId).deliveryState,'queued_behind_active_run');
     const current = f.sessions.get(reserved.id);
     f.ok(await f.tool(current,'ponderosa_update_request',{text:'352'}));
     current.finish();
     await finished(second.id);
+    assert.equal(f.turns.filter(item=>item.agentId!==rootId&&item.input.prompt.includes('Second calculation:')).length,1);
     await finished(third.id);
     await until(()=>coordination.getRequest(correction.requestId).state==='completed','exact queued correction finishes');
     assert.equal(f.steers.some(item=>item.input.prompt.includes('Recheck the first calculation')),false);
@@ -1736,7 +1752,43 @@ test("Assistant specialists retain exact identity across interruption and isolat
     assert.equal(coordination.getRequest('assistant-assignment:'+first.id).state,'completed');
     assert.equal(store.getAgent(reserved.id).id,reserved.id);
     await finished(fourth.id);
-    await f.settled(alternative,[],product);
+    const beforeRollover=(await f.settled(alternative,[],product)).runs.map(run=>run.id);
+    const scopedInput=f.ok(await f.api('POST',product+'/agents/'+alternative+'/messages',{
+      text:'Rollover source fixture message.',idempotencyKey:'pool-rollover-source',
+    }));
+    await f.settled(alternative,beforeRollover,product);
+    const accepted=store.resumeSessionState(alternative), ownedId=randomUUID(), rolloverId=randomUUID();
+    assert.ok(accepted);
+    const ownedRun=sourceRun(alternative,accepted.sessionId), now=new Date().toISOString();
+    store.appendEvent(alternative,{type:'continuation_handoff',handoffId:ownedId,
+      executionId:ownedRun,text:'Held rollover handoff sentinel'},now);
+    // Simulate a persisted rollover whose replacement outcome is unresolved.
+    const ownedInputs=coordination.activationIdsAttachedToRun(ownedRun,alternative);
+    const submitted=store.acceptedProviderSessionCommunicationEventIds(alternative);
+    assert.ok(submitted.includes(scopedInput.communicationEventId));
+    const tail=store.bindContextRolloverBoundary({agentId:alternative,currentConversationId:assistant.conversationId,
+      submittedCommunicationEventIds:submitted,maxUtf8Bytes:12000});
+    assert.ok(ownedInputs.length);
+    store.sqlite.prepare(`INSERT INTO context_rollovers(id,project_id,agent_id,state,old_provider_session_id,provider_session_generation,
+      detected_occupancy,threshold,low_water_mark,source_run_id,compaction_cutoff_ordinal,compaction_cutoff_event_id,
+      recent_tail_event_ids_json,recent_tail_hashes_json,source_activation_ids_json,scope_key,conversation_id,
+      handoff_event_id,handoff_committed_at,created_at,updated_at,terminal_at)
+      VALUES(?,?,?,'outcome_unknown',?,?,100000,160000,90000,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(rolloverId,assistant.projectId,alternative,
+        accepted.sessionId,accepted.sessionId,ownedRun,tail.canonicalOrdinal,tail.communicationEventId,
+        JSON.stringify(tail.recentTail.map(item=>item.communicationEventId)),JSON.stringify(tail.recentTail.map(item=>item.contentSha256)),
+        JSON.stringify(ownedInputs),`conversation:${assistant.conversationId}`,assistant.conversationId,ownedId,now,now,now,now);
+    const owned=savedHandoff(ownedId);
+    await f.reopen();
+    coordination = new CoordinationV3Store(store.sqlite);
+    assert.equal(coordination.contextRollover(rolloverId).state,'outcome_unknown');
+    assert.equal(coordination.rolloverOwnsContinuationHandoff(alternative,ownedId),true);
+    const fenced = await submit('Owned rollover control calculation: 40 plus 2.', 'pool-owned-fence');
+    assert.notEqual((await until(()=>request(fenced.id),'assignment avoiding the held rollover')).recipientAgentId,alternative);
+    const fencedTurn=await turn('Owned rollover control calculation:');
+    assert.notEqual(fencedTurn.agentId,alternative);
+    assert.ok(!JSON.stringify([fencedTurn.input,fencedTurn.history]).includes('Held rollover handoff sentinel'));
+    assert.equal((await finished(fenced.id)).result,'42');
+    assert.deepEqual(savedHandoff(ownedId),owned);
     const branch = store.getConversation(assistant.conversationId).branchId;
     f.ok(await f.api('PUT',`/api/branches/${branch}/agents/${rootId}/capabilities`,{
       revision:0,restrictedCapabilityIds:['browser.read'],
@@ -1750,13 +1802,17 @@ test("Assistant specialists retain exact identity across interruption and isolat
       projectId:assistant.projectId,conversationId:assistant.conversationId,recordId:'assistant-assignment:'+fifth.id,
     }).updates.find(update=>update.kind==='completed');
     assert.equal(result.text,'51');
-    t.diagnostic('Five assignments and two corrections retained exact Requests. The second assignment used the same Agent and a fresh session. The first correction retained the original session.');
+    t.diagnostic('Six assignments and two corrections retained exact Requests. Historical-only handoff survived restart and reuse in a fresh session. An owned unresolved rollover fenced reuse after restart.');
   },{storeFactory:dir=>store=new AgentStore(dir),providerRunPlan:({agentId,input})=>{
     if (agentId!==rootId) {
+      if (input.prompt.includes('Rollover source fixture message.')) return {run:async session=>{
+        assert.equal((await session.tool('ponderosa_message',{text:'Rollover source reply.'})).success,true);
+      }};
       if (input.prompt.includes('Second calculation:')) return {hold:true};
       return {run:async session=>{
         const result = input.prompt.includes('Third calculation:') ? '44'
-          : input.prompt.includes('Fifth calculation:') ? '51' : input.prompt.includes('Fourth calculation:') ? '42'
+          : input.prompt.includes('Fifth calculation:') ? '51'
+          : /Fourth calculation:|Owned rollover control calculation:/.test(input.prompt) ? '42'
           : input.prompt.includes('Recheck the first calculation') ? '114'
           : input.prompt.includes('Verify the first calculation') ? '116' : '117';
         assert.equal((await session.tool('ponderosa_update_request',{text:result})).success,true);
