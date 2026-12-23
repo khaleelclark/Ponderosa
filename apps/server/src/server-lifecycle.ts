@@ -234,6 +234,7 @@ type ServerLifecycleContext =
     reconcileAssistantChatDeletions(): Promise<void>;
     appendWorkspace(event: { type: "project_changed"; projectId: string; action: "updated" }): unknown;
     drainAttachmentUploads(): Promise<void>;
+    drainBackgroundImports(): Promise<void>;
     applyResolvedSavedBrowserApproval(decision: DecisionDto): boolean;
     reconcileCommittedProjectDeletions(): void;
     artifactFilesystem: ReadinessCheckDto;
@@ -1146,10 +1147,11 @@ export function registerServerLifecycle(
   let providerRuntimeShutdownFinalized = false;
   let shutdownBackgroundCleanupSucceeded = false;
   let attachmentUploadsDrained = false;
+  let backgroundImportsDrained = false;
   let shutdownStorageClosed = false;
   const closeShutdownStorageIfReady = (): void => {
     if (!providerRuntimeShutdownFinalized || !shutdownBackgroundCleanupSucceeded ||
-        !attachmentUploadsDrained || shutdownStorageClosed) return;
+        !attachmentUploadsDrained || !backgroundImportsDrained || shutdownStorageClosed) return;
     const startedAt = performance.now();
     app.log.info("Ponderosa shutdown storage cleanup started");
     assets.close();
@@ -1285,7 +1287,7 @@ export function registerServerLifecycle(
     prepareStrictShutdown();
     // Provider authority revocation is an independent barrier. No earlier
     // watcher, scheduler, push, or browser failure can skip it.
-    const [backgroundResults, providerResult, uploadResult] = await Promise.all([
+    const [backgroundResults, providerResult, importResult, uploadResult] = await Promise.all([
       finalizeBackgroundShutdown().then(
         () => ({ status: "fulfilled" as const }),
         (reason: unknown) => ({ status: "rejected" as const, reason }),
@@ -1295,7 +1297,14 @@ export function registerServerLifecycle(
         (reason: unknown) => ({ status: "rejected" as const, reason }),
       ),
       // Outside Fastify's timed preClose runner: a framework timeout cannot
-      // authorize storage closure or a clean shutdown while uploads still run.
+      // authorize storage closure while an upload or import still owns work.
+      boundedBackgroundShutdown("Agent import", context.drainBackgroundImports).then(
+        () => {
+          backgroundImportsDrained = true;
+          return { status: "fulfilled" as const };
+        },
+        (reason: unknown) => ({ status: "rejected" as const, reason }),
+      ),
       context.drainAttachmentUploads().then(
         () => {
           attachmentUploadsDrained = true;
@@ -1309,6 +1318,7 @@ export function registerServerLifecycle(
       ...backgroundFailures,
       ...(providerResult.status === "rejected" ? [providerResult.reason] : []),
       ...(uploadResult.status === "rejected" ? [uploadResult.reason] : []),
+      ...(importResult.status === "rejected" ? [importResult.reason] : []),
     ];
     if (!failures.length) {
       try { closeShutdownStorageIfReady(); }
@@ -1319,7 +1329,7 @@ export function registerServerLifecycle(
         providerRuntimeOnly?: boolean;
       };
       error.providerRuntimeOnly = backgroundFailures.length === 0 &&
-        uploadResult.status === "fulfilled" &&
+        uploadResult.status === "fulfilled" && importResult.status === "fulfilled" &&
         providerResult.status === "rejected";
       throw error;
     }

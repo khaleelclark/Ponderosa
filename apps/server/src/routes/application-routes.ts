@@ -159,7 +159,7 @@ type ApplicationRoutesContext =
 export function registerApplicationRoutes(
   app: PonderosaServer,
   context: ApplicationRoutesContext,
-): {createChat: ReturnType<typeof registerProjectRoutes>["createChat"];packageEngine: ReturnType<typeof registerAgentPackageRoutes>["packageEngine"];deleteConversation:ReturnType<typeof registerConversationRoutes>["deleteConversation"];chatDeletionBatches: ReturnType<typeof registerConversationRoutes>["chatDeletionBatches"];refreshAppApproval(decision: DecisionDto): Promise<DecisionDto>} {
+): {createChat: ReturnType<typeof registerProjectRoutes>["createChat"];packageEngine: ReturnType<typeof registerAgentPackageRoutes>["packageEngine"];drainBackgroundImports():Promise<void>;deleteConversation:ReturnType<typeof registerConversationRoutes>["deleteConversation"];chatDeletionBatches: ReturnType<typeof registerConversationRoutes>["chatDeletionBatches"];refreshAppApproval(decision: DecisionDto): Promise<DecisionDto>} {
   const {
     opts,
     store,
@@ -604,6 +604,7 @@ app.get<{ Params: { id: string; seq: string } }>(
 );
 
 const agentPackages=registerAgentPackageRoutes(app, {
+  isClosed,
   custodyOwner:context.custodyOwner,
   destinationRuntimeIdle:context.destinationRuntimeIdle,
   assertLifecycleEffectsSettled:context.assertLifecycleEffectsSettled,
@@ -1266,5 +1267,5 @@ if (opts.webDist) {
     }
   });
 }
-  return { refreshAppApproval: decision => readAppApproval(appApprovals, decision),createChat:managedProjectFolders.createChat,packageEngine:agentPackages.packageEngine,deleteConversation:conversations.deleteConversation,chatDeletionBatches:conversations.chatDeletionBatches};
+  return { refreshAppApproval: decision => readAppApproval(appApprovals, decision),createChat:managedProjectFolders.createChat,packageEngine:agentPackages.packageEngine,drainBackgroundImports:agentPackages.drainBackgroundImports,deleteConversation:conversations.deleteConversation,chatDeletionBatches:conversations.chatDeletionBatches};
 }

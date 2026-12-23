@@ -1963,6 +1963,38 @@ for (const capacity of [1,3]) test(`V8-shaped Assistant Request fan-out uses nat
 test("an incompatible reserved worker holds only its exact Assistant assignment", {timeout:45000}, async t => {
   const {withFixture,until}=await import("../shared/fixture.mjs");
   let store, rootId;
+  const expectedWatches = new Map();
+  const watchPlan = ({agentId}) => {
+    if (agentId !== rootId) return {hold:true};
+    const activations = store.sqlite.prepare(`
+      SELECT sr.id runId, sr.fencing_token fence, a.id activationId, a.kind, a.priority,
+        a.project_id projectId, a.scope_key scopeKey, x.source_kind sourceKind, x.source_id sourceId,
+        ev.id evidenceId, ev.state evidenceState, ev.reference_id referenceId, w.id watchId,
+        w.task_id watchTask, w.target_kind targetKind, w.target_id requestId
+      FROM scheduler_runs sr JOIN scheduler_run_activations sa ON sa.run_id=sr.id
+      JOIN agent_activations a ON a.id=sa.activation_id
+      LEFT JOIN activation_sources x ON x.activation_id=a.id
+      LEFT JOIN assistant_task_watch_evidence ev ON ev.activation_id=a.id
+      LEFT JOIN assistant_task_watches w ON w.id=ev.watch_id
+      WHERE sr.agent_id=? AND sr.status IN ('leased','running')
+    `).all(agentId);
+    const completed = new Map([...expectedWatches].flatMap(([taskId, requestId]) => {
+      const request = new CoordinationV3Store(store.sqlite).getRequest(requestId);
+      return request?.state === 'completed' && request.requesterAgentId === rootId
+        ? [[requestId, {taskId, ...request}]] : [];
+    }));
+    const owned = activations.length > 0 && activations.every(row => {
+      const request = completed.get(row.kind === 'coordination_outcome' ? row.sourceId : row.requestId);
+      if (!request || row.priority !== 70 || row.projectId !== request.projectId ||
+          row.scopeKey !== 'conversation:'+request.conversationId) return false;
+      return row.kind === 'coordination_outcome' ? row.sourceKind === 'request'
+        : row.kind === 'assistant_task_watch' && row.sourceKind === 'assistant_task' &&
+          row.sourceId === request.taskId && row.watchTask === request.taskId &&
+          row.targetKind === 'request' && row.referenceId === request.id && row.evidenceState === 'completed';
+    });
+    if (!owned) return {hold:true};
+    return {run:async()=>{}};
+  };
   await withFixture(t, async f => {
     const root = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
     rootId = root.agentId;
@@ -1988,6 +2020,7 @@ test("an incompatible reserved worker holds only its exact Assistant assignment"
     await f.reopen();
     const second = await submit('Independent second assignment: 41 plus 1.', 'reviewer-second');
     const newer = await until(()=>request(second.id),'independent assignment advances past the held receipt');
+    expectedWatches.set(second.id,newer.id);
     assert.notEqual(newer.recipientAgentId,reserved.id);
     const held = (await list()).find(task=>task.id===first.id);
     assert.equal(held.dispatch,'queued');
@@ -2018,7 +2051,7 @@ test("an incompatible reserved worker holds only its exact Assistant assignment"
     assert(thirdWorkerTurn<0 || firstWorkerTurn<thirdWorkerTurn,
       JSON.stringify({admissions,firstWorkerTurn,thirdWorkerTurn}));
     assert.equal(store.findAgentCreation(assistant.projectId,'assistant-assignment:'+first.id).id,reserved.id);
-  }, {storeFactory:dir=>store=new AgentStore(dir), providerRunPlan:()=>({hold:true})});
+  }, {storeFactory:dir=>store=new AgentStore(dir), schedulerMaxConcurrentRuns:1, providerRunPlan:watchPlan});
 });
 test("a correction isolates its context after settled unrelated operator work", {timeout:45000}, async t => {
   const {withFixture,until}=await import("../shared/fixture.mjs");

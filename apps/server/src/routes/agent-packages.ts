@@ -180,6 +180,7 @@ interface AgentPackageRoutesContext {
   assertLifecycleEffectsSettled:()=>void;
   custodyOwner:()=>import('@ponderosa/agents').BranchCustodyLifecycle;
   dataDir: string;
+  isClosed?(): boolean;
   workspace?:Pick<import("@ponderosa/agents").WorkspaceStore,"exportChatTitleHistory">;
   workingCopies?: AgentWorkingCopyService;
   portableBrowserSettings?:(agent:AgentDto)=>{savedBrowserAllowed:boolean;browserMode:'disposable'|'trusted';sourceProfileName?:string};
@@ -215,7 +216,7 @@ interface AgentPackageRoutesContext {
 export function registerAgentPackageRoutes(
   app: FastifyInstance,
   context: AgentPackageRoutesContext,
-): {packageEngine:BranchPackageEngine} {
+): {packageEngine:BranchPackageEngine; drainBackgroundImports(): Promise<void>} {
   const groupAudit=groupJournalAudit(context.store.sqlite,context.coordination);
   app.get<{Querystring:import('@ponderosa/core').GroupJournalAuditSelection}>('/api/lifecycle/destination-groups/journal',(request,reply)=>{
     try{exactObjectFields(validatedObject(request.query,'Group journal audit'),['kind','branchId','executionId','journalKey','journalSha256','custodySha256','commandKey','admissionId','reservationHash'],'Group journal audit');return groupAudit.read(request.query);}
@@ -749,10 +750,24 @@ export function registerAgentPackageRoutes(
         stagedImportBytes+=stat.size;stagedReservations.set(`orphan:${name}`,stat.size);
       }
     });
+  const backgroundImports = new Set<Promise<unknown>>();
+  let backgroundImportsClosing = false;
+  const importsClosing = () => backgroundImportsClosing || context.isClosed?.();
+  const importShutdownMessage = 'Agent import admission is closed for server shutdown';
+  const assertImportAdmissionOpen = () => {
+    if (importsClosing()) throw Object.assign(new Error(importShutdownMessage), { statusCode: 503 });
+  };
+  const trackImport = <T>(work: () => Promise<T>): Promise<T> => {
+    const pending = Promise.resolve().then(work);
+    backgroundImports.add(pending);
+    return pending.finally(() => { backgroundImports.delete(pending); });
+  };
+
   const stagedImportParser = (jsonEnvelope = false): FastifyContentTypeParser => (request, payload, done) => {
       void (async () => {
         const allowedRoutes = jsonEnvelope ? ['/api/projects/:id/import-agents'] : ['/api/projects/:id/agent-import-operations','/api/projects/:id/import-agent-package','/api/projects/:id/agent-role-preview','/api/projects/:id/agent-access-preview'];
         if(request.method!=='POST'||!allowedRoutes.includes(request.routeOptions.url??''))throw Object.assign(new Error('Agent package media is only accepted by upload routes'),{statusCode:415});
+        assertImportAdmissionOpen();
         // Only the asynchronous import endpoint accepts this optional exact
         // request fingerprint. Older clients may omit it.
         const rawFingerprint=request.routeOptions.url==='/api/projects/:id/agent-import-operations'
@@ -761,6 +776,7 @@ export function registerAgentPackageRoutes(
         if(rawFingerprint!==undefined&&!expectedFingerprint)
           throw Object.assign(new Error('Agent import request fingerprint is invalid'),{statusCode:400});
         await operationHydration;
+        assertImportAdmissionOpen();
         await fs.mkdir(importOperationDirectory, { recursive: true });
         const pathname = path.join(importOperationDirectory, `.incoming-${randomUUID()}`);
         const reservationId = `upload:${randomUUID()}`;
@@ -802,6 +818,7 @@ export function registerAgentPackageRoutes(
                 const value=validatedObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(headerParts))),'Agent upload metadata');
                 exactObjectFields(value,['conversationId','engineMapping','acknowledgeElevatedManagementPermissions','chatInstructionsResolution','outputRoleReviewId','accessSettingsResolution','workingCopyMode','workingFilesDestination','workingRootDestinations','workingFilesActivation','reviewedUserDataActivation','reviewedMetadataActivation','omitMemory'],'Agent upload metadata');
                 if (value.omitMemory !== undefined && typeof value.omitMemory !== 'boolean') throw Object.assign(new Error('Memory omission must be an explicit boolean'), { statusCode: 400 });
+                assertImportAdmissionOpen();
                 const projectId=(request.params as {id:string}).id,destination=typeof value.conversationId==='string'?store.getConversation(value.conversationId):undefined;
                 if(!destination||destination.projectId!==projectId||!resourceInProduct(store,'conversation',destination.id,requestProduct(request)))throw Object.assign(new Error('The destination Chat is unavailable in this product'),{statusCode:404});
                 metadata=value as unknown as StagedImportUpload['metadata'];
@@ -2671,10 +2688,9 @@ export function registerAgentPackageRoutes(
     );
   });
 
-  const runBackgroundImport = async (operationId: string): Promise<void> =>
-    withAgentImportAdmission(async () => {
+  const runBackgroundImport = async (operationId: string): Promise<void> => {
     await operationHydration;
-    if(importAdmissionHeld(operationId))return;
+    if(importsClosing() || importAdmissionHeld(operationId))return;
     const intent=importIntentForOperation(operationId);
     if(intent&&!importOwnerAvailable(intent))return;
     if(syncFs.existsSync(importLifecyclePath(operationId)))return;
@@ -2836,7 +2852,27 @@ export function registerAgentPackageRoutes(
         else agentCreationConversationLeases.delete(intent.conversation_id);
       }
     }
-  });
+  };
+
+  const scheduleBackgroundImport = (operationId: string) => {
+    if (importsClosing()) return;
+    setImmediate(() => {
+      if (importsClosing()) return;
+      void withAgentImportAdmission(async () => {
+        // A process-wide queue position has no authority over this instance.
+        if (importsClosing()) return;
+        await trackImport(() => runBackgroundImport(operationId));
+      }).catch(error => {
+        app.log.error({ err: error, operationId }, 'Background Agent import did not settle');
+      });
+    });
+  };
+
+  const drainBackgroundImports = async () => {
+    backgroundImportsClosing = true;
+    // Hydration may fail, but it must settle before the store closes.
+    await Promise.allSettled([operationHydration, ...backgroundImports]);
+  };
 
   app.post<{Params:{id:string;operationId:string};Body?:{reviewId?:string}}>('/api/projects/:id/agent-role-finalizations/:operationId',async(request,reply)=>{
     try{
@@ -2844,18 +2880,18 @@ export function registerAgentPackageRoutes(
       if(!op||op.projectId!==request.params.id||!op.conversationId||!resourceInProduct(store,'conversation',op.conversationId,requestProduct(request))||op.status!=='completed'||!intent)return reply.code(404).send({error:'Committed role import unavailable'});
       const body=request.body??{};exactObjectFields(validatedObject(body,'Role confirmation'),['reviewId'],'Role confirmation');
       if(body.reviewId!==undefined&&typeof body.reviewId!=='string')throw new Error('Invalid role review');
-      if(intent.done){for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)setImmediate(()=>void runBackgroundImport(background.id));return result;}
+      if(intent.done){for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)scheduleBackgroundImport(background.id);return result;}
       if(!outputApps)throw new Error('Output role service unavailable');
 
       if(body.reviewId===undefined){
-        try{const result=finishRoles(op.id);for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)setImmediate(()=>void runBackgroundImport(background.id));return result;}catch{/* A changed state needs an explicit new review. */}
+        try{const result=finishRoles(op.id);for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)scheduleBackgroundImport(background.id);return result;}catch{/* A changed state needs an explicit new review. */}
         return outputApps.reReviewImport(intent.reviewId,intent.binding,op.id,intent.mapping);
       }
       if(typeof body.reviewId!=='string')throw new Error('Invalid role review');
       outputApps.claimImport(body.reviewId,intent.binding,op.id);
       const old=intent.reviewId;intent.reviewId=body.reviewId;store.updateAgentCreationOperation(op.id,{result});outputApps.abandonReview(old);
       const finalized=finishRoles(op.id);
-      for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)setImmediate(()=>void runBackgroundImport(background.id));
+      for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)scheduleBackgroundImport(background.id);
       return finalized;
     }catch(error){return reply.code(409).send({error:(error as Error).message});}
   });
@@ -2890,8 +2926,13 @@ export function registerAgentPackageRoutes(
   }>(
     "/api/projects/:id/agent-import-operations",
     { bodyLimit: maximumImportBytes,preHandler:claimUpload,onRequest:packageOperation,config:{agentPackageOperation:true} },
-    async (request, reply) => withProjectImportLock(request.params.id, async () => {
+    async (request, reply) => {
       const staged = request.body;
+      if (importsClosing()) {
+        await cleanupUpload(staged);
+        return reply.code(503).send({ error: importShutdownMessage });
+      }
+      return trackImport(() => withProjectImportLock(request.params.id, async () => {
       let transferredReservation = false;
       try {
         await operationHydration;
@@ -2999,7 +3040,7 @@ export function registerAgentPackageRoutes(
         // Journal installation or rollback may have reached disk. Preserve evidence.
         return reply.code(409).send({error:heldImportMessage});
       }
-      setImmediate(() => void runBackgroundImport(id));
+      scheduleBackgroundImport(id);
       try {
         createOperationalNotification({
           dedupeKey: `agent-import:${id}`,
@@ -3017,7 +3058,8 @@ export function registerAgentPackageRoutes(
         if(!transferredReservation)await cleanupUpload(staged);
         else ownedUploads.delete(staged);
       }
-    }),
+      }));
+    },
   );
 
   // Read-only lookup after a lost enqueue response. A missing key does not
@@ -3131,7 +3173,9 @@ export function registerAgentPackageRoutes(
   void operationHydration.then(() => {
     for (const operation of operationCache.values()) {
       if (operation.status === "pending") {
-        setImmediate(() => void app.ready().then(() => runBackgroundImport(operation.id)));
+        void Promise.resolve(app.ready()).then(() => scheduleBackgroundImport(operation.id)).catch(error => {
+          app.log.error({ err: error, operationId: operation.id }, 'Background Agent import recovery could not start');
+        });
       }
     }
   }).catch(() => undefined);
@@ -3377,7 +3421,7 @@ export function registerAgentPackageRoutes(
       store.agentCreationPending(agent.id)||deletingAgentIds.has(agent.id)||deletingConversationIds.has(chat.id)||deletingProjectIds.has(sourceProjectId))
       throw new Error('Expert source identity or ownership changed');
   };
-  return {packageEngine:{
+  return {drainBackgroundImports,packageEngine:{
     verifyImportedArtifactBytes:(projectId,artifacts)=>{
       for(const artifact of artifacts)if(!readManagedArtifactContent(context.dataDir,projectId,artifact.destinationId,artifact.byteLength,artifact.sha256))
         throw Error('Final imported artifact bytes changed; preserve current data and review');

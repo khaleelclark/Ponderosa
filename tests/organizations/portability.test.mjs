@@ -20,11 +20,11 @@ import { registerAgentPackageRoutes } from '../../apps/server/dist/routes/agent-
 // managed bytes, with no listener, scheduler, provider session or user profile.
 async function withPortability(t, run, requestLimits={handlerDeadlineMs:20,packageHandlerDeadlineMs:10000}) {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'ponderosa-portability-'));
-  let store, assets, app, packageEngine,workspace, passed = false;
+  let store, assets, app, packageEngine, drainBackgroundImports, workspace, passed = false;
   const open = () => {
     store = new AgentStore(dataDir);workspace=new WorkspaceStore(dataDir); assets = new AssetStore(dataDir); app = Fastify();
     registerRequestSecurityHooks(app,{opts:{requestLimits:{maxRequestsPerMinute:100000,maxInflight:128,...requestLimits}},v3DispatchKey:'fixture',agentMessageCapabilities:new Map(),deletingAgentIds:new Set(),validLauncherSession:()=>false,artifactFilesystemError:()=>undefined,isArtifactDependentWorkIntake:()=>false,isPublicWebAssetRequest:()=>false});
-    ({packageEngine}=registerAgentPackageRoutes(app, {
+    ({packageEngine, drainBackgroundImports}=registerAgentPackageRoutes(app, {
       dataDir, store, workspace, assets, workingCopies:new AgentWorkingCopyService(dataDir,store),
       coordination: { runtimeArtifact: () => undefined, handleAgentDeletion() {} },
       engines: new Map([['codex', { adapter: { id: 'codex', listModels: () => [], listEfforts: () => [] } }]]),
@@ -33,7 +33,7 @@ async function withPortability(t, run, requestLimits={handlerDeadlineMs:20,packa
       agentMessages: id => store.getProjectedAgentMessages(id), createOperationalNotification() {},
     }));
   };
-  const close = async () => { await app?.close(); assets?.close();workspace?.close(); store?.close(); };
+  const close = async () => { await app?.close(); await drainBackgroundImports?.(); assets?.close();workspace?.close(); store?.close(); };
   try {
     open();
     const project = store.createProject({ label: 'Portability fixture', hostPath: dataDir, defaultEngine: 'codex' });
@@ -234,14 +234,241 @@ test('background import replays a lost completion acknowledgment after restart w
   const record = JSON.parse(await readFile(journal, 'utf8'));
   await writeFile(journal, JSON.stringify({ ...record, status: 'pending', phase: 'finalizing' }));
   await writeFile(path.join(f.dataDir, 'agent-import-operations', `${queued.id}.payload`), payload);
-  await f.restart();
-  const recovered = await settled();
+  const { promises: importFs } = await import('@ponderosa/native-host/fs');
+  const readdir = importFs.readdir;
+  const hydration = Promise.withResolvers();
+  let heldHydration = false;
+  const hold = t.mock.method(importFs, 'readdir', async (name, ...args) => {
+    if (!heldHydration && name === path.dirname(journal)) {
+      heldHydration = true;
+      await hydration.promise;
+    }
+    return readdir(name, ...args);
+  });
+  let recovered;
+  try {
+    await f.restart();
+    const release = setTimeout(hydration.resolve, 75);
+    try {
+      recovered = await settled();
+    } finally {
+      clearTimeout(release);
+    }
+    assert.equal(heldHydration, true, 'Recovery status was exercised while startup hydration was held');
+  } finally {
+    hydration.resolve();
+    hold.mock.restore();
+  }
   assert.deepEqual(recovered.result, completed.result);
   assert.equal(f.ok(await f.request(input)).id, queued.id);
   assert.deepEqual(f.projection(completed.result.rootAgentId), before);
   assert.equal(synthetic(before).length, 1);
-}));
+}, { handlerDeadlineMs: 5000, packageHandlerDeadlineMs: 10000 }));
 
+
+test('product shutdown drains an admitted import acknowledgment replay before closing storage', options, async t => {
+  const { promises: importFs } = await import('@ponderosa/native-host/fs');
+  const { withFixture, until } = await import('../shared/fixture.mjs');
+  let store;
+  await withFixture(t, async f => {
+    const source = await f.createChat('Source');
+    const destination = await f.createChat('Destination');
+    const guidance = 'Retain this imported guidance exactly.';
+    const agent = store.createAgent(source.projectId, { title: 'Imported manager', engine: 'codex', conversationId: source.id },
+      undefined, undefined, { id: randomUUID(), name: 'Import fixture', description: 'Guidance', guidance, engine: 'codex' });
+    const pkg = f.ok(await f.api('GET', `/api/agents/${agent.id}/export?mode=full&organization=true`));
+    const url = `/api/projects/${destination.projectId}/agent-import-operations`;
+    const headers = { 'idempotency-key': randomUUID(), 'content-type': 'application/vnd.ponderosa.agent-import' };
+    const payload = JSON.stringify({ conversationId: destination.id, engineMapping: { codex: 'codex' } }) + '\n' + JSON.stringify(pkg);
+    const queued = f.ok(await f.api('POST', url, payload, headers));
+    const status = () => f.api('GET', `${url}/${queued.id}`).then(f.ok);
+    const completed = await until(async () => {
+      const operation = await status();
+      return operation.status !== 'pending' ? operation : undefined;
+    }, 'initial import completion');
+    assert.equal(completed.status, 'completed');
+    const projection = () => store.sqlite.prepare(
+      'SELECT role, text, source_kind AS sourceKind, created_at AS createdAt FROM imported_history_messages WHERE agent_id = ? ORDER BY sequence',
+    ).all(completed.result.rootAgentId);
+    const before = projection();
+    const countDestinationAgents = () => store.sqlite.prepare('SELECT count(*) n FROM agents WHERE conversation_id=?').get(destination.id).n;
+    const agentsBefore = countDestinationAgents();
+    assert.equal(synthetic(before).length, 1);
+    assert.equal(synthetic(before)[0].text, guidance);
+    await f.shutdownProduct();
+    const journal = path.join(f.dataDir, 'agent-import-operations', `${queued.id}.json`);
+    const payloadPath = path.join(f.dataDir, 'agent-import-operations', `${queued.id}.payload`);
+    const record = JSON.parse(await readFile(journal, 'utf8'));
+    await writeFile(journal, JSON.stringify({ ...record, status: 'pending', phase: 'finalizing' }));
+    await writeFile(payloadPath, payload);
+
+    const release = Promise.withResolvers();
+    const open = importFs.open;
+    let held = false;
+    const gate = t.mock.method(importFs, 'open', async (name, ...args) => {
+      if (!held && path.basename(String(name)) === path.basename(payloadPath) && args[0] === 'r') {
+        held = true;
+        await release.promise;
+      }
+      return open(name, ...args);
+    });
+    let closing;
+    try {
+      await f.restartAfterProductShutdown();
+      await until(() => held, 'admitted import acknowledgment payload read');
+      assert.equal(await readFile(payloadPath, 'utf8'), payload);
+      closing = f.shutdownProduct();
+      assert.equal(await Promise.race([closing.then(() => 'closed'), delay(500, 'waiting')]), 'waiting',
+        'Production shutdown closed storage before the admitted import returned');
+    } finally {
+      release.resolve();
+      gate.mock.restore();
+      await closing;
+    }
+    await f.restartAfterProductShutdown();
+    assert.deepEqual((await status()).result, completed.result);
+    assert.equal(f.ok(await f.api('POST', url, payload, headers)).id, queued.id);
+    assert.deepEqual(projection(), before);
+    assert.equal(countDestinationAgents(), agentsBefore);
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM agent_creation_operations WHERE idempotency_key=?').get(headers['idempotency-key']).n, 1);
+  }, { storeFactory: dataDir => store = new AgentStore(dataDir) });
+});
+
+async function prepareShutdownImport(f, store) {
+  const source = await f.createChat('Source');
+  const destination = await f.createChat('Destination');
+  const guidance = 'Original guidance retained across import shutdown.';
+  const agent = store.createAgent(source.projectId, { title: 'Import source', engine: 'codex', conversationId: source.id },
+    undefined, undefined, { id: randomUUID(), name: 'Import fixture', description: 'Guidance', guidance, engine: 'codex' });
+  const pkg = f.ok(await f.api('GET', `/api/agents/${agent.id}/export?mode=full&organization=true`));
+  const url = `/api/projects/${destination.projectId}/agent-import-operations`;
+  const key = randomUUID();
+  const headers = { 'idempotency-key': key, 'content-type': 'application/vnd.ponderosa.agent-import' };
+  const payload = JSON.stringify({ conversationId: destination.id, engineMapping: { codex: 'codex' } }) + '\n' + JSON.stringify(pkg);
+  return { destination, guidance, url, key, headers, payload, submit: () => f.api('POST', url, payload, headers).then(f.ok) };
+}
+
+async function verifyShutdownImport(f, store, input, id, until) {
+  const completed = await until(async () => {
+    const operation = f.ok(await f.api('GET', `${input.url}/${id}`));
+    return operation.status !== 'pending' ? operation : undefined;
+  }, 'restarted import completion');
+  assert.equal(completed.status, 'completed', JSON.stringify(completed));
+  assert.deepEqual(await input.submit(), completed);
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM agent_creation_operations WHERE idempotency_key=?').get(input.key).n, 1);
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM agents WHERE conversation_id=?').get(input.destination.id).n, 1);
+  const messages = store.sqlite.prepare('SELECT text, source_kind AS sourceKind FROM imported_history_messages WHERE agent_id=? ORDER BY sequence').all(completed.result.rootAgentId);
+  assert.deepEqual(synthetic(messages).map(message => message.text), [input.guidance]);
+}
+
+test('product shutdown retains reserved enqueue custody at the deadline and completes on retry', options, async t => {
+  const { promises: importFs } = await import('@ponderosa/native-host/fs');
+  const { withFixture, until } = await import('../shared/fixture.mjs');
+  let store;
+  await withFixture(t, async f => {
+    const input = await prepareShutdownImport(f, store);
+    const address = await f.listen();
+    const release = Promise.withResolvers();
+    const rename = importFs.rename;
+    const entering = Promise.withResolvers();
+    const gate = t.mock.method(importFs, 'rename', async (from, to, ...args) => {
+      if (path.basename(String(from)).startsWith('.incoming-') && String(to).endsWith('.payload')) {
+        entering.resolve({ from, to });
+        await release.promise;
+      }
+      return rename(from, to, ...args);
+    });
+    const upload = fetch(address + input.url, { method: 'POST', headers: input.headers, body: input.payload })
+      .then(response => response.status, () => 'disconnected');
+    const intent = () => store.sqlite.prepare('SELECT operation_id, state FROM agent_import_submission_intents WHERE request_id=?').get(input.key);
+    let closing;
+    let reserved;
+    try {
+      const { from } = await Promise.race([entering.promise, delay(3000).then(() => assert.fail('enqueue did not reserve before rename'))]);
+      reserved = intent();
+      assert.equal(reserved.state, 'reserved');
+      assert.equal(await readFile(from, 'utf8'), input.payload);
+      f.app.prepareForShutdown();
+      const refused = await f.api('POST', input.url, 'invalid metadata\n{}', { ...input.headers, 'idempotency-key': randomUUID() });
+      closing = f.shutdownProduct().then(() => undefined, error => error);
+      const error = await closing;
+      assert.ok(error instanceof AggregateError, 'shutdown reported success with a reserved enqueue still in flight');
+      assert.match(error.errors.map(item => item.message).join('\n'), /Agent import cleanup exceeded its 5000ms shutdown deadline/);
+      assert.equal(refused.status, 503);
+      assert.deepEqual(intent(), reserved, 'storage and the reservation must remain available after incomplete shutdown');
+      assert.equal(await upload, 'disconnected');
+    } finally {
+      release.resolve();
+      gate.mock.restore();
+      if (closing) {
+        await closing;
+        await f.retryProductShutdown();
+      }
+      await upload;
+    }
+    // The retry closed storage while preserving queued package bytes for reopen.
+    assert.equal(await readFile(path.join(f.dataDir, 'agent-import-operations', reserved.operation_id + '.payload'), 'utf8'), input.payload);
+    await f.restartAfterProductShutdown();
+    await verifyShutdownImport(f, store, input, reserved.operation_id, until);
+  }, { storeFactory: dataDir => store = new AgentStore(dataDir) });
+});
+
+test('product shutdown leaves a worker waiting on another server import queued for restart', options, async t => {
+  const { promises: importFs } = await import('@ponderosa/native-host/fs');
+  const { withFixture, until } = await import('../shared/fixture.mjs');
+  let firstStore, secondStore;
+  await withFixture(t, async first => {
+    await withFixture(t, async second => {
+      const firstInput = await prepareShutdownImport(first, firstStore);
+      const secondInput = await prepareShutdownImport(second, secondStore);
+      assert.notEqual(firstInput.destination.projectId, secondInput.destination.projectId);
+      const release = Promise.withResolvers();
+      const open = importFs.open;
+      let firstRead = false;
+      let secondReads = 0;
+      const payloadNames = [];
+      const rename = importFs.rename;
+      const capture = t.mock.method(importFs, 'rename', (from, to, ...args) => {
+        if (path.basename(String(from)).startsWith('.incoming-') && String(to).endsWith('.payload')) {
+          payloadNames.push(path.basename(String(to)));
+        }
+        return rename(from, to, ...args);
+      });
+      const gate = t.mock.method(importFs, 'open', async (name, ...args) => {
+        if (String(name).endsWith('.payload') && args[0] === 'r') {
+          if (path.basename(String(name)) === payloadNames[0] && !firstRead) {
+            firstRead = true;
+            await release.promise;
+          }
+          if (path.basename(String(name)) === payloadNames[1]) secondReads++;
+        }
+        return open(name, ...args);
+      });
+      let closing, queued;
+      try {
+        await firstInput.submit();
+        await until(() => firstRead, 'first server admitted worker');
+        queued = await secondInput.submit();
+        await new Promise(resolve => setImmediate(resolve));
+        closing = second.shutdownProduct();
+        assert.equal(await Promise.race([closing.then(() => 'closed'), delay(1500, 'waiting')]), 'closed',
+          'second shutdown waited for a worker queued behind another server');
+        assert.equal(secondReads, 0);
+        assert.equal(await readFile(path.join(second.dataDir, 'agent-import-operations', queued.id + '.payload'), 'utf8'), secondInput.payload);
+      } finally {
+        release.resolve();
+        await closing;
+        await first.shutdownProduct().finally(() => {
+          gate.mock.restore();
+          capture.mock.restore();
+        });
+      }
+      assert.equal(secondReads, 0, 'the old worker must drop out after admission becomes available');
+      await second.restartAfterProductShutdown();
+      await verifyShutdownImport(second, secondStore, secondInput, queued.id, until);
+    }, { storeFactory: dataDir => secondStore = new AgentStore(dataDir) });
+  }, { storeFactory: dataDir => firstStore = new AgentStore(dataDir) });
+});
 
 test('rebuilding existing current-format unmarked history preserves its exact entries without guessing their provenance', options, t => withPortability(t, async f => {
   const initialInstructions = 'INITIAL_GUIDANCE existing record';

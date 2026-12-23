@@ -248,6 +248,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
     listen: (options = { host: '127.0.0.1', port: 0 }) => app.listen(options),
     // Exercise product shutdown before fixture-owned child cleanup.
     async shutdownProduct() { app.prepareForShutdown(); await app.close(); productShutdownComplete = true; },
+    async retryProductShutdown() { await app.retryShutdownCleanup(); productShutdownComplete = true; },
     async restartAfterProductShutdown() {
       assert.equal(productShutdownComplete, true, 'Product shutdown has not completed');
       app = undefined; productShutdownComplete = false; await open();

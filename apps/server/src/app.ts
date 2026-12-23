@@ -1361,6 +1361,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   const { wakeConversationDeletionCleanup } = registerServerLifecycle(app, {
     appendWorkspace,
     drainAttachmentUploads,
+    drainBackgroundImports: () => application.drainBackgroundImports(),
     opts,
     store,
     assets,
