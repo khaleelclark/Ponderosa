@@ -90,7 +90,13 @@ export async function inertCodexGoal(root,{dropResumeAcknowledgement=false,fresh
  const threadId='inert-goal-thread';
  await writeFile(state,JSON.stringify({threadId,goal:freshGoal?null:{threadId,objective:'Preserve the entire original goal objective.',status:'paused',tokenBudget:1000,tokensUsed:0,timeUsedSeconds:0,createdAt:1700000000,updatedAt:1700000000}}));
  await writeFile(bin,'#!'+process.execPath+'\n('+nativeProcess.toString()+')('+JSON.stringify({log,state,command,dropResumeAcknowledgement,normalizeObjective,bufferPriorOrdinaryTurn})+');\n');await chmod(bin,0o700);
- const requests=async()=>{try{return (await readFile(log,'utf8')).split('\n').filter(Boolean).map(JSON.parse);}catch(error){if(error.code==='ENOENT')return [];throw error;}};
+ const requests=async()=>{
+  try{
+   const snapshot=await readFile(log,'utf8');
+   // An append in progress can leave a partial record at the end of the read.
+   return snapshot.slice(0,snapshot.lastIndexOf('\n')+1).split('\n').filter(Boolean).map(JSON.parse);
+  }catch(error){if(error.code==='ENOENT')return [];throw error;}
+ };
  return {adapter:new CodexAdapter({bin,killGraceMs:100}),threadId,requests,state:async()=>JSON.parse(await readFile(state,'utf8')),
   async control(op,fields={}){
    const id=randomUUID(),temporary=command+'.'+id;
