@@ -13,14 +13,14 @@ if (values.matrix) {
   console.log(JSON.stringify([...plan.keys()].filter(name => name.startsWith('scale-') === Boolean(values.scale))));
   process.exit(0);
 }
-// These previously registered tests lacked terminal outcomes in the audited run.
+// Historical occurrences and explicit scale acceptance cases must pass.
 const requiredCases = JSON.parse(readFileSync(new URL('./qualification-required-cases.json', import.meta.url), 'utf8'));
 if (platform() !== 'linux') throw new Error('Qualification requires the Linux owned-process supervisor; use the native platform checks on other hosts');
 const [shard, output] = positionals;
 if (positionals.length !== 2 || !plan.has(shard)) throw new Error('Usage: qualify-tests.mjs <shard> <new receipt directory>');
 const evidence = path.resolve(output);
 const scale = shard.startsWith('scale-');
-const reviewedSkips = scale ? {} : JSON.parse(
+const reviewedSkips = JSON.parse(
   readFileSync(new URL('./qualification-reviewed-skips.json', import.meta.url), 'utf8'));
 const files = plan.get(shard).filter(entry => !values.file || entry.path === values.file);
 if (!files.length) throw new Error('Selected file does not belong to the shard');
@@ -155,10 +155,8 @@ for (const [index, entry] of files.entries()) {
     readCases(observed, row, entry);
     row.cases.push(...missingCases(requiredCases[entry.path] ?? [], entry.path, row.cases));
     const missingRequired = row.cases.some(test => test.required && test.status !== 'passed');
-    if (!scale) {
-      row.skipIssues = checkReviewedSkips(row, owned);
-      for (const issue of row.skipIssues) console.error(issue);
-    }
+    row.skipIssues = checkReviewedSkips(row, owned);
+    for (const issue of row.skipIssues) console.error(issue);
     row.summary = observed.findLast(event => event.type === 'test:summary' && !event.data.file)?.data;
     row.remainingRegistrationsUnknown = !row.summary;
     const complete = row.summary?.success && row.cases.length === row.summary.counts.tests + row.summary.counts.suites;
@@ -274,6 +272,7 @@ function skipCondition(condition, owned) {
     case 'other-platform': return ![platform(), `${platform()}-${process.arch}`].includes(value);
     case 'chrome': return !chrome && !fixtureEnvironment.CI;
     case 'chrome-desktop': return !desktop && (Boolean(chrome) || !fixtureEnvironment.CI);
+    case 'root': return process.getuid?.() === 0;
     case 'acl':
       try {
         execFileSync('setfacl', ['-m', 'd:u::rwx', owned], {

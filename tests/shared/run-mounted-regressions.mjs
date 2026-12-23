@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {execFileSync,spawnSync} from 'node:child_process';
+import {channel} from 'node:diagnostics_channel';
 import {createServer} from 'node:http';
 import {mkdir,mkdtemp,readdir,readFile,rename,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -53,7 +54,33 @@ const record=async()=>{
 };
 const describe=error=>error?.stack||String(error);
 const launchOwnedBrowser=async()=>{
- browserServer=await withinMountedDeadline(()=>browserType.launchServer({executablePath:browserName==='webkit'?process.env.PONDEROSA_WEBKIT_PATH:process.env.PONDEROSA_CHROME_PATH||'/usr/bin/google-chrome',headless:true,...(browserName==='chromium'?{args:['--no-sandbox']}:{}),timeout:15_000}),20_000,'owned browser launch');
+ const executablePath=browserName==='webkit'?process.env.PONDEROSA_WEBKIT_PATH:process.env.PONDEROSA_CHROME_PATH||'/usr/bin/google-chrome';
+ const executable=executablePath??browserType.executablePath();
+ const spawn=channel('tracing:child_process.spawn:start');
+ const started=performance.now();
+ let child,stderrTail='';
+ const onStderr=chunk=>{stderrTail=(stderrTail+chunk.toString()).slice(-4096);};
+ const onSpawn=({process:spawned,options})=>{
+  if(options.file!==executable||child)return;
+  child=spawned;
+  // Node publishes spawn:start before the ChildProcess has its stdio.
+  queueMicrotask(()=>child.stderr?.on('data',onStderr));
+ };
+ spawn.subscribe(onSpawn);
+ try{
+  // Avoid an OS lookup of localhost when opening Playwright's private listener.
+  browserServer=await withinMountedDeadline(()=>browserType.launchServer({executablePath,host:'127.0.0.1',headless:true,...(browserName==='chromium'?{args:['--no-sandbox']}:{}),timeout:15_000}),20_000,'owned browser launch');
+ }catch(error){
+  globalErrors.push({stage:'owned browser startup',executable,elapsedMs:Math.round(performance.now()-started),
+   spawned:Boolean(child?.pid),exitCode:child?.exitCode,signalCode:child?.signalCode,stderrTail});
+  // A failed launch may have spawned a browser before exposing its handle.
+  // Persist the receipt, then let Playwright's exit hook reclaim its own process.
+  forceExit=true;
+  throw error;
+ }finally{
+  spawn.unsubscribe(onSpawn);
+  child?.stderr?.off('data',onStderr);
+ }
  browser=await withinMountedDeadline(()=>browserType.connect(browserServer.wsEndpoint()),10_000,'owned browser connection');
  provenance.browserVersion=browser.version();
 };

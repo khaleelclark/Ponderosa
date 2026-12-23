@@ -73,7 +73,7 @@ Record browser path/version and viewport when using a local override.
 
 ## Skips and native qualification
 
-The functional runner checks each skip against
+The runner checks each functional and scale skip against
 `qualification-reviewed-skips.json`, keyed by file, exact name, nesting and
 duplicate occurrence. It checks the raw Node reason and independently checks
 the prerequisite. The receipt retains both the original skip and the reviewed
@@ -81,6 +81,11 @@ disposition. An unexpected skip, changed reason, applicable skip, or missing
 reviewed registration fails the file. Update the reviewed inventory alongside
 intentional changes to those registrations and rerun
 `node tests/shared/qualification-skip-control.mjs`.
+The required-case register retains all 106 historical occurrences and adds the
+two portable wire cases and the 10,000-Agent package case. These three scale
+cases must be registered and pass, even if a fixture opt-in is missing. On
+Linux, the permission-sensitive package case has a reviewed UID 0 skip.
+It must pass for an ordinary user.
 
 The functional runner enables the disposable headless native and mention browser
 fixtures when executable Chrome is present. The manual native browser case

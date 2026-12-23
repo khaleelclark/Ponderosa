@@ -7,7 +7,7 @@ import { createConnection } from "node:net";
 import path from "node:path";
 import type { BrowserActivityDto } from "@ponderosa/core";
 import type { BrowserDriver, BrowserDriverFactory, BrowserDriverLaunchOptions, BrowserPageEvent, BrowserTerminationHandle } from "./chrome-cdp-driver.js";
-import { BrowserDriverActionError } from "./chrome-cdp-driver.js";
+import { BrowserDriverActionError, BrowserLaunchNotStartedError } from "./chrome-cdp-driver.js";
 import { BrowserSessionError } from "./browser-security.js";
 import { prepareBrowserTermination } from "./browser-retained-inventory.js";
 
@@ -134,9 +134,10 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
       // Native factories transfer spawn cleanup to this callback before CDP
       // readiness. Close known authority first to unblock that readiness.
       await drainHandles(entry, true);
-      await entry.openingTask?.catch(() => undefined);
+      const openingFailure = await entry.openingTask?.catch((error: unknown) => error);
       await drainHandles(entry, true);
-      if (!entry.observedAuthorities.size || (!entry.returnedDriver && !entry.publicationComplete)) {
+      const launchNeverStarted = openingFailure instanceof BrowserLaunchNotStartedError && !entry.observedAuthorities.size;
+      if (!launchNeverStarted && (!entry.observedAuthorities.size || (!entry.returnedDriver && !entry.publicationComplete))) {
         throw new Error("Browser opening termination authority remains unconfirmed.");
       }
       if (entry.openingToken) entry.cleanupReceipt = {

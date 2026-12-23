@@ -74,12 +74,41 @@ jobs:
           } > "$RUNNER_TEMP/qualification/provenance.txt"
       - name: Provision disposable Server prerequisites
         if: startsWith(matrix.shard, 'server-')
+        env:
+          QUALIFICATION_SHARD: ${{ matrix.shard }}
         run: |
+          packages=(acl attr)
+          case "$QUALIFICATION_SHARD" in
+            server-2) packages+=(xvfb x11vnc xdotool) ;;
+            server-7) packages+=(bubblewrap xvfb x11-xserver-utils xdotool python3 python3-tk) ;;
+          esac
           sudo apt-get update
-          sudo apt-get install -y acl attr
+          sudo apt-get install -y "${packages[@]}"
           git lfs install --skip-repo
           command -v google-chrome
           echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Verify sandboxed Chrome for Server 3
+        if: matrix.shard == 'server-3'
+        run: |
+          set -o pipefail
+          chrome=$(command -v google-chrome)
+          profile=$(mktemp -d /tmp/ponderosa-chrome-ci.XXXXXX)
+          trap 'rm -r -- "$profile"' EXIT
+          {
+            id
+            readlink -f "$chrome"
+            "$chrome" --version
+            dpkg-query -W google-chrome-stable apparmor || true
+            stat -c '%U:%G %a %n' /opt/google/chrome/chrome-sandbox /etc/apparmor.d/chrome || true
+            cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true
+            findmnt -no OPTIONS -T "$chrome" || true
+            sudo -n aa-status || true
+            timeout --kill-after=5s 20s "$chrome" --headless --no-first-run \
+              --disable-background-networking --user-data-dir="$profile" --dump-dom \
+              'data:text/html,<title>ponderosa-sandbox-smoke</title>' | tee "$profile/smoke.html" || exit $?
+            grep -Fq '<title>ponderosa-sandbox-smoke</title>' "$profile/smoke.html"
+          } 2>&1 | tee "$RUNNER_TEMP/qualification/chrome-sandbox.log"
+          echo "PONDEROSA_BROWSER_EXECUTABLE=$chrome" >> "$GITHUB_ENV"
       - name: Install and build
         id: build
         timeout-minutes: 20

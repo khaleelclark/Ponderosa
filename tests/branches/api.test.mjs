@@ -1222,12 +1222,22 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
      await until(()=>store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND instr(json_extract(payload_json,'$.delta'),?)>0")
       .get('Checking the original work.'),'native commentary arrives before the final snapshot');
     }
-    await native.sendAnswer(temporaryResult,turn.params.threadId);
-    const {payload_json}=await until(()=>store.sqlite.prepare("SELECT payload_json FROM events WHERE type='agent_output'").get(),'rendered Work log receipt');
-    const raw=store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND json_extract(payload_json,'$.delta')=?")
-      .get(temporaryResult+'\n\n');
-    assert.ok(raw,'native adapter added Work log separators');
-    assert.equal(JSON.parse(payload_json).text.includes('Checking the original work.'),fault==='native_codex_commentary_then_final');
+    if(wrongNativeTurn){
+     const foreignText='Unrelated native final must not be saved.';
+     await native.sendAnswer(foreignText,turn.params.threadId,{commentary:temporaryResult});
+     const injection=await until(()=>store.sqlite.prepare("SELECT run_id FROM scheduler_prompt_injections WHERE provider_turn_id='foreign-accepted-turn' AND state='acknowledged'").get(),'acknowledged native turn');
+     await until(()=>store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND instr(json_extract(payload_json,'$.delta'),?)>0").get(temporaryResult),'accepted native commentary after the unrelated terminal');
+     assert.equal(store.sqlite.prepare('SELECT terminal_at FROM scheduler_runs WHERE id=?').get(injection.run_id).terminal_at,null);
+     assert.equal(store.sqlite.prepare("SELECT 1 FROM events WHERE type IN ('text','agent_output') AND instr(payload_json,?)>0").get(foreignText),undefined);
+     await native.finishAcceptedTurn(turn.params.threadId);
+    }else{
+     await native.sendAnswer(temporaryResult,turn.params.threadId);
+     const {payload_json}=await until(()=>store.sqlite.prepare("SELECT payload_json FROM events WHERE type='agent_output'").get(),'rendered Work log receipt');
+     const raw=store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND json_extract(payload_json,'$.delta')=?")
+       .get(temporaryResult+'\n\n');
+     assert.ok(raw,'native adapter added Work log separators');
+     assert.equal(JSON.parse(payload_json).text.includes('Checking the original work.'),fault==='native_codex_commentary_then_final');
+    }
    }
    const url = `/api/branch-executions/${execution.id}`;
    const read = async () => f.ok(await f.api('GET',url));

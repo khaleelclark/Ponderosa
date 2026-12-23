@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import fs from 'node:fs';
+import { lstat, mkdtemp, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BrowserSessionManager } from '../../apps/server/dist/browser-session-manager.js';
-import { startBrowserService } from '../../apps/server/dist/browser-service.js';
+import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
 import { ChromeCdpDriver, chromeBrowserDriverFactory, findBrowserExecutable } from '../../apps/server/dist/chrome-cdp-driver.js';
 import { AgentStore } from '../../packages/agents/dist/index.js';
 import { fixture } from '../shared/fixture.mjs';
@@ -272,4 +274,39 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
   assert.equal(rows().filter(event => event.action === 'submission_dispatch').length, 1);
   restarted.runtime.finish();
   await f.settled(agent.id);
+});
+
+test('the broker releases a native launch rejected before spawning for missing display packages', {
+  skip: process.platform !== 'linux', timeout: 10_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'browser-prereq-'));
+  const socket = join(root, 'broker.sock');
+  const broker = await startBrowserService(socket, root, chromeBrowserDriverFactory(root, '/usr/bin/google-chrome'));
+  t.after(async () => {
+    await broker.close();
+    await assert.rejects(lstat(socket), { code: 'ENOENT' });
+    await rm(root, { recursive: true });
+  });
+  const exists = fs.existsSync;
+  const mask = t.mock.method(fs, 'existsSync', path => path === '/usr/bin/Xvfb' ? false : exists(path));
+  syncBuiltinESMExports();
+  try {
+    const client = new BrowserServiceClient(socket);
+    await client.claim();
+    const id = randomUUID();
+    const owner = { version: 1, kind: 'chat', conversationId: randomUUID() };
+    let cleanupReceipts = 0;
+    await assert.rejects(client.driver(id, undefined, {
+      owner, nativeManual: true, retainedLaunchGeneration: randomUUID(),
+    }, false, handle => {
+      assert.equal(handle.isAlive(), false);
+      cleanupReceipts++;
+    }), { message: 'Manual hosted browsing requires Xvfb and x11vnc on this host.' });
+    assert.equal(cleanupReceipts, 1);
+    assert.equal((await client.checkCustody()).size, 0);
+    assert.deepEqual(await client.claim(), []);
+  } finally {
+    mask.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

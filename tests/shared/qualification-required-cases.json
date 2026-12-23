@@ -108,5 +108,12 @@
     "three-resource serial partial capture retains all pins and honest unsupported abandonment after reopen",
     "unsupported cycle final links remain held",
     "whole-group host filesystem success and SQL failure retain all canonical Branch pins"
+  ],
+  "tests/files-results/portable-artifact-count.test.mjs": [
+    "decoded-memory pressure fails with a retryable capacity error before allocation",
+    "the supported wire ceiling parses in the bounded worker and returns exact serialized bytes"
+  ],
+  "tests/organizations/portability.test.mjs": [
+    "10000-Agent package admission, assignment, durable receipt, restart and complete export qualification"
   ]
 }

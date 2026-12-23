@@ -107,6 +107,9 @@
   "tests/organizations/portable-symlink-metadata.test.mjs": [
     ["other platforms explicitly refuse exact held symlink timestamp mutation", 0, 1, "platform:linux,darwin", true]
   ],
+  "tests/organizations/portability.test.mjs": [
+    ["nested recovery metadata finalizes child before restrictive parent permissions", 0, 1, "root", true]
+  ],
   "tests/providers/provider-access.test.mjs": [
     ["Pine systemd fixture observes quick sign-in and tears down a timed-out descendant", 0, 1, "flag:PONDEROSA_TEST_SYSTEMD", true]
   ]

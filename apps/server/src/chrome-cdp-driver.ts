@@ -67,6 +67,9 @@ export interface BrowserDriverLaunchOptions {
   disableSandbox?: boolean;
 }
 
+/** A factory prerequisite failed before publishing or creating any process authority. */
+export class BrowserLaunchNotStartedError extends Error {}
+
 export class BrowserDriverActionError extends Error {
   constructor(
     readonly reason: "selector_count_timeout" | "selector_count_unconfirmed" | "invalid_selector" | "selector_not_found" | "selector_ambiguous" | "selector_not_interactable" | "click_unconfirmed" | "fill_unconfirmed" | "selector_not_editable" | "page_not_found" | "last_page" | "upload_disabled" | "selector_not_file_input" | "file_input_disabled" | "file_type_not_accepted" | "no_pending_file_chooser" | "stale_file_chooser" | "unsupported_file_chooser" | "stale_upload_context" | "upload_verification_failed",

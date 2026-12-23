@@ -27,7 +27,20 @@ export async function inertCodex(root,{holdThreadStart=false,holdSecondAccountRe
  // processes never own a turn and must leave runtime-output commands alone.
  script=script.replace("let heldThread, heldVoice, accountReads=0, lastTool", "let heldThread, heldVoice, accountReads=0, lastTool, currentTurn, turnSequence=0, turnActive=false");
  script=script.replace("else if(m.method==='turn/start')result={turn:{id:'inert-reviewed-turn'}};", "else if(m.method==='turn/start'){currentTurn='inert-reviewed-turn-'+(++turnSequence);turnActive=true;result={turn:{id:currentTurn}};}");
- if(mismatchedTurnAcceptance)script=script.replace('result={turn:{id:currentTurn}}','result={turn:{id:"foreign-accepted-turn"}}');
+ if(mismatchedTurnAcceptance){
+  script=script.replace('result={turn:{id:currentTurn}}','result={turn:{id:"foreign-accepted-turn"}}');
+  script=script.replace(" if(instruction.tool){", ` if(instruction.acceptedEvidence){
+   const {commentary}=instruction.acceptedEvidence,threadId=${uniqueThreads?"currentThread":"'inert-reviewed-thread'"},turnId='foreign-accepted-turn';
+   if(commentary){
+    const item={type:'agentMessage',id:'accepted-commentary',phase:'commentary',text:''};
+    emit({method:'turn/started',params:{threadId,turn:{id:turnId}}});
+    emit({method:'item/started',params:{threadId,turnId,item}});
+    emit({method:'item/agentMessage/delta',params:{threadId,turnId,itemId:item.id,delta:commentary}});
+    emit({method:'item/completed',params:{threadId,turnId,item:{...item,text:commentary}}});
+   }else emit({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'completed'}}});
+  }
+ if(instruction.tool){`);
+ }
  script=script.replaceAll("'inert-reviewed-turn'", "currentTurn");
  script=script.replace("m.method==='turn/start'&&process.env.INERT_CODEX_VOICE==='1'", "m.method==='turn/start'");
  script=script.replace("const emit=value=>process.stdout.write", "const emit=value=>{if(value.method==='turn/completed'&&value.params?.turn?.id===currentTurn)turnActive=false;return process.stdout.write");
@@ -59,7 +72,8 @@ export async function inertCodex(root,{holdThreadStart=false,holdSecondAccountRe
   async sendPartialAnswer(partialAnswer,threadId){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({partialAnswer,threadId}));await rename(temporary,command);},
   async sendWorkResult(workResult){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({workResult}));await rename(temporary,command);},
   async replyFragment(kind,text){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({replyFragment:{kind,text}}));await rename(temporary,command);},
-  async sendAnswer(answer,threadId){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({answer,threadId}));await rename(temporary,command);},
+  async sendAnswer(answer,threadId,acceptedEvidence){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({answer,threadId,acceptedEvidence}));await rename(temporary,command);},
+  async finishAcceptedTurn(threadId){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({threadId,acceptedEvidence:{}}));await rename(temporary,command);},
   async releaseThread(){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({releaseThread:true}));await rename(temporary,command);},
   async holdAccountRead(ordinal){await writeFile(command+'.hold-account',String(ordinal));},
   async failNextThreadStart(){await writeFile(command+'.fail-start','1');},

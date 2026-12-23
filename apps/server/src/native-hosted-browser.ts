@@ -6,7 +6,7 @@ import path from "node:path";
 import { processGroupAlive, runtimeProcessIdentity, terminateProcessGroup } from "@ponderosa/engines";
 import { ApprovedChromeConnection } from "./approved-chrome-connection.js";
 import { CHILD_BROWSER_PROFILE_PATH, openBrowserProfileDescriptor } from "./browser-profile-launch.js";
-import { ChromeCdpDriver, spawnHostedDisplay, type BrowserDriver, type BrowserDriverFactory, type BrowserDriverLaunchOptions, type BrowserPagesInfo } from "./chrome-cdp-driver.js";
+import { BrowserLaunchNotStartedError, ChromeCdpDriver, spawnHostedDisplay, type BrowserDriver, type BrowserDriverFactory, type BrowserDriverLaunchOptions, type BrowserPagesInfo } from "./chrome-cdp-driver.js";
 
 export async function createNativeHostedBrowser(executable: string, profileDir: string, onConsole: Parameters<BrowserDriverFactory>[1], publish: Parameters<BrowserDriverFactory>[2], onPageEvent: Parameters<BrowserDriverFactory>[3], launch: BrowserDriverLaunchOptions): Promise<BrowserDriver> {
   if (process.platform !== "linux") throw new Error("Native hosted desktop controls are available on Linux only; use the in-app browser on this host.");
@@ -22,7 +22,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     launch.signal?.addEventListener("abort", cancel, { once: true });
   });
   launch.signal?.throwIfAborted();
-  if (!existsSync("/usr/bin/Xvfb") || !existsSync("/usr/bin/x11vnc")) throw new Error("Manual hosted browsing requires Xvfb and x11vnc on this host.");
+  if (!existsSync("/usr/bin/Xvfb") || !existsSync("/usr/bin/x11vnc")) throw new BrowserLaunchNotStartedError("Manual hosted browsing requires Xvfb and x11vnc on this host.");
   const root = await fs.mkdtemp(path.join(tmpdir(), "ponderosa-desktop-"));
   const socketPath = path.join(root, "desktop.sock");
   const readOnlySocketPath = path.join(root, "desktop-view.sock");
