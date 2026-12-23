@@ -18,14 +18,67 @@ test('lost capture response recovers the retained receipt without recapture or p
  await service.tick(true);assert.equal(openings,1);assert.equal(captures,1);await service.stop();
 });
 
-test('cleanup cannot destroy source Agents when required retained package bytes fail verification',async()=>{
- let deleted=0,errors=0,reads=0;
- const branches={issuedResourceCapture:(execution,step,key)=>{assert.equal(execution,'execution');assert.equal(step,'step');assert.equal(key,'final-resource-package:step:0');return undefined;},issuedResourceCapturePending:()=>false,resourceCleanupCandidates:()=>[{executionId:'execution',stepExecutionId:'step',agentIds:['agent']}],resourceContextCleanupCandidates:()=>[],resourceCaptureJournal:()=>({state:'retained',receipt:{custodyId:'retained'}}),resourceCleanupError:(_step,message)=>{assert.match(message,/changed/);errors++;}};
- const store={sqlite:{prepare:sql=>{if(sql.includes('AS stepId'))return {all:()=>[]};assert.match(sql,/branch_retirement_errors/);return {get:step=>{assert.equal(step,'step');return undefined;}};}}};
- const service=new BranchResourceService(branches,store,async()=>deleted++,async()=>assert.fail('create'),async()=>deleted++);
- service.setPackageEngine({readCheckpoint:async receipt=>{assert.equal(receipt.custodyId,'retained');reads++;throw Error('Checkpoint custody bytes unavailable or changed');}});
- await service.tick(false);assert.equal(reads,1);assert.equal(deleted,0);assert.equal(errors,1);await service.stop();
-});
+for (const replaced of [false, true]) {
+  const name = replaced
+    ? 'cleanup cannot record a retained package failure against a replacement resource'
+    : 'cleanup cannot destroy source Agents when required retained package bytes fail verification';
+  test(name, async t => {
+    const Database = (await import('better-sqlite3')).default;
+    const sqlite = new Database(':memory:');
+    t.after(() => sqlite.close());
+    sqlite.exec(`
+      CREATE TABLE branch_resources (
+        step_execution_id TEXT PRIMARY KEY, execution_id TEXT NOT NULL,
+        generation INTEGER NOT NULL, chat_id TEXT, error TEXT,
+        state TEXT NOT NULL, creation_key TEXT NOT NULL
+      );
+      CREATE TABLE branch_commands (
+        execution_id TEXT NOT NULL, command_key TEXT NOT NULL,
+        input_hash TEXT NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY (execution_id, command_key)
+      );
+      CREATE TABLE branch_retirement_errors (
+        resource_id TEXT PRIMARY KEY, error TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO branch_resources VALUES ('step', 'execution', 0, 'source-chat', NULL, 'active', 'resource-key');
+    `);
+
+    let deleted = 0, errors = 0, reads = 0;
+    const resource = {executionId:'execution', stepExecutionId:'step', generation:0, chatId:'source-chat', branchId:'branch', agentIds:['agent']};
+    const branches = {
+      issuedResourceCapture: (execution, step, key) => {
+        assert.equal(execution, 'execution');
+        assert.equal(step, 'step');
+        assert.equal(key, 'final-resource-package:step:0');
+        return undefined;
+      },
+      issuedResourceCapturePending: () => false,
+      resourceCleanupCandidates: () => [resource],
+      resourceContextCleanupCandidates: () => [],
+      resourceCaptureJournal: () => ({state:'retained', receipt:{custodyId:'retained'}}),
+      resourceCleanupError: (step, message) => {
+        assert.equal(step, resource.stepExecutionId);
+        assert.match(message, /changed/);
+        errors++;
+      },
+    };
+    const service = new BranchResourceService(branches, {sqlite}, async () => deleted++, async () => assert.fail('create'), async () => deleted++);
+    service.setPackageEngine({
+      readCheckpoint: async receipt => {
+        assert.equal(receipt.custodyId, 'retained');
+        reads++;
+        if (replaced) sqlite.prepare('UPDATE branch_resources SET generation=? WHERE step_execution_id=?').run(1, resource.stepExecutionId);
+        throw Error('Checkpoint custody bytes unavailable or changed');
+      },
+    });
+
+    await service.tick(false);
+    assert.equal(reads, 1);
+    assert.equal(deleted, 0);
+    assert.equal(errors, replaced ? 0 : 1);
+    await service.stop();
+  });
+}
 
 test('a changed fresh destination review holds import instead of reusing an old access choice',async()=>{
  let imports=0,reviewed=0;
