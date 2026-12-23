@@ -91,7 +91,7 @@ test('accepted old generation remains eligible for a new voice call after reject
   const accepted=store.resumeSessionState(agent.id);
   const call=()=>f.api('POST',`/api/conversations/${chat.id}/direct-messages`,{text:'Synthetic voice request.',idempotencyKey:randomUUID(),recipients:[{agentId:agent.id}],activeRunDelivery:'steer',voiceReply:true});
   f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{model:'fixture-next',role:'Updated standing instructions.'}));
-  await f.send(agent.id,'Synthetic transition request.');
+  const original=f.ok(await f.api('POST',`/api/agents/${agent.id}/messages`,{text:'Synthetic transition request.',idempotencyKey:randomUUID()}));
   await until(async()=>(await native.requests()).filter(x=>x.method==='turn/start').length===2,'old generation handoff');
   await native.sendAnswer('Synthetic bounded handoff.');
   const prepared=await until(()=>store.sqlite.prepare(`SELECT id,replacement_run_id FROM context_rollovers WHERE agent_id=? AND replacement_input_committed_at IS NOT NULL AND replacement_session_id IS NULL`).get(agent.id),'replacement packet prepared');
@@ -101,9 +101,41 @@ test('accepted old generation remains eligible for a new voice call after reject
   assert.equal(store.resumeSessionState(agent.id).sessionId,accepted.sessionId);
   f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{model:'fixture',role:''}));
   const before=(await native.requests()).filter(x=>x.method==='turn/start').length;
-  await f.send(agent.id,'Synthetic later ordinary text.');
-  await until(async()=>(await native.requests()).filter(x=>x.method==='turn/start').length===before+1,'later accepted old generation turn');
-  await native.sendTool('ponderosa_message',{text:'Synthetic later response.'});await until(()=>store.providerCommandContextBoundary(agent.id),'later accepted idle boundary');
+  const transferInjection=store.sqlite.prepare("SELECT id,submitted_at FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'").get(prepared.replacement_run_id);
+  assert.equal(transferInjection.submitted_at,null);
+  // Simulate an ambiguous provider write in the otherwise rejected packet.
+  store.sqlite.prepare('UPDATE scheduler_prompt_injections SET submitted_at=? WHERE id=?').run(new Date().toISOString(),transferInjection.id);
+  const later=await f.send(agent.id,'Synthetic later ordinary text.');
+  const exactInput=event=>store.sqlite.prepare(`SELECT a.id FROM agent_activations a
+    WHERE a.agent_id=? AND json_extract(a.payload_json,'$.communication.eventId')=?`).get(agent.id,event).id;
+  const savedIds=[exactInput(original.communicationEventId),exactInput(later.communicationEventId)];
+  const turns=async()=>(await native.requests()).filter(x=>x.method==='turn/start');
+  await until(()=>store.sqlite.prepare(`SELECT 1 FROM activation_sources
+    WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'`).get(savedIds[1]),'ambiguous replacement keeps both inputs held');
+  assert.equal((await turns()).length,before);
+  assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM activation_sources WHERE activation_id=?
+    AND source_kind='restored_settings_unsubmitted'`).get(savedIds[0]).n,0);
+  store.sqlite.prepare('UPDATE scheduler_prompt_injections SET submitted_at=NULL WHERE id=?').run(transferInjection.id);
+  const oldPacket=store.getProviderInput(prepared.replacement_run_id,true);
+  const retained=await until(async()=>(await turns())[before],'restored settings admit the oldest exact input');
+  assert.equal(retained.params.threadId,accepted.sessionId);
+  assert.ok(/Synthetic transition request/.test(JSON.stringify(retained)), 'Provider context contains the expected marker /Synthetic transition request/');
+  assert.ok(!/Synthetic bounded handoff/.test(JSON.stringify(retained)), 'Provider context excludes the expected marker /Synthetic bounded handoff/');
+  await native.sendTool('ponderosa_message',{text:'Synthetic original request completed under restored settings.'});
+  const following=await until(async()=>(await turns())[before+1],'later accepted old generation turn');
+  assert.equal(following.params.threadId,accepted.sessionId);
+  assert.ok(/Synthetic later ordinary text/.test(JSON.stringify(following)), 'Provider context contains the expected marker /Synthetic later ordinary text/');
+  await native.sendTool('ponderosa_message',{text:'Synthetic later response.'});
+  for(const activationId of savedIds) {
+   await until(()=>store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations a JOIN scheduler_runs r ON r.id=a.run_id
+     WHERE a.activation_id=? AND r.status='completed' AND r.provider_session_id=?`).get(activationId,accepted.sessionId),'exact restored input completed');
+   assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM scheduler_prompt_injections i
+     JOIN json_each(i.activation_ids_json) member WHERE i.state='acknowledged' AND member.value=?`).get(activationId).n,1);
+   assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM required_reply_obligations WHERE source_activation_id=?
+     AND state='satisfied' AND satisfied_communication_id IS NOT NULL`).get(activationId).n,1);
+  }
+  assert.deepEqual(store.getProviderInput(prepared.replacement_run_id,true),oldPacket);
+  await until(()=>store.providerCommandContextBoundary(agent.id),'later accepted idle boundary');
   await f.reopen(); // Deployment starts cold; qualify real native resume, not only warm reuse.
   const opensBefore=await native.requests();
   const priorFreshStarts=opensBefore.filter(x=>x.method==='thread/start').length;

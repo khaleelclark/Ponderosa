@@ -383,13 +383,13 @@ export function registerServerLifecycle(
         if (isClosed()) return;
         const startedAt = performance.now();
         let nextLog = startedAt, lastPhase: string | undefined;
-        let scanned = 0, verifiedProjects = 0;
+        let scanned = 0, verifiedProjects = 0, pendingVerificationProjects = 0;
         const progress = (phase: string, repaired: number, totalProjects?: number) => {
           const now = performance.now();
           if (phase === lastPhase && now < nextLog) return;
           lastPhase = phase;
           nextLog = now + 5_000;
-          app.log.info({phase, scanned, repaired, verifiedProjects, totalProjects,
+          app.log.info({phase, scanned, repaired, verifiedProjects, pendingVerificationProjects, totalProjects,
             elapsedMs: Math.round(now - startedAt)}, "runtime communication projection startup progress");
         };
         const repaired = await reconcileRuntimeCommunicationProjections(undefined, {
@@ -401,14 +401,16 @@ export function registerServerLifecycle(
         progress("verify_projects", repaired, projects.length);
         for (const project of projects) {
           if (isClosed()) break;
-          refreshCommunicationReconciliation(project.id);
-          verifiedProjects += 1;
+          const result = await refreshCommunicationReconciliation(project.id);
+          if (result === "verified") verifiedProjects += 1;
+          if (result === "pending") pendingVerificationProjects += 1;
           progress("verify_projects", repaired, projects.length);
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
         if (!isClosed()) {
           app.log.info(
-            { repaired, scanned, verifiedProjects, elapsedMs: Math.round(performance.now() - startedAt) },
+            { repaired, scanned, verifiedProjects, pendingVerificationProjects,
+              elapsedMs: Math.round(performance.now() - startedAt) },
             "runtime communication projection startup recovery completed",
           );
         }

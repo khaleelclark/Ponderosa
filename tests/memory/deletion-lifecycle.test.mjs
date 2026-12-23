@@ -9,6 +9,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {AgentStore,BranchStore,CoordinationV3Store} from '@ponderosa/agents';
 import {createServer} from '../../apps/server/dist/app.js';
+import {until} from '../shared/fixture.mjs';
 import {localMemoryFor} from '../../apps/server/dist/local-memory.js';
 import {checkedCollection,MEMORY_CLEANUP_HOLD,MEMORY_CLEANUP_UNKNOWN_HOLD,MEMORY_CLEANUP_RECEIPT_HOLD,isMemoryCleanupHold} from '../../apps/server/dist/local-memory-authority.js';
 
@@ -22,14 +23,14 @@ async function isolatedChroma(){
  for(let i=0;i<200;i++){if(child.exitCode!==null)throw Error('Owned Chroma exited');try{if((await fetch(chroma.url+'/api/v2/heartbeat')).ok)return chroma.url;}catch{}await new Promise(r=>setTimeout(r,50));}throw Error('Owned Chroma unavailable');
 }
 after(async()=>{if(chroma){chroma.child.kill('SIGTERM');await chroma.exit;await rm(chroma.root,{recursive:true,force:true});}});
-async function fixture(run){
+async function fixture(run,{startDrained=false}={}){
  const root=await realpath(await mkdtemp(path.join(tmpdir(),'memory-deletion-'))),dataDir=path.join(root,'data'),token=randomUUID(),headers={authorization:'Bearer '+token};
  let store=new AgentStore(dataDir),app,passed=false;
  const adapter={id:'fixture',displayName:'Inert',listModels:()=>[],listEfforts:()=>[],async*seed(){throw Error('No provider turn allowed');},async*continue(){throw Error('No provider turn allowed');}};
  const first=store.createProject({label:'Memory cleanup',hostPath:root,defaultEngine:'fixture',chatOwned:true}),chat=store.getConversation(first.lastConversationId);
  const a=store.createAgent(first.id,{engine:'fixture',conversationId:chat.id,title:'Private owner'}),b=store.createAgent(first.id,{engine:'fixture',conversationId:chat.id,title:'Preserved peer'});
  const other=store.createProject({label:'Other Chat',hostPath:root,defaultEngine:'fixture',chatOwned:true}),otherChat=store.getConversation(other.lastConversationId);
- const options={dataDir,authToken:token,engines:[{adapter,authStatus:async()=>({authenticated:true})}],logger:false,localMemory:{chromaUrl:await isolatedChroma(),collectionPrefix:'cleanup_'+randomUUID().replaceAll('-',''),modelDir:process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR??path.join(tmpdir(),'unconfigured-memory-models'),stateDirectory:path.join(root,'policy'),provision:true}};
+ const options={dataDir,startDrained,authToken:token,engines:[{adapter,authStatus:async()=>({authenticated:true})}],logger:false,localMemory:{chromaUrl:await isolatedChroma(),collectionPrefix:'cleanup_'+randomUUID().replaceAll('-',''),modelDir:process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR??path.join(tmpdir(),'unconfigured-memory-models'),stateDirectory:path.join(root,'policy'),provision:true}};
  async function open(){app=createServer({...options,store});await app.ready();}
  try{
   await open();const memory=localMemoryFor(app),raw=memory.core.database.raw;
@@ -224,15 +225,17 @@ test('independent Chat cleanup errors are retried before the stable memory hold 
 test('temporary Branch Agent and Chat cleanup uses retained owner proof across restart without touching foreign memory',()=>fixture(async f=>{
  const branches=new BranchStore(f.store.sqlite,new CoordinationV3Store(f.store.sqlite));
  const owner=branches.create('Temporary workflow','memory-temp-owner'),permissions={allowAutomaticDescendantDeletion:false,allowAutomaticDescendantReorganization:false};
- const template={schema:'ponderosa.agent-package.v1',mode:'template',kind:'organization',exportedAt:new Date().toISOString(),sourceLabel:'Worker',rootRef:'worker',agents:[{ref:'worker',title:'Worker',engine:'fixture',managementPermissions:permissions}]};
- const branch=branches.deploy({chatId:'',branchId:owner.id,expectedVersionId:'',idempotencyKey:'memory-temp-deploy',definition:{schema:'ponderosa.branch.v1',name:'Temporary workflow',trigger:{kind:'manual'},entry:'team',templates:{team:template},steps:[{id:'team',kind:'agent',target:{kind:'ephemeral_organization',templateRef:'team'},instructions:'Review'}],controls:[],edges:[],policy:{maxConcurrentExecutions:1,maxEphemeralAgents:1,failure:{action:'stop'}}},bindings:{agents:{},directories:{workspace:f.root},engines:{fixture:'fixture'}}});
+ const template={schema:'ponderosa.agent-package.v1',mode:'template',kind:'agent',exportedAt:new Date().toISOString(),sourceLabel:'Worker',rootRef:'worker',agents:[{ref:'worker',title:'Worker',engine:'fixture',managementPermissions:permissions}]};
+ const branch=branches.deploy({chatId:'',branchId:owner.id,expectedVersionId:'',idempotencyKey:'memory-temp-deploy',definition:{schema:'ponderosa.branch.v1',name:'Temporary workflow',trigger:{kind:'manual'},entry:'team',templates:{team:template},steps:[{id:'team',kind:'agent',target:{kind:'ephemeral_agent',templateRef:'team'},instructions:'Review'}],controls:[],edges:[],policy:{maxConcurrentExecutions:1,maxEphemeralAgents:1,failure:{action:'stop'}}},bindings:{agents:{},directories:{workspace:f.root},engines:{fixture:'fixture'}}});
  const execution=branches.accept(branch.id,'input','Review');branches.advance();const provision=branches.resourceProvisions()[0];assert.ok(provision);
  const project=f.store.createProject({label:'Temporary',hostPath:f.root,defaultEngine:'fixture',chatOwned:true,branchId:branch.id,executionId:execution.id}),chat=f.store.getConversation(project.lastConversationId);
  branches.bindResourceChat(provision.stepExecutionId,chat.id);
  const agent=f.store.createAgent(project.id,{engine:'fixture',conversationId:chat.id,title:'Temporary worker'});
  f.store.sqlite.prepare("INSERT INTO branch_resource_members(agent_id,step_execution_id,origin) VALUES(?,?,'template')").run(agent.id,provision.stepExecutionId);
  const scope='chat:'+chat.id,name=f.raw.names(scope).memory;
- await f.raw.client.createCollection({name,metadata:{fixture:'foreign'}});
+ const foreign=await f.raw.client.createCollection({name,metadata:{fixture:'foreign'}});
+ const foreignId=randomUUID();
+ await foreign.upsert({ids:[foreignId],documents:['Unowned memory'],embeddings:[Array.from({length:384},(_,i)=>i?0:1)]});
  const preview=f.store.previewAgentDeletion([agent.id]);f.store.deleteAgentSubtrees([agent.id],preview.previewHash);
  const receipt=f.store.getAgentDeletionReceiptByPreviewHash(preview.previewHash);assert.ok(receipt.storageCleanupCompleted);
  await f.memory.purgeAgents(receipt);
@@ -241,8 +244,17 @@ test('temporary Branch Agent and Chat cleanup uses retained owner proof across r
  assert.equal(f.memory.isProvenTemporaryChat(chat.id,'foreign-project',branch.id),false);
  await f.memory.purgeAgents(receipt);
  await f.memory.purgeChat(chat.id);assert.equal((await f.raw.client.getCollection({name})).name,name);
- await f.reopen();await f.liveMemory.purgeChat(chat.id);assert.equal((await f.liveMemory.core.database.raw.client.getCollection({name})).name,name);
-}));
+ branches.cancel(execution.id);
+ for(let restart=0;restart<2;restart++){
+  await f.reopen();await f.liveMemory.purgeChat(chat.id);
+  await until(()=>f.store.getConversationDeletionReceipt(chat.id)?.serverCleanupCompleted,'native temporary Chat cleanup');
+  assert.equal(f.liveMemory.isProvenTemporaryChat(chat.id,project.id,branch.id),true);
+  assert.equal(f.liveMemory.isProvenTemporaryChat(chat.id,'foreign-project',branch.id),false);
+  const collection=await f.liveMemory.core.database.raw.client.getCollection({name});
+  assert.equal(collection.metadata.fixture,'foreign');
+  assert.deepEqual((await collection.get({ids:[foreignId]})).documents,['Unowned memory']);
+ }
+},{startDrained:true}));
 
 test('Chat cleanup waits for an already admitted Ponderosa memory write before deleting',()=>fixture(async f=>{
  const scope='chat:'+f.chat.id;let release,entered;

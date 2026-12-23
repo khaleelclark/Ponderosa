@@ -26,7 +26,8 @@ export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,execut
  const executionIcon=<Tooltip describeChild title={executionTooltip}><Box component="span" sx={{position:'relative',display:'inline-flex'}}><PlayCircleOutline/>
   <Box component="span" aria-hidden sx={theme=>({position:'absolute',top:-3,right:-4,color:semanticStatusColorToken(activity.status,theme.palette.mode)})}><SemanticStatusCircle/></Box>
  </Box></Tooltip>;
- const tabItems={workflow:{label:'Workflow',icon:<AccountTreeOutlined/>},executions:{label:'Executions',shortLabel:'Runs',icon:executionIcon,description:activity.label,disabled:!published},chats:{label:'Chats',icon:<ChatBubbleOutline/>},settings:{label:'Settings',icon:<SettingsOutlined/>}};
+ const description=executionsUnavailable&&activity.total!==undefined?`${activity.label} · Updates delayed`:activity.label;
+ const tabItems={workflow:{label:'Workflow',icon:<AccountTreeOutlined/>},executions:{label:'Executions',shortLabel:'Runs',icon:executionIcon,description,disabled:!published},chats:{label:'Chats',icon:<ChatBubbleOutline/>},settings:{label:'Settings',icon:<SettingsOutlined/>}};
  const tabs={idPrefix:'branch',value:tab,label:'Workflow Views',onChange:onTab,items:branchTabs.map(value=>({value,...tabItems[value]}))};
  const runDescription=runDisabled&&published?'branch-availability-feedback':undefined;
  const runAction=onRun&&(runLabel==='Run once'
@@ -46,9 +47,8 @@ export function BranchWorkspaceHeader({name,tab,published,dirty,runCounts,execut
       ...(onRun?[{label:runLabel,onSelect:onRun,disabled:runPending||runDisabled,icon:<PlayArrowOutlined fontSize="small"/>}]:[]),
       ...(onReview?[{label:'Review and publish changes',onSelect:onReview,disabled:reviewDisabled||reviewPending}]:[]),
     ]}/>}
-  meta={<Stack direction="row" useFlexGap flexWrap="wrap" alignItems="center" gap={.5}>
-   {availability}{dirty&&<Tooltip describeChild title="Unpublished Changes"><Typography component="span" tabIndex={0} aria-label="Editing" variant="caption" color="warning.main" sx={{alignSelf:'center'}}>Editing</Typography></Tooltip>}
-  </Stack>}
+  meta={availability}
+  identityStatus={dirty&&<Tooltip describeChild title="Unpublished Changes"><Typography component="span" tabIndex={0} aria-label="Editing" variant="caption" color="warning.main" sx={{flexShrink:0}}>Editing</Typography></Tooltip>}
   primaryActions={<Stack direction="row" spacing={.5} alignItems="center">{runAction}
    {onReview&&<Button variant="contained" disabled={reviewDisabled} aria-busy={reviewPending||undefined} onClick={onReview} sx={{whiteSpace:'nowrap'}}>Review and publish changes</Button>}
    <BranchHeaderActions onRename={onRename} onDiscard={onDiscard} discardDisabled={discardDisabled} onExport={onExport} onUpdate={onUpdate} onHistory={onHistory} onEditJson={onEditJson} onVariables={onVariables}/></Stack>}

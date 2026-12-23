@@ -326,7 +326,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const { vapid, webPushConfiguration, webPushConfigurationDetail, webPushConfigured, webPushDelivery } =
     createWebPushConfiguration(opts.dataDir, workspace, publishWorkspaceSince, store, () => {
       reconcileCommunicationFailureNotifications();
-      pollSettingsTransitionReservations({ app, store, coordinationV3, workspace, createOperationalNotification, resolveOperationalNotification,contextRecoveryRunning });
+      pollSettingsTransitionReservations({ app, store, coordinationV3, workspace, engineAuthStatuses, createOperationalNotification, resolveOperationalNotification,contextRecoveryRunning });
     }, error => app.log.error({ err: error }, "notification reconciliation before push failed"),
     notice => reconcileNotificationPushEligibility(notice));
   store.recoverInterruptedExecutions();
@@ -680,6 +680,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     recordCommunication,
     refreshCommunicationReconciliation,
     scheduleCommunicationReconciliation,
+    startCommunicationReconciliation,
+    stopCommunicationReconciliation,
   } = createCommunicationJournal({
     store,
     workspace,
@@ -687,7 +689,13 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     webPushDelivery,
     publishWorkspaceSince,
     appendWorkspace,
+    logReconciliationError: (projectId, err) =>
+      app.log.error({ projectId, err }, "communication projection verification failed"),
   });
+  const setClosed = (): void => {
+    closed = true;
+    stopCommunicationReconciliation();
+  };
   const executionLeaseMs = 6 * 60 * 1000;
   const executionHeartbeatMs = Math.max(1, Math.floor(executionLeaseMs / 3));
   // Once provider execution is claimed, its scheduler fence must remain valid
@@ -1259,7 +1267,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     browserSessions,
     projectBrowserSessions,
     providerUsage,
-    setClosed: () => { closed = true; },
+    setClosed,
     pendingRuntimeAuthorityCount,
     teardownPersistentRuntimeInBackground,
   });
@@ -1324,6 +1332,9 @@ app.server.on("upgrade", linkPreviewUpgrade);
     wakeScheduler:()=>coordinationV3Scheduler.notify(),publishPause:publishMessageDeliveryChanged,
     publishVoiceInvalidation:(agentId,reply)=>publish(agentId,store.appendEvent(agentId,{type:"voice_reply",reply})),
     logError:(error,operation)=>app.log.error({err:error,operation},'access revocation notification failed')});
+  app.addHook("onReady", async () => {
+    if (!closed) startCommunicationReconciliation();
+  });
   // Stop new scheduler/resource admissions before the existing memory fence.
   app.addHook("preClose", async () => {
     app.prepareForShutdown();
@@ -1386,7 +1397,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     clearRunLeaseTimer,
     clearRunLivenessTimer,
     isClosed: () => closed,
-    setClosed: () => { closed = true; },
+    setClosed,
     projectCommunicationArtifact,
     requestArtifactAccess,
     drainEngineDiagnostics,

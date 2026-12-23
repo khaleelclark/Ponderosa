@@ -142,7 +142,13 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
           setImmediate(async () => {
             if (closing || record.exited) return;
             try {
-              if (plan.emitSession !== false) events.push({ type: 'session', sessionId: session.engineAgentId });
+              if (plan.emitSession !== false) {
+                if (input.requireVerifiedInput) {
+                  input.assertCurrent?.();
+                  input.onVerifiedInput?.();
+                }
+                events.push({ type: 'session', sessionId: session.engineAgentId });
+              }
               if (plan.output !== false) events.push({ type: 'text', delta: 'Ordinary fixture execution output' });
               if (plan.onStart) await plan.onStart(session,input,turn);
               if (plan.hold) return;

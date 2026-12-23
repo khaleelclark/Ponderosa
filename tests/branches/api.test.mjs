@@ -137,7 +137,7 @@ test('HTTP unsigned Branch webhook intake preserves canonical deduplication, Ori
   assert.equal((await f.api('POST',url,raw,{...headers,'x-ponderosa-timestamp':'0','x-ponderosa-signature':'invalid'})).status,200,'Obsolete network authentication headers do not gate intake');
   assert.equal((await f.api('POST',url,raw,{...headers,authorization:''})).status,200,'Webhook replay needs no operator authentication');
   assert.equal((await f.api('POST',url,raw,{...headers,origin:'https://untrusted.invalid'})).status,403);
-  assert.equal((await f.api('POST',url,raw,{...headers,host:'untrusted.invalid'})).status,200);
+  assert.equal((await f.api('POST',url,raw,{...headers,host:'untrusted.invalid'})).status,403);
   for(const eventId of ['second-event','third-event']){
    assert.equal((await f.api('POST',url,raw,{...headers,'x-ponderosa-event-id':eventId})).status,202);
   }

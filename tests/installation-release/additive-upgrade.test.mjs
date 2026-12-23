@@ -12,7 +12,7 @@ const Database=require('better-sqlite3');
 const versions=['0027_schedule_work_lookup.sql','0028_capability_policy_history.sql','0029_assistant_workspace.sql','0030_agent_run_pauses.sql','0031_branch_initial_checkpoints.sql','0032_branch_unit_snapshots.sql','0033_branch_checkpoint_invocations.sql','0042_destination_retained_sources.sql','0043_package_export_cache.sql','0044_memory_scope_provisioning.sql','0045_agent_import_submission_intents.sql','0046_retained_coordination_cut_sources.sql','0047_memory_exposure_receipts.sql','0050_coordination_retry_and_deadlines.sql','0059_assistant_gmail_subscriptions.sql','0061_assistant_intake_inputs.sql','0062_assistant_branch_drafts.sql','0064_chat_deletion_batch_receipt_ownership.sql','0065_project_coordination_attention.sql','0066_coordination_attention_generations.sql','0067_coordination_attention_scope.sql','0068_coordination_attention_changes.sql'];
 const quote=name=>'"'+name.replaceAll('"','""')+'"';
 
-const cases=[...versions.map(version=>({version,shape:'current-prefix'})),
+const cases=[{version:'0024_asset_browser_metadata.sql',shape:'v0.1.1'},...versions.map(version=>({version,shape:'current-prefix'})),
  ...['ui096','ui096-foreign','ui096-partial'].map(shape=>({version:'0027_schedule_work_lookup.sql',shape}))];
 for(const {version,shape} of cases)test(`populated exact additive predecessor ${version} ${shape} admission preserves Agent data`,async t=>{
  const root=mkdtempSync(path.join(tmpdir(),'additive-upgrade-')),data=path.join(root,'data'),work=path.join(root,'work');mkdirSync(work);
@@ -43,9 +43,8 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
  const filename=path.join(data,'ponderosa.db'),marker=readFileSync(path.join(data,'.ponderosa-layout-version'),'utf8'),source=new Database(filename),older=new Database(':memory:');
  try{
   initializePredecessorSchema(older,version);
-  // The published ui096 0027 schema predates native_task_stops; the baseline
-  // later gained it even for reconstructed historical prefixes.
-  if(shape.startsWith('ui096'))older.exec('DROP TABLE native_task_stops');
+  // The published 0024 and ui096 0027 schemas predate native_task_stops.
+  if(shape==='v0.1.1'||shape.startsWith('ui096'))older.exec('DROP TABLE native_task_stops');
   if(shape==='ui096-partial')older.exec('DROP TABLE coordination_requests');
   older.exec(source.prepare("SELECT sql FROM sqlite_master WHERE name='_state_generation'").get().sql);
   older.pragma('foreign_keys=OFF');
@@ -62,9 +61,10 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
     const type=tableTypes.get(name);if(type==='shadow')continue;
     // Earlier inserts fire bookkeeping triggers. Replace their fixture-generated rows.
     if(bookkeeping.has(name))older.prepare(`DELETE FROM ${quote(name)}`).run();
+    const predecessorColumns=new Set(older.prepare('SELECT name FROM pragma_table_xinfo(?) WHERE hidden=0').all(name).map(column=>column.name));
     const rows=source.prepare(`SELECT ${type==='virtual'||name==='compaction_history_messages'?'rowid AS __fixture_rowid,':''}* FROM ${quote(name)}`).all();
     for(const row of rows){
-     const keys=Object.keys(row).filter(key=>name!=='branches'||!['assistant_author_id','assistant_draft_revision','assistant_draft_json'].includes(key)),columns=keys.map(k=>k==='__fixture_rowid'?'rowid':k);
+     const keys=Object.keys(row).filter(key=>key==='__fixture_rowid'||predecessorColumns.has(key)),columns=keys.map(k=>k==='__fixture_rowid'?'rowid':k);
      try{older.prepare(`INSERT INTO ${quote(name)}(${columns.map(quote).join(',')}) VALUES(${keys.map(()=>'?').join(',')})`).run(...keys.map(k=>row[k]));}
      catch(error){throw new Error(`Cannot copy predecessor fixture table ${name}: ${error.message}`,{cause:error});}
     }

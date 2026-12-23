@@ -207,10 +207,19 @@ test('actual Branch workflow package transport maps logical refs and installs te
  const pack=await api(source,'GET',`/api/branches/${installed.result.branchId}/package?mode=full`);assert.equal(pack.status,200,pack.raw);
  const total=pack.body.chats.flatMap(c=>c.agents).flatMap(a=>a.definition.memory??[]).flatMap(m=>m.snapshot.chunks);assert.equal(total.length,4);assert.equal(total.filter(r=>r.stamp.audience.endsWith(':team')).length,2);
  const result=await install(destination,pack.body),config=await api(destination,'GET',`/api/branches/${result.result.branchId}/configuration`),target=destination.store.getAgent(config.body.agents.speaker),destChat=destination.store.getConversation(target.conversationId),dst=Object.assign(Object.create(destination),{a:target,chat:destChat});
- assert.equal((await read(dst,target.id)).length,3);assert.equal(destination.memory.getGrant(destChat.id,'branches').readGlobal,false);noRuns(destination);
+ const grant=destination.memory.getGrant(destChat.id,'branches');
+ assert.equal(grant.readGlobal,true);
+ const grantUrl='/api/branches/engine/local-memory/grants/'+destChat.id;
+ const changed=await api(destination,'PUT',grantUrl,{readGlobal:false,expectedRevision:grant.revision});
+ assert.equal(changed.status,200,changed.raw);assert.equal(changed.body.readGlobal,false);
+ assert.equal((await read(dst,target.id,changed.body.readGlobal)).length,3);
+ assert.doesNotMatch(JSON.stringify(pack.body),/EXCLUDED_GLOBAL_FACT/);noRuns(destination);
  const next=await api(destination,'GET',`/api/branches/${result.result.branchId}/package?mode=full`);assert.equal(next.status,200,next.raw);assert.equal(next.body.chats.flatMap(c=>c.agents).flatMap(a=>a.definition.memory??[]).flatMap(m=>m.snapshot.chunks).length,4);
  const refused=await api(destination,'POST','/api/branches/install-preview',{branchId:result.result.branchId,package:next.body,bindings:{directories:{workspace:destination.root},agents:{},engines:{fixture:'fixture'}}});assert.equal(refused.status,400);assert.match(refused.body.error,/fresh installation/);
- await destination.reopen();assert.equal((await read(dst,target.id)).length,3);noRuns(destination);
+ await destination.reopen();
+ const retainedGrant=destination.memory.getGrant(destChat.id,'branches');
+ assert.deepEqual(retainedGrant,changed.body);
+ assert.equal((await read(dst,target.id,retainedGrant.readGlobal)).length,3);noRuns(destination);
 });
 
 test('exact pending import membership allows restoration but denies visibility; incomplete cleanup remains journaled until recovery',async t=>{

@@ -12,11 +12,14 @@ test('remote writes invalidate capture and failed settlement remains held across
   try{
     const mutations=memorySourceMutations(directory),cut=beginSourceCapture(db);
     let settle;const pending=mutations.run(()=>new Promise(resolve=>{settle=resolve;}));
+    assert.equal(mutations.hasActiveMutation(),true);
     assert.throws(()=>assertSourceCapture(cut),/source changed/);
     assert.throws(()=>mutations.assertSettled(),/reconciliation/);
-    settle();await pending;mutations.assertSettled();releaseSourceCapture(cut);
+    settle();await pending;assert.equal(mutations.hasActiveMutation(),false);mutations.assertSettled();releaseSourceCapture(cut);
     await assert.rejects(mutations.run(async()=>{throw Error('lost remote outcome');}),/lost remote outcome/);
-    assert.throws(()=>memorySourceMutations(directory).assertSettled(),/reconciliation/);
+    const restarted=memorySourceMutations(directory);
+    assert.equal(restarted.hasActiveMutation(),false);
+    assert.throws(()=>restarted.assertSettled(),/reconciliation/);
   }finally{db.close();await rm(directory,{recursive:true,force:true});}
 });
 

@@ -25,7 +25,15 @@ export function settingsTransitionActivationHoldSql(activation:string):string {
           WHERE released.activation_id=${activation}.id AND released.source_kind='settings_transition_release'
             AND released.source_id=rollover.id)
     )
-    OR (${activation}.kind='required_reply_recovery' AND EXISTS (
+    OR (${activation}.kind='required_reply_recovery' AND (EXISTS (
+      SELECT 1 FROM scheduler_runs original
+      JOIN activation_sources history ON history.source_kind='interrupted_provider_switch' AND history.source_id=original.id
+      JOIN agent_activations successor ON successor.id=history.activation_id
+        AND successor.agent_id=original.agent_id AND successor.project_id=original.project_id AND successor.scope_key=original.scope_key
+      WHERE original.id=json_extract(${activation}.payload_json,'$.requiredReplyRecovery.sourceRunId')
+        AND original.agent_id=${activation}.agent_id AND original.project_id=${activation}.project_id AND original.scope_key=${activation}.scope_key
+        AND successor.state<>'cancelled'
+    ) OR EXISTS (
       SELECT 1 FROM provider_context_recovery_requests recovery
       WHERE recovery.agent_id=${activation}.agent_id AND recovery.project_id=${activation}.project_id
         AND recovery.scope_key=${activation}.scope_key
@@ -41,7 +49,7 @@ export function settingsTransitionActivationHoldSql(activation:string):string {
                   AND predecessor.agent_id=recovery.agent_id AND predecessor.project_id=recovery.project_id
                   AND predecessor.scope_key=recovery.scope_key AND predecessor.provider_session_generation=recovery.provider_session_id
                   AND predecessor.replacement_run_id=original.id)))))
-    ) AND NOT EXISTS (
+    )) AND NOT EXISTS (
       SELECT 1 FROM activation_sources reviewed JOIN coordination_idempotency proof
         ON proof.project_id=${activation}.project_id AND proof.operation='reviewed_steering_continue'
         AND json_extract(proof.result_json,'$.activationId')=${activation}.id
@@ -55,6 +63,11 @@ export function settingsTransitionActivationHoldSql(activation:string):string {
         AND json_extract(recovery.progress_json,'$.reconstructionRolloverId') IS NOT NULL
         AND (( ${activation}.kind IN ('context_rollover_handoff','context_rollover_continuation')
           AND json_extract(${activation}.payload_json,'$.rolloverId')=json_extract(recovery.progress_json,'$.reconstructionPredecessorRolloverId'))
+          OR EXISTS(SELECT 1 FROM context_rollovers predecessor
+            WHERE predecessor.id=json_extract(recovery.progress_json,'$.reconstructionPredecessorRolloverId')
+              AND predecessor.agent_id=recovery.agent_id AND predecessor.project_id=recovery.project_id
+              AND predecessor.scope_key=recovery.scope_key AND predecessor.provider_session_generation=recovery.provider_session_id
+              AND predecessor.continuation_activation_id=${activation}.id)
           OR EXISTS(SELECT 1 FROM activation_sources old
             WHERE old.activation_id=${activation}.id AND old.source_kind='context_rollover_recovery'
               AND old.source_id=json_extract(recovery.progress_json,'$.reconstructionPredecessorRolloverId'))))
@@ -102,6 +115,8 @@ export function unsettledSettingsTransitionPredecessor(
       AND json_type(handoff.payload_json,'$.settingsTransition')='object'
       AND coalesce(json_extract(handoff.payload_json,'$.settingsTransition.engineId'),ag.active_engine)=ag.active_engine
       AND json_extract(handoff.payload_json,'$.settingsTransition.activationId')<>?
+      AND NOT EXISTS(SELECT 1 FROM activation_sources restored WHERE restored.source_kind='restored_settings_unsubmitted'
+        AND restored.source_id=prior.id AND restored.activation_id=json_extract(handoff.payload_json,'$.settingsTransition.activationId'))
       AND (prior.state='outcome_unknown' OR prior.state='failed' AND NOT ${failedSettingsHandoffUnsubmittedSql('prior')})
       AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery
         WHERE recovery.agent_id=prior.agent_id AND recovery.project_id=prior.project_id AND recovery.scope_key=prior.scope_key

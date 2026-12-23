@@ -8,7 +8,7 @@ import {BrowserSessionManager} from '../../apps/server/dist/browser-session-mana
 
 test('every hosted browser tool has exactly one intended capability classification',()=>{
  const expected={
-  [CAPABILITY_IDS.browserRead]:['ponderosa_browser_open','ponderosa_browser_inspect','ponderosa_browser_screenshot','ponderosa_browser_console','ponderosa_browser_recording_start','ponderosa_browser_recording_stop'],
+  [CAPABILITY_IDS.browserRead]:['ponderosa_browser_open','ponderosa_browser_inspect','ponderosa_browser_screenshot','ponderosa_browser_console','ponderosa_browser_network','ponderosa_browser_recording_start','ponderosa_browser_recording_stop'],
   [CAPABILITY_IDS.browserInteract]:['ponderosa_browser_navigate','ponderosa_browser_new_page','ponderosa_browser_switch_page','ponderosa_browser_close_page','ponderosa_browser_upload','ponderosa_browser_act','ponderosa_browser_take_control','ponderosa_browser_close'],
  };
  const classified=[];

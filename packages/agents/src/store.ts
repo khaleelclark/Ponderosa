@@ -1140,6 +1140,21 @@ export class AgentStore extends AgentEventSessionFacade {
     return this.communicationProjectionLedger.reconcileCommunicationEvents(projectId);
   }
 
+  async reconcileCommunicationEventsCooperatively(
+    projectId: string,
+    isCurrent: () => boolean,
+  ): Promise<CommunicationReconciliationReport | undefined> {
+    const steps = this.communicationProjectionLedger.communicationReconciliationSteps(projectId);
+    let deadline = performance.now() + 4;
+    while (isCurrent()) {
+      const next = steps.next();
+      if (next.done) return next.value;
+      if (performance.now() < deadline) continue;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      deadline = performance.now() + 4;
+    }
+  }
+
   /** Mark executions whose durable start survived a daemon crash without a terminal record. */
   recoverInterruptedExecutions(): string[] {
     return this.eventSession.recoverInterruptedExecutions();

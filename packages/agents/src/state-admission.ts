@@ -14,7 +14,7 @@ prepareSqliteStorage(Database);
 import { DataDirectoryAuthority, dataDirectoryAuthoritySupported, physicalDirectoryIdentity } from "@ponderosa/native-host";
 import type { WindowsDirectoryLeaseTransfer } from "@ponderosa/native-host";
 import { initializeCurrentDatabase, initializePredecessorSchema } from "./db.js";
-import { stateSchemaSignature } from "./state-schema-signature.js";
+import { stateSchemaMetadata, stateSchemaSignature } from "./state-schema-signature.js";
 import { StateReadBudget, stateReadBudget, bindStateReadBudget, withStateReadInvocation, withStateReads } from "./state-read-budget.js";
 
 export const STATE_SCHEMA_CONTRACT = "ponderosa.state.current-single-db";
@@ -133,36 +133,37 @@ const predecessorVersions = [
 ] as const;
 // Pine Production 0024 and ui096 0027 predate native task stops in the
 // launch baseline. Reconstruct their exact layouts only in memory.
-const predecessorContracts = new Map<string, readonly string[]>();
-function isPredecessorContract(actual: string, budget: StateReadBudget): boolean {
-  for (const version of predecessorVersions) {
-    let signatures = predecessorContracts.get(version);
-    if (!signatures) {
-      budget.allocate(8192 * 1024 + 16 * 1024 ** 2); budget.reserve(512);
-      const sqlite = new Database(":memory:");
-      try {
-        bindStateReadBudget(sqlite, budget);
-        sqlite.pragma("cache_size=-8192"); sqlite.pragma("mmap_size=0");
-        initializePredecessorSchema(sqlite, version); declareGeneration(sqlite);
-        const exact = version === "0024_asset_browser_metadata.sql" ? [] : [schemaSignature(sqlite)];
-        if (version === "0024_asset_browser_metadata.sql" || version === "0027_schedule_work_lookup.sql") {
-          // Migration 0041 creates this table when the real database upgrades.
-          const sql = "DROP TABLE native_task_stops";
-          budget.statement(sql, []); budget.reserve(1); sqlite.exec(sql);
-          exact.push(schemaSignature(sqlite));
-        }
-        signatures = exact;
-        predecessorContracts.set(version, signatures);
-      } finally { sqlite.close(); }
-    }
-    if (signatures.includes(actual)) return true;
+type PredecessorVersion = typeof predecessorVersions[number];
+const predecessorContracts = new Map<PredecessorVersion, readonly string[]>();
+function isPredecessorContract(actual: string, latestMigration: string | undefined, budget: StateReadBudget): boolean {
+  // The ledger selects a candidate only. Its full schema and ledger still have to match.
+  const version = predecessorVersions.find(version => version === latestMigration);
+  if (!version) return false;
+  let signatures = predecessorContracts.get(version);
+  if (!signatures) {
+    budget.allocate(8192 * 1024 + 16 * 1024 ** 2); budget.reserve(512);
+    const sqlite = new Database(":memory:");
+    try {
+      bindStateReadBudget(sqlite, budget);
+      sqlite.pragma("cache_size=-8192"); sqlite.pragma("mmap_size=0");
+      initializePredecessorSchema(sqlite, version); declareGeneration(sqlite);
+      const exact = version === "0024_asset_browser_metadata.sql" ? [] : [schemaSignature(sqlite)];
+      if (version === "0024_asset_browser_metadata.sql" || version === "0027_schedule_work_lookup.sql") {
+        // Migration 0041 creates this table when the real database upgrades.
+        const sql = "DROP TABLE native_task_stops";
+        budget.statement(sql, []); budget.reserve(1); sqlite.exec(sql);
+        exact.push(schemaSignature(sqlite));
+      }
+      signatures = exact;
+      predecessorContracts.set(version, signatures);
+    } finally { sqlite.close(); }
   }
-  return false;
+  return signatures.includes(actual);
 }
 function verifyDatabase(sqlite: Database.Database, generationId: string,
   contract = expectedContract(), allowHistoryUpgrade = false): boolean {
-  const actual = schemaSignature(sqlite), upgrade = actual !== contract;
-  if (upgrade && (!allowHistoryUpgrade || !isPredecessorContract(actual, stateReadBudget(sqlite)))) refuse();
+  const { signature, latestMigration } = stateSchemaMetadata(sqlite), upgrade = signature !== contract;
+  if (upgrade && (!allowHistoryUpgrade || !isPredecessorContract(signature, latestMigration, stateReadBudget(sqlite)))) refuse();
   withStateReads(sqlite, reads => {
     const objectCount = reads.population("sqlite_master");
     const tables = reads.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'", ["name"], 512, 1024 ** 2, objectCount);

@@ -51,7 +51,7 @@ function schemaSqlLineEndings(sql: string): string {
  * not a key position and varies with index creation order. Signature ordering
  * is explicitly by index name; index_xinfo seqno/direction/collation/key flags,
  * unique/origin/partial and all other declaration bytes remain exact. */
-export function stateSchemaMetadata(sqlite: Database.Database): { signature: string; indexOrdinals: IndexOrdinalReceipt[] } {
+export function stateSchemaMetadata(sqlite: Database.Database): { signature: string; indexOrdinals: IndexOrdinalReceipt[]; latestMigration?: string } {
   return withStateReads(sqlite, reads => {
     reads.budget.allocate(2 * schemaMetadataBytes);
     let metadataBytes = 4096;
@@ -101,11 +101,11 @@ export function stateSchemaMetadata(sqlite: Database.Database): { signature: str
       });
       return { name: row.name, columns, indexes, keys };
     });
-    let versions: unknown[] = [];
+    let versions: { name: string }[] = [];
     if (objects.some(row => row.type === "table" && row.name === "_schema_version")) {
       const count = reads.population("_schema_version");
       if (count > limits.objects) fail();
-      versions = reads.all("SELECT name FROM _schema_version ORDER BY name", ["name"], limits.objects, schemaMetadataBytes, count, [], reserve);
+      versions = reads.all<{ name: string }>("SELECT name FROM _schema_version ORDER BY name", ["name"], limits.objects, schemaMetadataBytes, count, [], reserve);
     }
     const engine = reads.all("SELECT sqlite_version() version", ["version"], 1, 1024, 1, [], reserve)[0];
     const userVersion = reads.scalar("SELECT user_version n FROM pragma_user_version", 1).n;
@@ -113,7 +113,7 @@ export function stateSchemaMetadata(sqlite: Database.Database): { signature: str
     // Every nested value, array framing and wrapper was reserved before read.
     const signature = JSON.stringify({ engine, userVersion, applicationId, objects, versions, flags, tables });
     if (Buffer.byteLength(signature) > metadataBytes || Buffer.byteLength(signature) > schemaMetadataBytes) fail();
-    return { signature, indexOrdinals };
+    return { signature, indexOrdinals, latestMigration: versions.at(-1)?.name };
   });
 }
 /** Complete expected/actual metadata from private existing handles only. */

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import { createRequire } from 'node:module';
 const serverRequire = createRequire(new URL('../../apps/server/package.json', import.meta.url));
 const agentsRequire = createRequire(new URL('../../packages/agents/package.json', import.meta.url));
@@ -33,6 +34,7 @@ function fixture(count = 60) {
     CREATE TABLE context_rollovers (agent_id TEXT, state TEXT);
     INSERT INTO collection_generations VALUES ('projects',1),('conversations',1);
   `);
+  sqlite.exec(readFileSync(new URL('../../packages/agents/src/schema/0051_chat_archives.sql', import.meta.url), 'utf8'));
   const projects = new Map(), conversations = new Map(), conversationReads = [];
   const project = (id, label) => {
     const value = { id, label, hostPath: '/fixture/' + id, createdAt: '2026-10-19T00:00:00.000Z', updatedAt: '2026-10-19T00:00:00.000Z' };

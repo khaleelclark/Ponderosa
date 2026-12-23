@@ -714,7 +714,8 @@ export class ChromeCdpDriver implements BrowserDriver {
   }
   async newPage(): Promise<BrowserPagesInfo> {
     await this.eventQueue;
-    if (!this.multiPageEnabled || this.pagesById.size >= MAX_BROWSER_TABS) throw new Error("Browser tab limit reached (30 tabs).");
+    if (!this.multiPageEnabled) throw new Error("New tabs are unavailable in this browser.");
+    if (this.pagesById.size >= MAX_BROWSER_TABS) throw new Error("Browser tab limit reached (30 tabs).");
     const result = await this.connection.send("Target.createTarget", { url: "about:blank" });
     const deadline = Date.now() + 5_000;
     while (!this.pagesById.get(this.pageIdByTarget.get(String(result.targetId)) ?? "")?.initialized && Date.now() < deadline) {
@@ -952,7 +953,8 @@ export class ChromeCdpDriver implements BrowserDriver {
     const pages = Array.isArray(targets.targetInfos) ? targets.targetInfos.filter(value => value && typeof value === "object" && (value as Record<string, unknown>).type === "page") : [];
     // Existing user tabs are not disposable launch targets. Until admission is
     // upgraded, decline attachment rather than pruning a manual browser.
-    if (pages.length > (capabilities.multiPage ? MAX_BROWSER_TABS : 1)) throw new Error("Too many tabs for agent control (30 maximum). Your browser remains open in manual mode.");
+    if (!capabilities.multiPage && pages.length > 1) throw new Error("Agent control supports one tab in this browser. Your browser remains open in manual mode.");
+    if (pages.length > MAX_BROWSER_TABS) throw new Error("Too many tabs for agent control (30 maximum). Your browser remains open in manual mode.");
     const driver = new ChromeCdpDriver(child, display, connection, profileDir, true, onConsole, onPageEvent, capabilities.multiPage, capabilities.fileUpload, authority, runtimeProcessIdentity(child));
     try {
       await driver.initialize(returnPage);

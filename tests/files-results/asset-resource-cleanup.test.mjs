@@ -30,7 +30,7 @@ function probe(fault, close = async () => {}) {
     lstat: async () => info, mkdir: async () => {},
     realpath: async name => { if (name.startsWith('/proc/')) { hit('realpath'); return fault === 'mismatch' ? '/replaced' : '/owned/projects/project/agents/agent/attachments'; } return name; },
     open: async () => { calls.open++; return handle; },
-    readdir: async () => { hit('readdir'); return fault === 'reconcile-rm' ? [id + '.tmp'] : fault === 'reconcile-read' ? [id + '.json'] : fault.startsWith('stat') ? [id + '.bin'] : []; },
+    readdir: async () => { hit('readdir'); return fault === 'reconcile-rm' ? [id + '.tmp'] : ['reconcile-read', 'runtime-ids'].includes(fault) ? [id + '.json'] : fault.startsWith('stat') ? [id + '.bin'] : []; },
     stat: async () => { calls.stat++; hit('stat' + calls.stat); return fault === 'stat-mismatch' && calls.stat === 2 ? { ...info, ino: 3 } : info; },
     prepareAssetUpload: async () => ({ name: 'owned.txt', mediaType: 'text/plain' }),
     canonicalFiles: () => ({ originalFile: id + '.bin' }), assetUrls: () => ({}), publicDto: asset => asset,

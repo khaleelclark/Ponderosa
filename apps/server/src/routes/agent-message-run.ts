@@ -1099,7 +1099,7 @@ export function registerAgentMessageRunRoute(
       }
 
       const agentMessageUrl = agentMessageEndpoint(request, opts.agentBaseUrl);
-      const contractContext = { app, store, workspace, coordinationV3 };
+      const contractContext = { app, store, workspace, coordinationV3, engineAuthStatuses: runContext.engineAuthStatuses };
       const returnContractClaim = (error: PromptContractAdmissionChanged) => {
         const returned = returnSettingsContractClaim(contractContext, {
           projectId: agent.projectId, agentId: agent.id, runId: v3SchedulerRunId!, fencingToken: v3FencingToken!,

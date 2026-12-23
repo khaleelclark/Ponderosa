@@ -139,13 +139,14 @@ for(const persistent of [false,true])test(persistent?'repeated contract returns 
   assert.equal(returned(),3);
   assert.equal(before.delivery_failures,0);
   assert.match(before.last_delivery_error,/original work remains queued/);
-  const notices=async()=>f.ok(await f.api('GET','/api/notifications')).items.filter(item=>item.agentId===agent.id&&item.body?.includes('Preparation repeatedly'));
-  await until(async()=> (await notices()).length===1,'plain-language notification',12_000);
+  const notices=async()=>f.ok(await f.api('GET','/api/notifications')).items.filter(item=>item.agentId===agent.id&&item.status==='open'&&item.severity==='info'&&
+      item.workContext?.state==='blocked'&&item.workContext.activationIds?.includes(before.id));
+  const notice = await until(async()=>{const items=await notices();return items.length===1?items[0]:undefined;},'plain-language notification',12_000);
   await f.reopen();
   assert.deepEqual(held(),before);
   assert.equal(returned(),3);
   assert.equal(f.turns.length,0);
-  assert.equal((await notices()).length,1);
+  assert.deepEqual((await notices()).map(item=>item.id),[notice.id]);
   rejectPreparation=false;
   assert.ok(held(),'the unchanged fingerprint retains the hold');
   f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{role:'Updated standing settings resolve the mismatch.'}));

@@ -280,6 +280,25 @@ for(const change of ['role','capability','chat','title'])test(`${change} changed
   else if(change==='title')f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{title:'Renamed while resuming'}));
   else new CapabilityPolicyStore(store.sqlite).put({scopeKind:'agent',scopeId:agent.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.managedAgentCreate]});
   await native.releaseThread();
+  if (change === 'title') {
+    const calls = await until(async () => {
+      const rows = await native.requests();
+      return rows.filter(x => x.method === 'turn/start').length === 2 ? rows : undefined;
+    }, 'renamed Agent continues its paused native resume');
+    const turns = calls.filter(x => x.method === 'turn/start');
+    assert.equal(turns[1].params.threadId, old.sessionId);
+    assert.equal(turns[1].params.effort, 'high');
+    assert.equal(turns.filter(x => JSON.stringify(x).includes('Continue with the new effort.')).length, 1);
+    assert.equal(calls.filter(x => x.method === 'thread/start').length, 1);
+    await native.sendTool('ponderosa_message', { text: 'The retained turn completed.' });
+    const detail = await f.settled(agent.id, prior);
+    assert.equal(detail.messages.filter(x => x.text === 'The retained turn completed.').length, 1);
+    const accepted = store.acceptedProviderSessionInput(agent.id);
+    assert.equal(store.resumeSessionState(agent.id).sessionId, old.sessionId);
+    assert.equal(accepted.sourceManifest.normalRuntimeContract.effort, 'high');
+    assert.notEqual(accepted.sourceManifest.normalRuntimeContract.contractHash, old.toolContractHash);
+    return;
+  }
   await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE agent_id=? AND id NOT IN (SELECT value FROM json_each(?)) AND status IN ('failed','outcome_unknown')").get(agent.id,JSON.stringify(prior)),'policy change rejected');
   const calls=await native.requests();
   assert.equal(calls.filter(x=>x.method==='turn/start').length,1,'no prompt after policy changed');
@@ -356,7 +375,7 @@ test('revoking memory tools holds a later voice request without replacing the ac
   assert.equal(calls.filter(x=>x.method==='thread/resume').length,0);
   assert.deepEqual(store.resumeSessionState(agent.id),accepted);assert.deepEqual(store.acceptedProviderSessionInput(agent.id),packet);
   assert.deepEqual((await f.detail(agent.id)).runs.map(run=>run.id),prior);
-  const notice=f.ok(await f.api('GET','/api/notifications')).items.find(item=>item.agentId===agent.id&&item.projectId===chat.projectId&&item.status==='open'&&item.severity==='attention'&&(item.workContext?.recordId===held.id||item.workContext?.activationIds?.includes(held.id)));
+  const notice=f.ok(await f.api('GET','/api/notifications')).items.find(item=>item.agentId===agent.id&&item.projectId===chat.projectId&&item.status==='open'&&item.severity==='info'&&(item.workContext?.recordId===held.id||item.workContext?.activationIds?.includes(held.id)));
   assert.ok(notice);assert.match(notice.body,/Capability restrictions changed/);assert.deepEqual(notice.action,{kind:'open_agent',targetId:agent.id});
  },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,emitVoiceReply:true})).adapter,
    localMemoryForRoot:async root=>({chromaUrl:await ownedChroma(),collectionPrefix:'context_'+randomUUID().replaceAll('-',''),

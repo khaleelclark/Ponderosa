@@ -12,6 +12,29 @@ import { ChromeCdpDriver, chromeBrowserDriverFactory, findBrowserExecutable } fr
 import { AgentStore } from '../../packages/agents/dist/index.js';
 import { fixture } from '../shared/fixture.mjs';
 
+function enableMultiplePages(t) {
+  const previous = process.env.PONDEROSA_BROWSER_MULTI_PAGE;
+  process.env.PONDEROSA_BROWSER_MULTI_PAGE = '1';
+  t.after(() => {
+    if (previous === undefined) delete process.env.PONDEROSA_BROWSER_MULTI_PAGE;
+    else process.env.PONDEROSA_BROWSER_MULTI_PAGE = previous;
+  });
+}
+
+test('the driver distinguishes unavailable tabs from reaching the tab limit', async () => {
+  const driver = {
+    eventQueue: Promise.resolve(),
+    multiPageEnabled: false,
+    pagesById: new Map(),
+    connection: { send: () => assert.fail('Refused page creation reached the browser') },
+  };
+  const newPage = ChromeCdpDriver.prototype.newPage.bind(driver);
+  await assert.rejects(newPage(), { message: 'New tabs are unavailable in this browser.' });
+  driver.multiPageEnabled = true;
+  driver.pagesById = new Map(Array.from({ length: 30 }, (_, index) => [index, {}]));
+  await assert.rejects(newPage(), { message: 'Browser tab limit reached (30 tabs).' });
+});
+
 test('hosted browser dispatches at most one observed gesture for the same declared attempt', { skip: process.platform === 'win32' }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'hosted-attempt-'));
   const page = { pageId: 'form', title: 'Fixture', url: 'about:blank' };
@@ -40,6 +63,7 @@ test('hosted browser dispatches at most one observed gesture for the same declar
 test('the manager blocks direct mutating calls before transport on a hosted final grant', {
   skip: process.platform === 'win32',
 }, async t => {
+  enableMultiplePages(t);
   const dataDir = await mkdtemp(join(tmpdir(), 'hosted-final-only-'));
   const page = { pageId: 'form', title: 'Fixture', url: 'https://fixture.invalid/form' };
   const deniedTransport = () => assert.fail('Ordinary input reached browser transport');
@@ -104,6 +128,7 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
   `approved hosted final click stays consumed after app restart (brokered: ${brokered}, lost acknowledgement: ${loseAck})`, {
   skip: process.platform === 'win32' || !findBrowserExecutable(), timeout: 60_000,
 }, async t => {
+  enableMultiplePages(t);
   let employerPosts = 0;
   const clicked = Promise.withResolvers();
   const site = createServer((req, res) => {
@@ -158,6 +183,7 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
 
   const prepare = async (restarting = false) => {
     const session = f.ok(await f.api('POST', path, { url, rememberSignIns: false }));
+    assert.equal(session.capabilities.multiPage, true);
     const runtime = await f.hold(agent.id);
     const scope = { owner: 'agent', agentId: agent.id, expectedControlEpoch: session.controlEpoch };
     const activeRun = () => store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')").get(agent.id).id;

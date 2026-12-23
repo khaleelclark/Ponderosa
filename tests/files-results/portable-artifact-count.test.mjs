@@ -192,12 +192,15 @@ test('streamed canonical JSON retains established byte ordering, hashes and defa
 
 test('decoded-memory pressure fails with a retryable capacity error before allocation',t=>{
  t.mock.method(process,'availableMemory',()=>0);
- assert.throws(()=>assertAgentPackageMemoryAvailable(1024*1024*1024),error=>error.statusCode===503&&/8.00 GiB.*complete decoded originals/u.test(error.message));
+ assert.throws(()=>assertAgentPackageMemoryAvailable(1024*1024*1024),{
+  statusCode:503,
+  message:/needs 2\.25 GiB .*complete decoded originals; retry when capacity is available/u,
+ });
 });
 
 
 test('the supported wire ceiling parses in the bounded worker and returns exact serialized bytes',{timeout:120000},async t=>{
- const directory=await mkdtemp(path.join(tmpdir(),'ponderosa-package-ceiling-')),file=path.join(directory,'package.json');let passed=false;
+ const directory=await mkdtemp(path.join(tmpdir(),'ponderosa-package-ceiling-')),file=path.join(directory,'package.json');
  try{
   const pkg=packageFor(),text='x'.repeat(200*1024);
   pkg.agents[0].history=Array.from({length:10000},()=>({role:'user',text}));
@@ -211,10 +214,10 @@ test('the supported wire ceiling parses in the bounded worker and returns exact 
   const actual=createHash('sha256');let bytes=0;
   for await(const part of portablePackageJsonChunks(decoded.portable)){actual.update(part);bytes+=Buffer.byteLength(part);}
   assert.equal(bytes,AGENT_PACKAGE_MAX_BYTES);assert.equal(actual.digest('hex'),expected.digest('hex'));
-  assert.ok(workerMemory.heapUsed<3072*1024*1024);
   t.diagnostic(`2 GiB boundary worker heap=${workerMemory.heapUsed} external=${workerMemory.external} rss=${workerMemory.rss}`);
-  passed=true;
- }finally{if(passed)await rm(directory,{recursive:true,force:true});else t.diagnostic(`Retained wire ceiling fixture: ${directory}`);}
+  assert.ok(workerMemory.heapUsed<3*1024**3);
+  assert.ok(workerMemory.rss<6*1024**3);
+ }finally{await rm(directory,{recursive:true,force:true});}
 });
 
 

@@ -3,7 +3,8 @@ import {AgentCreateForm} from '../../apps/web/src/components/AgentCreateDialog';
 import {queryKeys} from '../../apps/web/src/queryKeys';
 import {PublishingEffects} from '../../apps/web/src/components/branches/deployment-effects';
 import {WorkflowInspector} from '../../apps/web/src/components/branches/WorkflowInspector';
-import {useState} from 'react';
+import {useRef,useState} from 'react';
+import {MutationNotificationProvider} from '../../apps/web/src/components/MutationNotifications';
 import {createRoot} from 'react-dom/client';
 import {flushSync} from 'react-dom';
 import {Button,CssBaseline,ThemeProvider} from '@mui/material';
@@ -86,8 +87,9 @@ export async function workflowMapExpansionRegression():Promise<void>{
  const initial:BranchDefinition={schema:'ponderosa.branch.v1',name:'Map regression',trigger:{kind:'manual'},entry:'step0',steps:Array.from({length:8},(_,i)=>({id:'step'+i,label:'Script '+i,kind:'script' as const,runtime:'node' as const,source:Array.from({length:20},()=>"console.log('retained');").join('\n'),cwdRef:'workspace',timeoutMs:1000})),controls:[],edges:Array.from({length:7},(_,i)=>({id:'edge'+i,from:'step'+i,to:'step'+(i+1),on:'success' as const})),policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}};
  function Harness(){const [definition,definitionChange]=useState(initial),[bindings,bindingsChange]=useState({agents:{},directories:{workspace:'/unused'}}),[width,widthChange]=useState(Math.min(innerWidth,1000));setWidth=widthChange;
   const [pane,setPane]=useState<'trigger'|'step'|'json'|'variables'>(),[target,setTarget]=useState<HTMLDivElement|null>(null);
+  const focusOwner=useRef({}),restoredFocus=useRef<HTMLElement>();
   const write=(value:BranchDefinition)=>{changes.push(value);definitionChange(value)};
-  return <QueryClientProvider client={client}><ThemeProvider theme={createPonderosaTheme('light')}><CssBaseline/><button aria-label="Outside workflow">Navigation</button><div style={{width,height:560,display:"flex"}}><WorkflowInspector open={Boolean(pane)} pane={pane} fallbackFocus={()=>null} content={<div ref={setTarget} style={{height:"100%"}}/>}><WorkflowEditor inspectorPane={pane} onInspectorPane={setPane} inspectorTarget={target} inspectorActive={Boolean(pane)} definition={definition} bindings={bindings} contexts={[]} agents={[]} engines={[]} branchId="map" chatId="" existing onDefinition={write} onBindings={value=>{changes.push(value);bindingsChange(value as typeof bindings)}} onDraft={value=>{if(value.definition)write(value.definition);if(value.bindings)bindingsChange(value.bindings as typeof bindings)}} onChat={()=>{}} undoRedo={{canUndo:true,canRedo:true,onUndo:()=>actions.push('undo'),onRedo:()=>actions.push('redo')}} canvasViews={views} saveControl={<Button onClick={()=>actions.push('save')}>Save Workflow</Button>}/></WorkflowInspector></div></ThemeProvider></QueryClientProvider>;
+  return <QueryClientProvider client={client}><ThemeProvider theme={createPonderosaTheme('light')}><CssBaseline/><MutationNotificationProvider><button aria-label="Outside workflow">Navigation</button><div style={{width,height:560,display:"flex"}}><WorkflowInspector open={Boolean(pane)} pane={pane} focusOwner={focusOwner.current} restoredFocus={restoredFocus} fallbackFocus={()=>null} content={<div ref={setTarget} style={{height:"100%"}}/>}><WorkflowEditor inspectorPane={pane} onInspectorPane={setPane} inspectorTarget={target} inspectorActive={Boolean(pane)} definition={definition} bindings={bindings} contexts={[]} agents={[]} engines={[]} branchId="map" chatId="" existing onDefinition={write} onBindings={value=>{changes.push(value);bindingsChange(value as typeof bindings)}} onDraft={value=>{if(value.definition)write(value.definition);if(value.bindings)bindingsChange(value.bindings as typeof bindings)}} onChat={()=>{}} undoRedo={{canUndo:true,canRedo:true,onUndo:()=>actions.push('undo'),onRedo:()=>actions.push('redo')}} canvasViews={views} saveControl={<Button onClick={()=>actions.push('save')}>Save Workflow</Button>}/></WorkflowInspector></div></MutationNotificationProvider></ThemeProvider></QueryClientProvider>;
  }
  const visible=(element:Element|null)=>Boolean(element&&element.getBoundingClientRect().width&&element.getBoundingClientRect().height&&!element.closest('[inert],[aria-hidden="true"]')&&getComputedStyle(element).visibility!=='hidden');
  const click=(label:string)=>{const button=Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(b=>b.getAttribute('aria-label')===label&&visible(b));assert(button,label+' is reachable');button!.click()};
@@ -107,10 +109,32 @@ export async function workflowMapExpansionRegression():Promise<void>{
   click('Expand Workflow');await until(()=>Boolean(field.closest('[inert]')),'Expanded editor is retained and inert');await new Promise(r=>setTimeout(r,300));
   const workspace=host.querySelector<HTMLElement>('[data-workflow-workspace]')!,flow=host.querySelector<HTMLElement>('.react-flow')!;assert(Math.abs(workspace.clientWidth-flow.clientWidth)<=1,'Expansion fills the real workspace without a reserved editor column');
   click('Undo');click('Redo');Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(b=>b.textContent==='Save Workflow')!.click();assert(actions.join(',')==='undo,redo,save','Original history and Save controls remain delegated');
-  click('Zoom Out');await tick();pane.dispatchEvent(new WheelEvent('wheel',{deltaY:400,bubbles:true,cancelable:true}));await new Promise(r=>setTimeout(r,200));const beforeCollapse=camera();
-  click('Collapse Workflow');await until(()=>visible(settings),'Collapse restores the editor');await new Promise(r=>setTimeout(r,300));const afterCollapse=camera();
-  assert(settings.querySelector('[data-inspector-scroll]')===form&&document.getElementById(field.id)===field,'The same form and incomplete field survive');assert(field.value==='','Invalid draft retained');assert(advanced.getAttribute('aria-expanded')==='true','Advanced stays expanded');assert(Math.abs(form.scrollTop-retainedScroll)<=1,'Editor scroll retained');assert(changes.length===writes,'Expand/collapse never writes or marks a draft dirty');assert(Math.abs(beforeCollapse.zoom-afterCollapse.zoom)<.001,'Collapse keeps zoom');assert(Math.abs(beforeCollapse.x-afterCollapse.x)<1&&Math.abs(beforeCollapse.y-afterCollapse.y)<1,'Collapse keeps visible world center where bounds allow');
-  if(innerWidth>=900){flushSync(()=>setWidth(680));await new Promise(r=>setTimeout(r,350));assert(settings.querySelector('[data-inspector-scroll]')===form&&field.value==='','Dock to Drawer retains the form');flushSync(()=>setWidth(1000));await new Promise(r=>setTimeout(r,350));assert(settings.querySelector('[data-inspector-scroll]')===form&&field.value==='','Drawer to Dock retains the form');assert(!host.querySelector('[aria-label="Outside workflow"]')?.closest('[aria-hidden="true"]'),'Docked editor never hides navigation from accessibility');assert(!flow.closest('[aria-hidden="true"]'),'Docked editor never hides the canvas from accessibility');}
+  click('Zoom Out');await tick();
+  const beforePan=camera(),setTimer=window.setTimeout;
+  let endPan:(()=>void)|undefined;
+  // XYFlow delivers wheel completion later with the transform captured at dispatch.
+  window.setTimeout=(handler,delay,...args)=>{
+   if(delay===150&&typeof handler==='function'){
+    assert(!endPan,'Only one wheel completion is held');
+    endPan=()=>handler(...args);
+    return 0;
+   }
+   return setTimer(handler,delay,...args);
+  };
+  try{pane.dispatchEvent(new WheelEvent('wheel',{deltaY:400,bubbles:true,cancelable:true}));}
+  finally{window.setTimeout=setTimer;}
+  assert(endPan,'The real canvas wheel scheduled its completion');
+  await until(()=>Math.abs(beforePan.y-camera().y)>20,'Wheel pan renders before collapse');
+  const beforeCollapse=camera();
+  click('Collapse Workflow');await until(()=>visible(settings),'Collapse restores the editor');
+  const sameCenter=(view:ReturnType<typeof camera>)=>Math.abs(beforeCollapse.x-view.x)<1&&Math.abs(beforeCollapse.y-view.y)<1;
+  await until(()=>sameCenter(camera())&&(innerWidth<900||camera().width<beforeCollapse.width),'The collapsed canvas settles at the visible world center before wheel completion');
+  const resized=camera();
+  endPan();
+  await new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+  const afterCollapse=camera();
+  assert(settings.querySelector('[data-inspector-scroll]')===form&&document.getElementById(field.id)===field,'The same form and incomplete field survive');assert(field.value==='','Invalid draft retained');assert(advanced.getAttribute('aria-expanded')==='true','Advanced stays expanded');assert(Math.abs(form.scrollTop-retainedScroll)<=1,'Editor scroll retained: '+retainedScroll+' → '+form.scrollTop);assert(changes.length===writes,'Expand/collapse never writes or marks a draft dirty');assert(Math.abs(beforeCollapse.zoom-afterCollapse.zoom)<.001,'Collapse keeps zoom');assert(sameCenter(afterCollapse),'Collapse keeps visible world center where bounds allow: '+JSON.stringify({beforeCollapse,resized,afterCollapse}));
+  if(innerWidth>=900){flushSync(()=>setWidth(680));await new Promise(r=>setTimeout(r,350));assert(settings.querySelector('[data-inspector-scroll]')===form&&field.value===''&&Math.abs(form.scrollTop-retainedScroll)<=1,'Dock to Drawer retains the form and editor scroll');flushSync(()=>setWidth(1000));await new Promise(r=>setTimeout(r,350));assert(settings.querySelector('[data-inspector-scroll]')===form&&field.value===''&&Math.abs(form.scrollTop-retainedScroll)<=1,'Drawer to Dock retains the form and editor scroll');assert(!host.querySelector('[aria-label="Outside workflow"]')?.closest('[aria-hidden="true"]'),'Docked editor never hides navigation from accessibility');assert(!flow.closest('[aria-hidden="true"]'),'Docked editor never hides the canvas from accessibility');}
   click('Expand Workflow');await until(()=>!visible(settings),'Workflow expands');
   const switchView=(view:string)=>Array.from(host.querySelectorAll<HTMLButtonElement>('[aria-label="Workflow view"] button')).find(button=>button.textContent===view)!.click();
   switchView('Outline');await until(()=>visible(host.querySelector('[aria-label="Workflow Outline"]')),'Outline shares the expanded workspace');

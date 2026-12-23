@@ -6,7 +6,7 @@ import { verifyDirectMessageRecovery } from "./direct-message-recovery.js";
 import type { AssetStore } from "./assets.js";
 import { freshFailureDiagnostic } from './working-copy-diagnostic.js';
 import { createHash } from 'node:crypto';
-import { CapabilityPolicyStore, failedSettingsHandoffUnsubmittedSql, transitionUnsubmittedActivationSql, unsettledSettingsTransitionPredecessor, type AgentStore, type CoordinationV3Store, type WorkspaceStore } from '@ponderosa/agents';
+import { CapabilityPolicyStore, failedSettingsHandoffUnsubmittedSql, runExitUnprovenSql, transitionUnsubmittedActivationSql, unsettledSettingsTransitionPredecessor, type AgentStore, type CoordinationV3Store, type WorkspaceStore } from '@ponderosa/agents';
 import { CAPABILITY_IDS, isGrantOnlyRestrictionsChange, filterRuntimeToolsForCapabilities, runtimeRestrictions, PONDEROSA_HISTORY_TOOL, type Adapter, type ModelOption, type AgentDto, type ProjectDto } from '@ponderosa/core';
 import { MAX_CONTEXT_ROLLOVER_REPLACEMENT_PROVIDER_INPUT_UTF8_BYTES } from '@ponderosa/core/seed-history';
 import { ClaudeAdapter, CodexAdapter } from '@ponderosa/engines';
@@ -45,6 +45,7 @@ const unrecordedHolds=new WeakMap<CoordinationV3Store,Map<string,string>>();
 type TransitionNotices=ReturnType<typeof createOperationalNotifications>;
 type TransitionContext={app:PonderosaServer;store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;
  contextRecoveryRunning?:(agentId:string)=>boolean;
+ engineAuthStatuses?:Pick<EngineAuthStatusCache,"snapshot">;
  createOperationalNotification:TransitionNotices['createOperationalNotification'];resolveOperationalNotification:TransitionNotices['resolveOperationalNotification']};
 
 /** Recognize a fenced generation for independently authored new work.
@@ -68,17 +69,23 @@ export function interruptedProviderSwitch(
    WHERE run.agent_id=? AND operation.state<>'completed' LIMIT 1`).get(agent.id)) return;
  if(contract.contractHash!==boundary.toolContractHash)return;
  const resumesNative = contract.engineId===agent.activeEngine;
+ const unknownSteer=Boolean(store.sqlite.prepare(`SELECT 1 FROM scheduler_runs r
+   JOIN scheduler_prompt_injections steer ON steer.run_id=r.id AND steer.kind='steer' AND steer.state='outcome_unknown'
+   WHERE r.id=? AND r.status='completed'`).get(boundary.sourceRunId));
  if (resumesNative) {
   // A held transcript can carry previously exposed or unconfirmed memory.
   // Keep this path restricted to generations with no such recorded exposure.
-  const origin = store.providerSessionOriginRunId(agent.id, boundary.providerSessionId);
+  // A first turn with an acknowledged input and unknown steer can itself own
+  // the accepted snapshot even though its aggregate injection state is uncertain.
+  const origin = store.providerSessionOriginRunId(agent.id, boundary.providerSessionId)
+    ?? (unknownSteer ? packet?.executionId : undefined);
   if (!origin || hasKnownRetainedMemory(store,agent.id,origin,boundary.sourceRunId,boundary.providerSessionId)) return;
   const acknowledged = store.sqlite.prepare(`SELECT 1 FROM scheduler_runs r
     JOIN scheduler_prompt_injections turn ON turn.run_id=r.id AND turn.kind='turn' AND turn.state='acknowledged'
     WHERE r.id=?`).get(boundary.sourceRunId);
   if (!acknowledged) return;
  }
- return {...boundary,resumesNative};
+ return {...boundary,resumesNative,unknownSteer};
 }
 
 /** Verify the new input against its authored source rather than text or UI
@@ -114,7 +121,7 @@ const transitionToolContracts = [false, true].map(memory => [false, true].map(co
  providerToolContractHash([...providerDynamicTools(memory, computerUse, assistant),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt()),
 )));
 
-type TransitionEvidenceContext = Pick<TransitionContext,"store"|"workspace"> & { app: Parameters<typeof localMemoryFor>[0] };
+type TransitionEvidenceContext = Pick<TransitionContext,"store"|"workspace"|"engineAuthStatuses"> & { app: Parameters<typeof localMemoryFor>[0] };
 
 export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string,claimReturn = false):string{
  const {app,store,workspace}=ctx,agent=store.getAgent(agentId),chat=agent&&store.getConversation(agent.conversationId),
@@ -129,13 +136,19 @@ export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick
  const prefs=workspace.getPreferences();
  const currentTools=transitionToolContracts[memory?1:0]![computerUseToolEnabled(prefs, agent?.activeEngine) ? 1 : 0]![assistantToolsEnabled(prefs, agentId) ? 1 : 0]!;
  const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
+ const unsettled=row&&unsettledSettingsTransitionPredecessor(store.sqlite,projectId,agentId,row.scope_key,activationId);
  // Recheck held Requests now that settings handoff authorization also verifies recovered canceled turns.
  const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v2':row?.kind==='coordination_request'?'settings-transition.v6':'settings-transition.v3',currentTools,contractEvidence,claimReturn && row ? {...row,state:'pending'} : row,session,
   agent&&[agent.id,agent.projectId,agent.conversationId,agent.managerAgentId,agent.role,agent.activeEngine,agent.model,agent.effort,agent.speed,agent.workingCopy,agent.presetSnapshot],
   project&&[project.id,project.hostPath,project.instructions,project.defaultEngine,project.defaultModel,project.defaultEffort],
   [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions,prefs.connectedToolApprovals],
   grant,policies,recovery,store.stoppedProviderSessionBoundary(agentId),
-  row&&unsettledSettingsTransitionPredecessor(store.sqlite,projectId,agentId,row.scope_key,activationId)];
+  unsettled];
+ if(unsettled&&agent&&session?.toolContractHash) {
+  const auth=ctx.engineAuthStatuses?.snapshot(agent.activeEngine);
+  fingerprint.push([auth?.state,auth?.authenticated,auth?.billingMode,Boolean(auth?.diagnosticFailure)],
+   restoredSettingsInput(store,agent,session.sessionId,session.toolContractHash).map(item=>[item.rolloverId,item.activationId]));
+ }
  // A persisted pre-fix hold gets one new admission check on startup. The
  // oldest eligible exact input stays ahead of later inputs through backoff.
  if(memory&&agent&&session&&row?.kind==='human_message'&&assistantMemoryRefreshInput(store,activationId,agentId,projectId,agent.conversationId)){
@@ -299,6 +312,53 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
    db.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").run(item.id);
   }
  })();
+}
+
+// A prepared replacement which never entered the provider is safe to abandon
+// only under the exact restored accepted contract. Its receipts remain history.
+function restoredSettingsInput(store: AgentStore, agent: AgentDto, sessionId: string, contractHash: string) {
+ return store.sqlite.prepare(`SELECT r.id AS rolloverId, original.id AS activationId, original.payload_json AS payload
+   FROM context_rollovers r
+   JOIN agents owner ON owner.id=r.agent_id AND owner.project_id=r.project_id
+     AND owner.active_session_id=r.old_provider_session_id AND owner.active_session_contract_hash=?
+   JOIN activation_sources link ON link.source_kind='context_rollover' AND link.source_id=r.id
+   JOIN agent_activations handoff ON handoff.id=link.activation_id AND handoff.kind='context_rollover_handoff'
+     AND handoff.agent_id=r.agent_id AND handoff.project_id=r.project_id AND handoff.scope_key=r.scope_key
+   JOIN scheduler_run_activations submitted ON submitted.activation_id=handoff.id AND submitted.consumed_at IS NOT NULL
+   JOIN scheduler_runs old_run ON old_run.id=submitted.run_id AND old_run.agent_id=r.agent_id
+     AND old_run.project_id=r.project_id AND old_run.scope_key=r.scope_key AND old_run.provider_session_id=r.old_provider_session_id
+   JOIN continuation_handoffs note ON note.id=r.handoff_event_id AND note.agent_id=r.agent_id AND note.source_execution_id=old_run.id
+   JOIN agent_activations original ON original.id=json_extract(handoff.payload_json,'$.settingsTransition.activationId')
+     AND original.agent_id=r.agent_id AND original.project_id=r.project_id AND original.scope_key=r.scope_key
+   JOIN scheduler_runs replacement ON replacement.id=r.replacement_run_id AND replacement.agent_id=r.agent_id
+     AND replacement.project_id=r.project_id AND replacement.scope_key=r.scope_key
+   JOIN scheduler_run_activations attached ON attached.run_id=replacement.id AND attached.activation_id=r.continuation_activation_id
+   JOIN agent_activations continuation ON continuation.id=attached.activation_id AND continuation.kind='context_rollover_continuation'
+     AND json_extract(continuation.payload_json,'$.rolloverId')=r.id
+   WHERE r.agent_id=? AND r.project_id=? AND r.scope_key=? AND r.provider_session_generation=?
+     AND json_extract(handoff.payload_json,'$.settingsTransition.oldSessionId')=r.old_provider_session_id
+     AND json_extract(handoff.payload_json,'$.settingsTransition.oldContractHash')=owner.active_session_contract_hash
+     AND json_extract(handoff.payload_json,'$.settingsTransition.sourceRunId')=r.source_run_id
+     AND r.state IN ('failed','outcome_unknown') AND r.terminal_at IS NOT NULL AND r.replacement_input_committed_at IS NOT NULL
+     AND r.replacement_session_id IS NULL AND r.replacement_session_at IS NULL AND r.replacement_verified_at IS NULL
+     AND old_run.status='completed' AND old_run.prompt_injection_state='injected' AND old_run.fencing_token<replacement.fencing_token
+     AND replacement.status IN ('failed','cancelled','outcome_unknown') AND replacement.terminal_at IS NOT NULL
+     AND replacement.prompt_injection_state='not_injected' AND replacement.provider_session_id IS NULL AND attached.consumed_at IS NULL
+     AND NOT ${runExitUnprovenSql('replacement.id','replacement.prompt_injection_state')}
+     AND NOT EXISTS(SELECT 1 FROM scheduler_prompt_injections i WHERE i.run_id=replacement.id
+       AND (i.state NOT IN ('pending','cancelled') OR i.submitted_at IS NOT NULL OR i.acknowledged_at IS NOT NULL OR i.provider_turn_id IS NOT NULL))
+     AND NOT EXISTS(SELECT 1 FROM events accepted WHERE accepted.agent_id=r.agent_id
+       AND accepted.type IN ('session_snapshot','context_rollover_session_accepted')
+       AND (json_extract(accepted.payload_json,'$.executionId')=replacement.id OR json_extract(accepted.payload_json,'$.rolloverId')=r.id))
+     AND NOT EXISTS(SELECT 1 FROM scheduler_runs other WHERE other.agent_id=r.agent_id
+       AND (other.status IN ('leased','running') OR other.fencing_token>old_run.fencing_token AND other.prompt_injection_state<>'not_injected'))
+     AND NOT EXISTS(SELECT 1 FROM provider_operation_outbox operation JOIN scheduler_runs owner_run ON owner_run.id=operation.run_id
+       WHERE owner_run.agent_id=r.agent_id AND operation.state<>'completed')
+     AND original.kind='human_message' AND ${transitionUnsubmittedActivationSql('original')}
+     AND NOT EXISTS(SELECT 1 FROM activation_sources guard WHERE guard.activation_id=original.id
+       AND guard.source_kind IN ('task_decision','task_decision_repair_wait','task_reply_repair_wait','reviewed_steering','settings_transition_hold'))
+   LIMIT 2`).all(contractHash,agent.id,agent.projectId,`conversation:${agent.conversationId}`,sessionId) as
+   {rolloverId:string;activationId:string;payload:string}[];
 }
 
 // TEMP triggers belong to the SQLite connection, which can outlive an AgentStore wrapper.
@@ -471,7 +531,7 @@ export async function requestSettingsTransition(input: {
  // An acknowledged but interrupted Run can use the existing fresh-generation
  // path even when its adapter cannot prove native continuity. Keep measured
  // Stop maintenance for cancelled Runs.
- const providerSwitch=interrupted?.resumesNative && !nativeAdapter && interruptedOutcome?.status!=='outcome_unknown'
+ const providerSwitch=interrupted?.resumesNative && !interrupted.unknownSteer && !nativeAdapter && interruptedOutcome?.status!=='outcome_unknown'
   ? undefined : interrupted;
  const historicalSources=new Set(coordinationV3.interruptedProviderSwitchSourceIds(pending.agentId,pending.projectId,candidate.scopeKey));
  const uncertain=candidateAgent && store.uncertainProviderContextRecoveryBoundary(candidateAgent.id);
@@ -546,8 +606,57 @@ export async function requestSettingsTransition(input: {
    }
    if(row&&agent&&nativeAdapter&&independentProviderSwitchInput(store,agent,pending.id)&&store.sqlite.prepare(
     "SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='incompatible_handoff_recovery'").get(pending.id))return true;
-   if(agent&&row&&unsettledSettingsTransitionPredecessor(store.sqlite,pending.projectId,pending.agentId,row.scope_key,pending.id))
+   if(agent&&row&&unsettledSettingsTransitionPredecessor(store.sqlite,pending.projectId,pending.agentId,row.scope_key,pending.id)){
+    shouldHold=true;
+    if(nativeAdapter&&selectedAdapter&&project&&accepted&&queuedPacket?.exactSystemPrompt&&queuedContract?.observedBillingMode&&
+      !stopped&&!uncertain&&!coordinationV3.contextRecovery.active(agent.id)&&!coordinationV3.activeContextRollover(agent.id)&&
+      !workspace.listDecisions({projectId:agent.projectId,agentId:agent.id,status:'pending'}).length&&
+      queuedContract.contractHash===accepted.toolContractHash&&queuedContract.workingCopyId===agent.workingCopy.id&&
+      agent.workingCopy.state==='ready'&&queuedContract.cwd===agent.workingCopy.rootPath&&queuedContract.engineId===agent.activeEngine) {
+     const candidates=restoredSettingsInput(store,agent,accepted.sessionId,queuedContract.contractHash);
+     const original=candidates.length===1?candidates[0]:undefined;
+     if(original && independentProviderSwitchInput(store,agent,original.activationId)) {
+      const prefs=workspace.getPreferences(),policy=new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id);
+      const restrictions=runtimeRestrictions(policy,agent.activeEngine);
+      const approvals=effectiveConnectedToolApprovals(agent.activeEngine,prefs.connectedToolApprovals,restrictions);
+      const tools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory),
+        computerUseToolEnabled(prefs,agent.activeEngine),assistantToolsEnabled(prefs,agent.id)),PONDEROSA_HISTORY_TOOL],policy);
+      const restored=settingsTransitionTarget(agent,project,selectedAdapter,prefs,cachedModelOptions(selectedAdapter,project.id),
+        (JSON.parse(original.payload) as {dispatch?:TransitionDispatch}).dispatch);
+      const engine=engines.get(agent.activeEngine);
+      if(engine?.authStatus&&engineAuthStatuses.snapshot(agent.activeEngine).state==='unknown') {
+       await engineAuthStatuses.read(agent.activeEngine,engine.authStatus);
+       if(currentFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id))return false;
+      }
+      const auth=engineAuthStatuses.snapshot(agent.activeEngine);
+      const authCurrent=engineAuthStatuses.captureAuthentication(agent.activeEngine);
+      const promptHash=createHash('sha256').update(queuedPacket.exactSystemPrompt).digest('hex');
+      const toolHash=effectiveProviderToolHash(providerToolContractHash(tools,communicationV3SessionPrompt()),
+        Boolean(policy.restrictedCapabilityIds.length),restrictions,approvals);
+      const memory=localMemoryFor(app),source=store.providerCommandContextBoundary(agent.id);
+      const origin=store.providerSessionOriginRunId(agent.id,accepted.sessionId);
+      const memoryCurrent=source&&origin&&source.providerSessionId===accepted.sessionId&&
+        (memory ? await memory.retainedMemoryExposureStatus(agent.id,agent.conversationId,accepted.sessionId,origin,source.executionId)==='valid'
+          : !opts.localMemory&&!hasKnownRetainedMemory(store,agent.id,origin,source.executionId,accepted.sessionId));
+      if(memoryCurrent&&auth.state==='known'&&auth.authenticated&&!auth.diagnosticFailure&&auth.billingMode===queuedContract.observedBillingMode&&
+        restored.targetModel===queuedContract.model&&restored.targetEffort===queuedContract.effort&&restored.targetSpeed===(queuedContract.speed??'standard')&&
+        promptHash===queuedPacket.systemPromptHash&&settingsHandoffContractHash(queuedContract,toolHash,promptHash,row.scope_key,
+          queuedContract.contractHash)===queuedContract.contractHash&&
+        runtimePromptCompatibilityHash(await transitionSystemPrompt(agent,project,prefs,opts))===runtimePromptCompatibilityHash(queuedPacket.exactSystemPrompt)&&
+        authCurrent()&&currentFingerprint===transitionFingerprint(input,pending.projectId,pending.agentId,pending.id)&&
+        stableJson(restoredSettingsInput(store,agent,accepted.sessionId,queuedContract.contractHash))===stableJson(candidates)) {
+       store.sqlite.transaction(()=>{
+        store.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+          VALUES(?,'settings_transition_release',?),(?,'restored_settings_unsubmitted',?),(?,'settings_transition_retry_pending','preflight')`)
+          .run(original.activationId,original.rolloverId,original.activationId,original.rolloverId,original.activationId);
+       })();
+       // Re-select with the original, older human input now eligible.
+       return false;
+      }
+     }
+    }
     return hold('An earlier session handoff still needs cleanup or review. Open the Agent to check Context recovery.');
+   }
    if(stopped&&row){
     if(!stopped.cleanupConfirmed)return hold('The earlier task stays stopped while its exact input or cleanup requires review. The new instruction remains queued; no provider input was sent.');
     if(row.scope_key!==stopped.scopeKey)return hold('The new instruction changes scope from the stopped context. Its earlier work is preserved; review the context before continuing.');

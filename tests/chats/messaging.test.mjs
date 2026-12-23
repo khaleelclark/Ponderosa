@@ -45,19 +45,13 @@ test('checks 6, 7, 9, 56: reply after rename reaches the stable recipient; fresh
   const marker = `private-${randomUUID()}`, previous = (await f.detail(target.id)).runs.map(r => r.id);
   await f.send(target.id, marker);
   const queued = await until(() => store.sqlite.prepare('SELECT id FROM agent_activations WHERE agent_id=? AND instr(payload_json,?)>0').get(target.id,marker), 'exact renamed follow-up');
-  const handoff = await until(async () => { const rows=(await native.requests()).filter(x=>x.method==='turn/start');return rows.length===2?rows:undefined; }, 'renamed-context handoff',20000);
-  assert.equal(handoff[1].params.threadId,handoff[0].params.threadId);
-  assert.ok(!JSON.stringify(handoff[1]).includes(marker),'The queued private task is not replayed into the old context');
-  const summary = objective+' The original reader has retained its identity context; the follow-up is unfinished.';
-  await native.sendAnswer(summary);
-  const replacement = await until(async () => { const rows=(await native.requests()).filter(x=>x.method==='turn/start');return rows.length===3?rows:undefined; }, 'verified renamed replacement',20000);
-  assert.notEqual(replacement[2].params.threadId,handoff[0].params.threadId);
-  assert.ok(JSON.stringify(replacement[2]).includes(summary),'The replacement preserves the original objective and retained finding');
-  await native.sendAnswer('Identity continuity context received.');
-  const turns = await until(async () => { const rows=(await native.requests()).filter(x=>x.method==='turn/start');return rows.length===4?rows:undefined; }, 'same private follow-up after handoff',20000);
-  assert.equal(turns[3].params.threadId,replacement[2].params.threadId);
-  assert.ok(JSON.stringify(turns[3]).includes(marker));
-  assert.equal(turns.filter(x=>JSON.stringify(x).includes(marker)).length,1);
+  const turns = await until(async () => {
+    const rows = (await native.requests()).filter(x => x.method === 'turn/start');
+    return rows.length === 2 ? rows : undefined;
+  }, 'same private follow-up on the retained native thread', 20000);
+  assert.equal(turns[1].params.threadId, turns[0].params.threadId);
+  assert.ok(JSON.stringify(turns[1]).includes(marker));
+  assert.equal(turns.filter(x => JSON.stringify(x).includes(marker)).length, 1);
   await native.sendTool('ponderosa_message',{text:'Explicit fixture reply'});
   const d = await f.settled(target.id, previous);
   const run = store.sqlite.prepare('SELECT r.id FROM scheduler_runs r JOIN scheduler_run_activations a ON a.run_id=r.id WHERE a.activation_id=?').get(queued.id);
@@ -65,15 +59,15 @@ test('checks 6, 7, 9, 56: reply after rename reaches the stable recipient; fresh
   const input = f.ok(await f.api('GET', `/api/runs/${run.id}/provider-input?exact=1`));
   assert.ok(JSON.stringify(input).includes(marker));
   assert.ok(JSON.stringify(input).includes('Renamed reader'));
-  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM context_rollovers WHERE agent_id=?').get(target.id).n,1);
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM context_rollovers WHERE agent_id=?').get(target.id).n,0);
   assert.equal(store.readEvents(target.id).filter(x=>x.event.type==='session_reset').length,0,'Rename cannot silently discard the accepted context');
   await f.reopen();
   const other = await f.createIdleAgent(chat, 'Unrelated reader');
   await f.send(other.id,'Read only your own unrelated task.');
-  const unrelated = await until(async () => { const rows=(await native.requests()).filter(x=>x.method==='turn/start');return rows.length===5?rows[4]:undefined; }, 'unrelated fresh context',20000);
+  const unrelated = await until(async () => { const rows=(await native.requests()).filter(x=>x.method==='turn/start');return rows.length===3?rows[2]:undefined; }, 'unrelated fresh context',20000);
   assert.ok(!JSON.stringify(unrelated).includes(marker));
   await native.sendTool('ponderosa_message',{text:'Unrelated task completed.'});await f.settled(other.id);
-  assert.ok(d.messages.some(x => x.role === 'assistant' && x.text === 'Explicit fixture reply'));
+  assert.equal(d.messages.filter(x => x.role === 'assistant' && x.text === 'Explicit fixture reply').length, 1);
  }, {storeFactory:root=>store=new AgentStore(root),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
 });
 

@@ -3,7 +3,7 @@ import test from 'node:test';
 import path from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {mkdirSync,writeFileSync,unlinkSync} from 'node:fs';
-import {AgentStore,BranchStore,CoordinationV3Store,readBranchExpertCopy} from '@ponderosa/agents';
+import {AgentStore,BranchStore,CoordinationV3Store,beginSourceMutation,readBranchExpertCopy} from '@ponderosa/agents';
 import {localMemoryFor,MemoryHostClosing} from '../../apps/server/dist/local-memory.js';
 import {BranchResourceService} from '../../apps/server/dist/branch-resource-service.js';
 import {checkpointPackageCustody} from '../../apps/server/dist/checkpoint-agent-packages.js';
@@ -154,13 +154,17 @@ test('shutdown preserves an exact unsubmitted memory hold across restart', {time
   await f.restartAfterProductShutdown();
   // Exercise shutdown immediately after reopening, before explicit user action.
   const reopenedBranches=new BranchStore(store.sqlite,new CoordinationV3Store(store.sqlite));
-  const restartedWitness=localMemoryFor(f.app).checkpointMutationHoldWitness();
+  const finishUnrelatedWrite=beginSourceMutation();
+  let restartedWitness;
+  try{restartedWitness=localMemoryFor(f.app).checkpointMutationHoldWitness();}
+  finally{finishUnrelatedWrite();}
   assert.notEqual(reopenedBranches.resourceRelease(resource.step_execution_id),'fenced');
   assert.equal(reopenedBranches.expertPreflightHolds().length,1,'restart keeps the exact preflight proof');
   assert.equal(restartedWitness,previousWitness,'restart preserves the same durable source hold');
   try{await f.shutdownProduct();}catch(error){console.error('SECOND_CONTROLLED_SHUTDOWN',inspect(error,{depth:20}));throw error;}
   await f.restartAfterProductShutdown();
   const reopened=localMemoryFor(f.app);await reopened.ready();
+  assert.equal(reopened.checkpointMutationHoldWitness(),previousWitness,'second restart preserves the exact witness');
   const after=readBranchExpertCopy(store.sqlite,job.id,resource.step_execution_id);
   assert.deepEqual(after.snapshotSource,before.snapshotSource);assert.equal(after.snapshotReceipt,undefined);
   assert.equal(reopened.core.database.scopeHasUnsettledMutation(scope),true);

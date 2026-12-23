@@ -17,7 +17,11 @@ interface CommunicationJournalContext {
   webPushDelivery?: WebPushDeliveryManager;
   publishWorkspaceSince(cursor: number): void;
   appendWorkspace(event: Parameters<WorkspaceStore["append"]>[0]): unknown;
+  logReconciliationError(projectId: string, error: unknown): void;
 }
+
+const reconciliationIntervalMs = 100;
+const maxReconciliationRetryMs = 30_000;
 
 export function createCommunicationJournal(context: CommunicationJournalContext) {
   const {
@@ -31,21 +35,102 @@ export function createCommunicationJournal(context: CommunicationJournalContext)
 
   const communicationReconciliation = new Map<string,
     { state: "pending" } | { state: "verified"; report: CommunicationReconciliationReport }>();
-  const dirtyCommunicationProjects = new Set<string>();
-  const refreshCommunicationReconciliation = (projectId: string): void => {
+  const dirtyCommunicationProjects = new Map<string, { dueAt: number; failures: number }>();
+  let reconciliationLifetime: object | undefined;
+  let activeVerification: Promise<"verified" | "pending" | "removed"> | undefined;
+  let reconciliationTimer: NodeJS.Timeout | undefined;
+  let reconciliationWakeAt = Infinity;
+
+  const armReconciliation = (dueAt: number): void => {
+    if (!reconciliationLifetime || activeVerification || dueAt >= reconciliationWakeAt) return;
+    if (reconciliationTimer) clearTimeout(reconciliationTimer);
+    reconciliationWakeAt = dueAt;
+    reconciliationTimer = setTimeout(() => {
+      reconciliationTimer = undefined;
+      reconciliationWakeAt = Infinity;
+      if (activeVerification) return;
+      const now = performance.now();
+      for (const [projectId, work] of dirtyCommunicationProjects) {
+        if (work.dueAt > now) continue;
+        void refreshCommunicationReconciliation(projectId);
+        return;
+      }
+      armNextReconciliation();
+    }, Math.max(1, Math.ceil(dueAt - performance.now())));
+    reconciliationTimer.unref();
+  };
+
+  const armNextReconciliation = (): void => {
+    let earliest = Infinity;
+    for (const work of dirtyCommunicationProjects.values()) earliest = Math.min(earliest, work.dueAt);
+    armReconciliation(Math.max(earliest, performance.now() + reconciliationIntervalMs));
+  };
+
+  const refreshCommunicationReconciliation = async (
+    projectId: string,
+  ): Promise<"verified" | "pending" | "removed"> => {
+    const lifetime = reconciliationLifetime;
+    while (activeVerification) await activeVerification;
+    if (!lifetime || reconciliationLifetime !== lifetime) return "pending";
+    const failures = dirtyCommunicationProjects.get(projectId)?.failures ?? 0;
     dirtyCommunicationProjects.delete(projectId);
-    if (!store.getProject(projectId)) {
-      communicationReconciliation.delete(projectId);
-      return;
-    }
-    communicationReconciliation.set(projectId, {
-      state: "verified",
-      report: store.reconcileCommunicationEvents(projectId),
+    const generation = { state: "pending" } as const;
+    communicationReconciliation.set(projectId, generation);
+    // A new invalidation, a deletion, an explicit diagnostic refresh, or
+    // stopping this lifecycle supersedes the in-flight evidence.
+    const isCurrent = () => reconciliationLifetime === lifetime &&
+      communicationReconciliation.get(projectId) === generation;
+    const operation = Promise.resolve().then(async (): Promise<"verified" | "pending" | "removed"> => {
+      try {
+        if (!isCurrent()) return "pending";
+        if (!store.getProject(projectId)) {
+          communicationReconciliation.delete(projectId);
+          return "removed";
+        }
+        const report = await store.reconcileCommunicationEventsCooperatively(projectId, isCurrent);
+        if (!report || !isCurrent()) return "pending";
+        if (!store.getProject(projectId)) {
+          communicationReconciliation.delete(projectId);
+          return "removed";
+        }
+        communicationReconciliation.set(projectId, { state: "verified", report });
+        return "verified";
+      } catch (error) {
+        if (isCurrent()) {
+          const delay = Math.min(reconciliationIntervalMs * 2 ** (failures + 1), maxReconciliationRetryMs);
+          dirtyCommunicationProjects.set(projectId, {
+            dueAt: performance.now() + delay, failures: failures + 1,
+          });
+          context.logReconciliationError(projectId, error);
+        }
+        return "pending";
+      }
+    }).finally(() => {
+      if (reconciliationLifetime !== lifetime && communicationReconciliation.get(projectId) === generation) {
+        dirtyCommunicationProjects.set(projectId, { dueAt: performance.now(), failures });
+      }
+      activeVerification = undefined;
+      armNextReconciliation();
     });
+    activeVerification = operation;
+    return operation;
   };
   const scheduleCommunicationReconciliation = (projectId: string): void => {
     communicationReconciliation.set(projectId, { state: "pending" });
-    dirtyCommunicationProjects.add(projectId);
+    if (dirtyCommunicationProjects.has(projectId)) return;
+    const dueAt = performance.now() + reconciliationIntervalMs;
+    dirtyCommunicationProjects.set(projectId, { dueAt, failures: 0 });
+    armReconciliation(dueAt);
+  };
+  const startCommunicationReconciliation = (): void => {
+    reconciliationLifetime ??= {};
+    armNextReconciliation();
+  };
+  const stopCommunicationReconciliation = (): void => {
+    reconciliationLifetime = undefined;
+    if (reconciliationTimer) clearTimeout(reconciliationTimer);
+    reconciliationTimer = undefined;
+    reconciliationWakeAt = Infinity;
   };
   const withSendTimeIdentity = (event: CommunicationEvent): CommunicationEvent => {
     const recipientAgentIds: string[] = event.intent === "collaboration"
@@ -167,5 +252,7 @@ export function createCommunicationJournal(context: CommunicationJournalContext)
     recordCommunication,
     refreshCommunicationReconciliation,
     scheduleCommunicationReconciliation,
+    startCommunicationReconciliation,
+    stopCommunicationReconciliation,
   };
 }

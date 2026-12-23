@@ -6,6 +6,7 @@ import {
   Menu,
   MenuItem,
   ListItemIcon,
+  ListItemText,
   Tab,
   type TabProps,
   Tabs,
@@ -33,6 +34,7 @@ export interface TabbedWorkspaceFrameProps<T extends string> {
   icon: ReactElement;
   title: string;
   titleControl?: ReactNode;
+  identityStatus?: ReactNode;
   context?: ReactNode;
   meta?: ReactNode;
   status?: ReactNode;
@@ -121,7 +123,7 @@ function WorkspaceTabPicker<T extends string>({ value, items, onChange, label, a
   const active = items.find(item => item.value === value);
   const name = `${label}: ${activeLabel ?? active?.label ?? "Choose view"}`;
   return <>
-    <Button id={idPrefix ? `${idPrefix}-view-picker` : undefined} aria-label={name} aria-haspopup="menu" aria-controls={anchor ? id : undefined}
+    <Button id={idPrefix ? `${idPrefix}-view-picker` : undefined} aria-label={name} aria-description={active?.description} aria-haspopup="menu" aria-controls={anchor ? id : undefined}
       aria-expanded={Boolean(anchor)} onClick={event => setAnchor(event.currentTarget)}
       startIcon={active?.icon ?? <ViewCarouselOutlinedIcon fontSize="small" />}
       sx={{ minHeight: layout.controlHeight, [touch]: { minHeight: layout.touchTarget },
@@ -130,10 +132,10 @@ function WorkspaceTabPicker<T extends string>({ value, items, onChange, label, a
     </Button>
     <Menu id={id} open={Boolean(anchor)} anchorEl={anchor} onClose={() => setAnchor(null)}
       slotProps={{ list: { "aria-label": label, sx: { [touch]: { "& .MuiMenuItem-root": { minHeight: layout.touchTarget } } } } }}>
-      {items.map(item => <MenuItem key={item.value} selected={item.value === value} aria-current={item.value === value ? "page" : undefined} disabled={item.disabled}
+      {items.map(item => <MenuItem key={item.value} aria-label={item.label} aria-description={item.description} selected={item.value === value} aria-current={item.value === value ? "page" : undefined} disabled={item.disabled}
         onClick={() => { setAnchor(null); onChange(item.value); }}>
         {item.icon && <ListItemIcon>{item.icon}</ListItemIcon>}
-        {item.label}
+        {item.description ? <ListItemText primary={item.label} secondary={item.description}/> : item.label}
       </MenuItem>)}
     </Menu>
   </>;
@@ -235,7 +237,7 @@ export function CompactWorkspaceHeader({
 
 /** Chat, Agent and Workflow share the same responsive identity and navigation. */
 export function TabbedWorkspaceFrame<T extends string>({
-  icon, title, titleControl, context, meta, status, actions, primaryActions,
+  icon, title, titleControl, identityStatus, context, meta, status, actions, primaryActions,
   compactActions, tabs,
 }: TabbedWorkspaceFrameProps<T>): JSX.Element {
   const mobile = useMediaQuery("(max-width: 899.95px)");
@@ -334,6 +336,7 @@ export function TabbedWorkspaceFrame<T extends string>({
               ? <Typography component="h1" variant="body2" fontWeight={750} noWrap title={title}>{title}</Typography>
               : <IconTitle icon={icon} title={title} component="h1" />)}
           </Box>
+          {identityStatus}
           {!compact && context && <Box sx={{ minWidth: 0, overflow: "hidden", flex: "0 2 auto" }}>{context}</Box>}
         </Box>
         <Box data-tab-density={picker ? "picker" : density} sx={{

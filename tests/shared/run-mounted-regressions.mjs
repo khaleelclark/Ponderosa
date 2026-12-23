@@ -1,9 +1,9 @@
 // Explicit offline mounted qualification. No provider, production server or dependency install.
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {spawnSync} from 'node:child_process';
+import {execFileSync,spawnSync} from 'node:child_process';
 import {createServer} from 'node:http';
-import {mkdir,mkdtemp,readdir,readFile,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readdir,readFile,rename,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -17,10 +17,15 @@ const {chromium,webkit,devices}=require('playwright-core');
 const browserName=process.env.PONDEROSA_MOUNTED_BROWSER??'chromium';
 assert(['chromium','webkit'].includes(browserName),'Select an existing Chromium or WebKit runner');
 const browserType=browserName==='webkit'?webkit:chromium;
+const viewport=process.env.PONDEROSA_MOUNTED_VIEWPORT;
+assert(!viewport||['desktop','phone'].includes(viewport),'Select desktop or phone');
+const viewports=viewport?[viewport]:['desktop','phone'];
+const shard=process.env.PONDEROSA_MOUNTED_SHARD;
+assert(!shard||(['1','2'].includes(shard)&&!process.env.PONDEROSA_MOUNTED_CASES),'Select shard 1 or 2 without a case filter');
 const inventory=mountedRegressionInventory(),expected=inventory.flatMap(row=>row.names).sort();
 assert.deepEqual(mountedRegressionEntryImports(),inventory.map(row=>row.file),'Every mounted source must be included exactly once');
 assert.equal(new Set(expected).size,expected.length,'Mounted case names must be unique');assert.ok(expected.length>0);
-const selected=process.env.PONDEROSA_MOUNTED_CASES?process.env.PONDEROSA_MOUNTED_CASES.split(',').map(name=>name.trim()):expected;
+const selected=process.env.PONDEROSA_MOUNTED_CASES?process.env.PONDEROSA_MOUNTED_CASES.split(',').map(name=>name.trim()):expected.filter((_,index)=>!shard||index%2===Number(shard)-1);
 assert(selected.length>0&&new Set(selected).size===selected.length&&selected.every(name=>expected.includes(name)),'Selected mounted cases must be distinct registered names');
 const owned=await mkdtemp(path.join(tmpdir(),'ponderosa-mounted-regressions-'));
 const build=process.env.PONDEROSA_MOUNTED_BUILD??path.join(owned,'build');
@@ -33,11 +38,24 @@ const timeout=Number(process.env.PONDEROSA_MOUNTED_CASE_TIMEOUT_MS??30_000);
 assert(Number.isSafeInteger(timeout)&&timeout>=1000&&timeout<=120_000,'Case timeout must be between 1 and 120 seconds');
 const results=[],globalErrors=[];let server,browser,browserServer,origin,forceExit=false;
 console.log(`Mounted regression evidence: ${out}`);
-const record=async()=>writeFile(path.join(out,'results.json'),JSON.stringify({inventory,expected,selected,cells:results,errors:globalErrors},null,2)+'\n');
+const git=(...args)=>{try{return execFileSync('git',args,{cwd:root,encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();}catch{return null;}};
+const trackedStatus=git('status','--porcelain','--untracked-files=no');
+const clean=trackedStatus===null?null:trackedStatus==='';
+const provenance={commit:clean?git('rev-parse','HEAD'):null,tree:clean?git('rev-parse','HEAD^{tree}'):null,
+ head:git('rev-parse','HEAD'),clean,trackedStatus,node:process.version,platform:process.platform,arch:process.arch,browser:browserName,viewports,shard};
+const sizes={desktop:{width:1440,height:962},phone:browserName==='webkit'?devices['iPhone 13'].viewport:{width:390,height:844}};
+const pending=viewports.flatMap(cell=>selected.map(name=>({cell,viewport:sizes[cell],browser:browserName,name,status:'NOT_EXECUTED'})));
+const record=async()=>{
+ const cells=pending.map((cell,index)=>results[index]??cell);
+ const target=path.join(out,'results.json');
+ await writeFile(target+'.next',JSON.stringify({provenance,inventory,expected,selected,cells,errors:globalErrors},null,2)+'\n');
+ await rename(target+'.next',target);
+};
 const describe=error=>error?.stack||String(error);
 const launchOwnedBrowser=async()=>{
  browserServer=await withinMountedDeadline(()=>browserType.launchServer({executablePath:browserName==='webkit'?process.env.PONDEROSA_WEBKIT_PATH:process.env.PONDEROSA_CHROME_PATH||'/usr/bin/google-chrome',headless:true,...(browserName==='chromium'?{args:['--no-sandbox']}:{}),timeout:15_000}),20_000,'owned browser launch');
  browser=await withinMountedDeadline(()=>browserType.connect(browserServer.wsEndpoint()),10_000,'owned browser connection');
+ provenance.browserVersion=browser.version();
 };
 const closeOwnedBrowser=async()=>{
  const owned=browserServer,client=browser,pid=owned?.process()?.pid;browser=undefined;browserServer=undefined;
@@ -52,6 +70,7 @@ const closeOwnedBrowser=async()=>{
 };
 const persist=()=>withinMountedDeadline(record,5000,'evidence persistence');
 try{
+ await persist();
  const compiled=spawnSync(process.execPath,[path.join(root,'apps/web/node_modules/@rsbuild/core/bin/rsbuild.js'),'build','--config',path.join(root,'tests/shared/mounted-regressions.config.mjs')],{cwd:root,env:{...process.env,PONDEROSA_MOUNTED_BUILD:build},stdio:'inherit',timeout:180_000});
  if(compiled.error)throw compiled.error;assert.equal(compiled.status,0,'The complete mounted entry must compile before browser cases begin');
  server=createServer(async(request,response)=>{
@@ -66,16 +85,21 @@ try{
  });
  await withinMountedDeadline(()=>new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);}),5000,'owned listener setup');origin='http://127.0.0.1:'+server.address().port;
  await launchOwnedBrowser();
- for(const mobile of [false,true])for(const name of selected){
-  const cell=mobile?'phone':'desktop',pageErrors=[],network=[],canvasSpec=browserName==='webkit'?canvasResizeCase(name):undefined;let context,page,stopped=false,canvasDiagnostics,pageErrorCountAtProof;
+ for(const cell of viewports)for(const name of selected){
+  const mobile=cell==='phone',pageErrors=[],network=[],canvasSpec=browserName==='webkit'?canvasResizeCase(name):undefined;let context,page,stopped=false,canvasDiagnostics,pageErrorCountAtProof;
   const settledNativeResize=()=>settledCanvasResizeDiagnostics({browser:browserName,name,url:origin+'/',pageErrors,pageErrorCountAtProof,diagnostics:canvasDiagnostics});
   const startedAt=Date.now(),checkpoint=()=>{if(stopped)throw Error('Mounted cell ended; no late browser action is allowed');};
   const outcome=await runMountedCase({timeout,stop:()=>{stopped=true;},
    run:async()=>{
-    context=await browser.newContext({...(mobile&&browserName==='webkit'?devices['iPhone 13']:{viewport:mobile?{width:390,height:844}:{width:1440,height:962},isMobile:mobile,hasTouch:mobile}),...(process.env.PONDEROSA_MOUNTED_VIDEO==='1'?{recordVideo:{dir:path.join(out,cell+'-video')}}:{})});checkpoint();
+    context=await browser.newContext({...(mobile&&browserName==='webkit'?devices['iPhone 13']:{viewport:sizes[cell],isMobile:mobile,hasTouch:mobile}),...(process.env.PONDEROSA_MOUNTED_VIDEO==='1'?{recordVideo:{dir:path.join(out,cell+'-video')}}:{})});checkpoint();
     if(canvasSpec){await context.addInitScript(installCanvasResizeDiagnostics,canvasSpec);checkpoint();}
     await context.route('**/*',route=>{
      const url=new URL(route.request().url());
+     if(url.origin===origin&&['assistantNameRefreshMountedRegression','sharedSnackbarBridgeMountedRegression'].includes(name)){
+      const script='/assistant-assets/static/js/mounted-assistant.aaaaaaaa.js';
+      if(url.pathname==='/assistant-assets/manifest.json')return route.fulfill({json:{entries:{assistant:{initial:{js:[script]}}}}});
+      if(url.pathname===script)return route.fulfill({contentType:'application/javascript',body:'window.__ponderosaAssistantMount.productScope();'});
+     }
      if(url.origin!==origin||url.pathname.startsWith('/api/')){network.push({url:url.href,method:route.request().method()});return route.abort('blockedbyclient');}
      return route.continue();
     });checkpoint();
@@ -86,6 +110,37 @@ try{
      await page.exposeFunction("pocketVoiceClick", async label => {
       checkpoint();
       await page.getByRole("button", { name: label, exact: true }).click({ timeout: 5000 });
+     });
+    }
+    if (name === "replyStreamPrependContinuityRegression") {
+     await page.exposeFunction("pressReadingPageUp", async () => {
+      checkpoint();
+      await page.locator(".chat-scroll-region").focus();
+      const start=await page.locator(".chat-scroll-region").evaluate(region=>region.scrollTop);
+      await page.keyboard.down("PageUp");
+      try {
+       await page.waitForFunction(top=>document.querySelector(".chat-scroll-region").scrollTop<top-10,start,{timeout:1500});
+      } finally {
+       await page.keyboard.up("PageUp");
+      }
+     });
+    }
+    if (name === "branchResponsiveHeaderMountedRegression") {
+     const {height}=page.viewportSize();
+     await page.exposeFunction("resizeBranchHeaderViewport",async width=>{
+      checkpoint();
+      await page.setViewportSize({width,height});
+     });
+    }
+    if (process.env.PONDEROSA_MOUNTED_SCREENSHOTS === '1') {
+     await page.exposeFunction("webProductScreenshot",async label=>{
+      checkpoint();
+      assert.match(label,/^[a-z0-9-]+$/);
+      await page.screenshot({path:path.join(out,cell+'-'+name+'-'+label+'.png')});
+     });
+     await page.evaluate(()=>{
+      const previous=window.phase2UiCheckpoint;
+      window.phase2UiCheckpoint=async label=>{await previous?.(label);await window.webProductScreenshot(label);};
      });
     }
     await page.evaluate(name=>window.ponderosaMountedRegression.run(name),name);checkpoint();
@@ -99,15 +154,15 @@ try{
    close:async()=>{try{if(canvasSpec&&page)canvasDiagnostics=await page.evaluate(()=>window.__mountedCanvasResize?.read());}finally{if(context)await context.close();}},
   });
   if(!outcome.failure&&((canvasSpec?!settledNativeResize():pageErrors.length>0)||network.length))outcome.failure=Error('Late browser errors or unmocked effects invalidated the mounted cell');
-  const result={cell,browser:browserName,name,status:outcome.failure||outcome.secondary.length?'FAIL':'PASS',durationMs:Date.now()-startedAt,...(outcome.failure?{error:describe(outcome.failure)}:{}),secondary:outcome.secondary.map(row=>({stage:row.stage,error:describe(row.error)})),pageErrors,network,...(canvasSpec?{canvasDiagnostics,pageErrorCountAtProof}:{} )};results.push(result);await persist();console.log(`${result.status} ${cell} ${name}`);
+  const result={cell,viewport:sizes[cell],browser:browserName,name,status:outcome.timedOut?'TIMED_OUT':outcome.failure||outcome.secondary.length?'FAIL':'PASS',durationMs:Date.now()-startedAt,...(outcome.failure?{error:describe(outcome.failure)}:{}),secondary:outcome.secondary.map(row=>({stage:row.stage,error:describe(row.error)})),pageErrors,network,...(canvasSpec?{canvasDiagnostics,pageErrorCountAtProof}:{} )};results.push(result);await persist();console.log(`${result.status} ${cell} ${name}`);
   if(outcome.timedOut||outcome.secondary.some(row=>row.stage==='context cleanup')||!browser.isConnected()){
    // A timeout can leave a late context-creation/evaluate promise. Reclaim only
    // this owned browser before later independent cells; never replay this case.
    if(!await closeOwnedBrowser())throw Error('Owned browser cleanup is unresolved; remaining cells are blocked');
-   if(results.length<selected.length*2)await launchOwnedBrowser();
+   if(results.length<selected.length*viewports.length)await launchOwnedBrowser();
   }
  }
- assert.equal(results.length,selected.length*2,'Every exported regression must complete one desktop and one phone cell');
+ assert.equal(results.length,selected.length*viewports.length,'Every exported regression must complete every requested viewport cell');
  assert.ok(results.every(result=>result.status==='PASS'),'Mounted regressions failed; inspect results.json and failure evidence');
 }catch(error){globalErrors.push({stage:'qualification',error:describe(error)});process.exitCode=1;if(error?.code==='ERR_MOUNTED_TIMEOUT')forceExit=true;}
 finally{

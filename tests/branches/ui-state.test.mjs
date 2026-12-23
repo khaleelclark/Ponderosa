@@ -8,6 +8,9 @@ const {BranchInstallationUpdateStatus,BranchDeletionStatus}=await import('../../
 const {MutationNotificationProvider}=await import('../../apps/web/src/components/MutationNotifications.tsx');
 const {PublishingEffects}=await import('../../apps/web/src/components/branches/deployment-effects.tsx');
 const renderBranchHeader=props=>renderToStaticMarkup(React.createElement(MutationNotificationProvider,null,React.createElement(BranchWorkspaceHeader,props)));
+const {WorkspaceTabBar}=await import('../../apps/web/src/components/WorkspaceFrame.tsx');
+const renderBranchTabs=(props,density='icon')=>renderToStaticMarkup(React.createElement(WorkspaceTabBar,{...BranchWorkspaceHeader(props).props.children.props.tabs,density}));
+
 
 test('Branch deletion status exposes the saved cleanup cause without implying completion',()=>{
  const pending=renderToStaticMarkup(React.createElement(BranchDeletionStatus,{}));
@@ -35,21 +38,24 @@ test('Branch package status distinguishes an actual retry, a held error, and sto
 });
 
 test('Branch header reuses ordered shared icon tabs and unpublished status without a duplicate Save',()=>{
- const html=renderBranchHeader({name:'A long workflow name',tab:'workflow',published:false,dirty:true,onTab(){},onExport(){},onUpdate(){}});
+ const props={name:'A long workflow name',tab:'workflow',published:false,dirty:true,onTab(){},onExport(){},onUpdate(){}};
+ const html=renderBranchHeader(props),tabs=renderBranchTabs(props);
+ assert.match(html,/aria-label="Workflow Views: Workflow"/);
  assert.ok(html.includes('A long workflow name'),'Selected workflow name is present');assert.ok(html.includes('aria-label="Editing"'),'Dirty indication is accessible');
  assert.ok(!/aria-label="Review &amp; publish"|SaveOutlined/.test(html),'Publication has one canvas entry point');assert.ok(html.includes('Unpublished Changes'),'Editing tooltip explains unpublished changes');
- const names=[...html.matchAll(/role="tab"[^>]*aria-label="([^"]+)"/g)].map(match=>match[1]);
+ const names=[...tabs.matchAll(/role="tab"[^>]*aria-label="([^"]+)"/g)].map(match=>match[1]);
  assert.deepEqual(names,['Workflow','Executions','Chats','Settings']);
- for(const tab of ['workflow','chats','executions','settings'])assert.ok(new RegExp(`id="branch-${tab}-tab"[^>]*aria-controls="branch-${tab}-panel"`).test(html),`Tab/panel association for ${tab}`);
- for(const tab of ['executions'])assert.ok(new RegExp(`disabled=""[^>]*id="branch-${tab}-tab"|id="branch-${tab}-tab"[^>]*disabled=""`).test(html),`Unpublished ${tab} remains disabled`);
+ for(const tab of ['workflow','chats','executions','settings'])assert.ok(new RegExp(`id="branch-${tab}-tab"[^>]*aria-controls="branch-${tab}-panel"`).test(tabs),`Tab/panel association for ${tab}`);
+ for(const tab of ['executions'])assert.ok(new RegExp(`disabled=""[^>]*id="branch-${tab}-tab"|id="branch-${tab}-tab"[^>]*disabled=""`).test(tabs),`Unpublished ${tab} remains disabled`);
  assert.ok(!/Ponderosa Branches|Build and operate|No changes to publish/.test(html),'No displaced product banner or duplicate actions');
 });
 
 test('selected nested Chat retains the owning Branch identity and guarded actions',()=>{
- const html=renderBranchHeader({name:'Owning workflow',tab:'chats',published:true,dirty:false,onTab(){},onExport(){},onUpdate(){}});
- assert.ok(html.includes('aria-label="Workflow Views"'),'Branch navigation remains reachable');assert.ok(/aria-selected="true"[^>]*>.*ChatBubbleOutline/.test(html),'Chats is the selected shared icon tab');
+ const props={name:'Owning workflow',tab:'chats',published:true,dirty:false,onTab(){},onExport(){},onUpdate(){}};
+ const html=renderBranchHeader(props),tabs=renderBranchTabs(props);
+ assert.match(html,/aria-label="Workflow Views: Chats"/,'Unmeasured navigation retains the selected view');assert.ok(/aria-selected="true"[^>]*>.*ChatBubbleOutline/.test(tabs),'Chats is the selected shared icon tab');
  for(const label of ['Owning workflow','Workflow Actions'])assert.ok(html.includes(label),'Branch owner remains visible beside its nested Chat');
- assert.equal((html.match(/role="tablist"/g)??[]).length,1,'One Branch navigation owner');
+ assert.equal((html.match(/id="branch-view-picker"/g)??[]).length,1,'One Branch navigation owner');
 });
 const {WorkspacePreferencesWriter}=await import('../../apps/web/src/workspacePreferencesWriter.ts');
 const {branchRoutePath,parseBranchRoute,branchWorkspaceRoute}=await import('../../apps/web/src/branchesRouting.ts');
@@ -917,12 +923,12 @@ test('an external publication cannot unmount and erase an open workflow Rename d
 
 test('Branch execution status distinguishes confirmed zero, active, unresolved and failed cached counts',()=>{
  const props={name:'Workflow status owner',tab:'workflow',published:true,dirty:true,onTab(){},onExport(){},onUpdate(){},onRename(){}};
- const render=extra=>renderBranchHeader({...props,...extra});
+ const render=extra=>renderBranchHeader({...props,...extra})+renderBranchTabs({...props,...extra});
  for(const [extra,label] of [[{runCounts:{running:0,waiting:0,queued:0,retrying:0,stopping:0,needsAttention:0}},'0 Running'],[{runCounts:{running:4,waiting:1,queued:2,retrying:0,stopping:0,needsAttention:0}},'4 Running · 2 Queued · 1 Waiting'],[{},'Run status loading…'],[{executionsUnavailable:true},'Run status unavailable']]){
   const html=render(extra);assert.ok(html.includes(`aria-description="${label}"`));assert.ok(html.includes('aria-label="Editing"'),'Execution state and unpublished draft remain independently visible');
   if(extra.executionsUnavailable)assert.ok(!html.includes('0 Running'),'An unavailable count is not confirmed idle');
  }
- const nested=renderBranchHeader({...props,tab:'chats',runCounts:{running:4,waiting:1,queued:2,retrying:0,stopping:0,needsAttention:0}});
+ const nested=renderBranchTabs({...props,tab:'chats',runCounts:{running:4,waiting:1,queued:2,retrying:0,stopping:0,needsAttention:0}});
  assert.ok(nested.includes('4 Running · 2 Queued · 1 Waiting'),'The retained outer Branch header keeps its own execution status in Chats');
 });
 
@@ -1200,7 +1206,7 @@ test('pending actual advanced Apply survives publication retry without a new edi
 test('Editing label has the Unpublished Changes tooltip and disappears at every clean baseline',()=>{
  const props={name:'Workflow',tab:'workflow',published:true,dirty:true,runCounts:{running:2,waiting:0,queued:0,retrying:0,stopping:0,needsAttention:0},onTab(){},onExport(){},onUpdate(){}};
  const dirty=renderBranchHeader(props);
- assert.ok(/tabindex="0"[^>]*aria-label="Editing"/.test(dirty));assert.ok(dirty.includes('Unpublished Changes'));assert.ok(dirty.includes('>Editing</span>'));assert.ok(dirty.includes('aria-description="2 Running"'));assert.ok(!dirty.includes('aria-label="Review &amp; publish"'));
+ assert.ok(/tabindex="0"[^>]*aria-label="Editing"/.test(dirty));assert.ok(dirty.includes('Unpublished Changes'));assert.ok(dirty.includes('>Editing</span>'));assert.ok(renderBranchTabs(props).includes('aria-description="2 Running"'));assert.ok(!dirty.includes('aria-label="Review &amp; publish"'));
  const clean=renderBranchHeader({...props,dirty:false});assert.ok(!clean.includes('aria-label="Editing"'));assert.ok(!clean.includes('Unpublished Changes'));
  const initial=renderBranchHeader({...props,dirty:false,published:false});assert.ok(!initial.includes('aria-label="Editing"'));assert.ok(!initial.includes('Unpublished Changes'));assert.ok(!initial.includes('>Editing</span>'));
 });
@@ -1222,7 +1228,7 @@ test('compact execution count preserves full meaning and uses Ponderosa’s shar
  const reference=svg(renderToStaticMarkup(React.createElement(SidebarActivityBadge)));assert.ok(reference);
  const base={name:'Workflow',tab:'workflow',published:true,dirty:false,onTab(){},onExport(){},onUpdate(){},onRename(){}};
  for(const [props,label,visible] of [[{runCounts:{running:0,waiting:0,queued:0,retrying:0,stopping:0,needsAttention:0}},'0 Running','0'],[{runCounts:{running:12,waiting:3,queued:4,retrying:0,stopping:0,needsAttention:0}},'12 Running · 4 Queued · 3 Waiting','12 / 7'],[{},'Run status loading…','…'],[{executionsUnavailable:true},'Run status unavailable','!']]){
-  const html=renderBranchHeader({...base,...props});
+  const html=renderBranchTabs({...base,...props});
   assert.ok(html.includes(`aria-description="${label}"`));
   const tab=BranchWorkspaceHeader({...base,...props}).props.children.props.tabs.items.find(item=>item.value==='executions');
   const executionCircle=tab.icon.props.children.props.children[1];
@@ -1247,12 +1253,13 @@ test('Chat menu actions receive the persistent menu button and ignore closed or 
 
 test('collapsed Chat reuses its actions and usage callback while audit-only menus remain read-only',async()=>{
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/ConversationView.parts.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('chat.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
- let renderer;function find(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='renderCollapsedMenu')renderer=node.initializer.getText(ast);ts.forEachChild(node,find)}find(ast);assert.ok(renderer);
- const calls=[],scope={React,Stack:()=>null,useCallback:fn=>fn,ChatOverflowMenu:()=>null,DataUsageOutlinedIcon:()=>null,LanguageIcon:()=>null,menuLabel:'Chat Settings And Actions',transcriptMarkdown:'kept transcript',transcriptTitle:'Chat',transcriptFileName:value=>value+'.md',auditOnly:false,actionsDisabled:false,chatActions:[{label:'Chat Settings',onSelect(){}}],onAction:action=>calls.push(action)};
- scope.browserAction=React.createElement('button',{onClick:()=>scope.onAction('browser')},'Browser');
- const read=()=>vm.runInNewContext(ts.transpile(renderer,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope),open=anchor=>calls.push(anchor),button={isConnected:true};let menu=read()(open).props.children[2];assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Chat Settings','Provider Usage','Browser']);menu.props.actions[1].onSelect(button);menu.props.actions[2].onSelect(button);assert.deepEqual(calls,[button,'browser']);assert.equal(menu.props.showExports,true);
- const full=React.createElement('button',null,'Full usage'),wide=read()(open,full);assert.equal(wide.props.children[0],full);assert.equal(wide.props.children[1],scope.browserAction,'Wide collapsed and expanded Chat reuse the same Browser action');assert.deepEqual(Array.from(wide.props.children[2].props.actions,action=>action.label),['Chat Settings'],'Roomy inline actions are not duplicated in the menu');
- scope.auditOnly=true;menu=read()(open).props.children[2];assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Provider Usage']);assert.equal(menu.props.showExports,false,'Execution inspection exposes neither Browser, mutation nor export actions');const readOnlyWide=read()(open,full);assert.equal(readOnlyWide.props.children[0],full);assert.equal(readOnlyWide.props.children[1],null);assert.equal(readOnlyWide.props.children[2],null,'Roomy read-only views do not expose an empty or mutating menu');
+ let renderer;function find(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='renderCompactMenu')renderer=node.initializer.getText(ast);ts.forEachChild(node,find)}find(ast);assert.ok(renderer);
+ const calls=[],scope={React,ChatOverflowMenu:()=>null,DataUsageOutlinedIcon:()=>null,LanguageIcon:()=>null,menuLabel:'Chat Settings And Actions',transcriptMarkdown:'kept transcript',transcriptTitle:'Chat',title:'Chat',transcriptFileName:value=>value+'.md',auditOnly:false,actionsDisabled:false,chatActions:[{label:'Chat Settings',onSelect:()=>calls.push('settings')}],onAction:action=>calls.push(action)};
+ const read=()=>vm.runInNewContext(ts.transpile(renderer,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope),open=anchor=>calls.push(anchor),button={isConnected:true};let menu=read()(open);
+ assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Open Browser','Chat Settings','Provider Usage']);for(const action of menu.props.actions)action.onSelect(button);
+ assert.deepEqual(calls,['browser','settings',button]);assert.equal(menu.props.showExports,true);
+ scope.actionsDisabled=true;assert.equal(read()(open).props.actions[0].disabled,true,'Browser stays disabled when Chat actions are guarded');
+ scope.auditOnly=true;menu=read()(open);assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Provider Usage']);assert.equal(menu.props.showExports,false,'Execution inspection exposes neither Browser, mutation nor export actions');
 });
 
 
@@ -1838,9 +1845,10 @@ test('shared confirmation fences async submissions until settlement without trap
 
 
 test('shared Browser voice settings use a section heading without skipping levels',async()=>{
- const {BrowserVoiceSettings}=await import('../../apps/web/src/components/speech/BrowserVoiceSettings.tsx');
- const html=renderToStaticMarkup(React.createElement(BrowserVoiceSettings,{preferences:{speech:{speed:1}},onPreferences(){}}));
- assert.match(html,/<h2[^>]*>Browser Voice<\/h2>/);
+ const {readFile}=await import('node:fs/promises');
+ const source=await readFile(new URL('../../apps/web/src/components/WorkspaceSettingsView.tsx',import.meta.url),'utf8');
+ assert.match(source,/<SettingsGroup title="Voice & Audio"[^>]*>\s*<BrowserVoiceSettings\b/);
+ assert.match(source,/<Typography[^>]*component="h2"[^>]*>\s*\{title\}/);
 });
 
 test('shared permission Settings expose durable before/after audit records for both products',async()=>{

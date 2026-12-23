@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, renameSync, cpSync, statSync } from 'node:fs';
+import Database from 'better-sqlite3';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +10,8 @@ import {withFixture,until} from '../shared/fixture.mjs';
 import {captureBranchHostCut} from '../../packages/agents/dist/branch-host-cut.js';
 import {selectBranchUnit} from '../../packages/agents/dist/branch-unit-selection.js';
 import {scriptDefinitionSupported} from '../../packages/agents/dist/branch-script-continuation.js';
+import {StateReadBudget} from '../../packages/agents/dist/state-read-budget.js';
+import {initializePredecessorSchema} from '../../packages/agents/dist/db.js';
 import {branchRequestResultText,branchText} from '../../packages/agents/dist/branch-definition.js';
 
 test('saved Agent results use the Request ceiling while Branch inputs and Script text keep their budget',()=>{
@@ -29,7 +32,7 @@ function fixture(t) {
   const project = store.createProject({label:'Test',hostPath:dir,defaultEngine:'codex'});
   const chat = store.createConversation(project.id, {title:'Chat'});
   const agent = store.createAgent(project.id,{title:'Specialist',engine:'codex',conversationId:chat.id});
-  t.after(()=>{store.close();});
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
   const definition = {
     schema:'ponderosa.branch.v1',name:'Summary',trigger:{kind:'manual'},entry:'agent',controls:[],
     steps:[{id:'agent',kind:'agent',target:{kind:'persistent_organization',ref:'reviewer'},instructions:'Summarize input'},
@@ -38,7 +41,7 @@ function fixture(t) {
   };
   const deployment = {chatId:chat.id,idempotencyKey:'deploy',definition,bindings:{agents:{reviewer:agent.id},directories:{workspace:dir}}};
   const branch = branches.deploy(deployment);
-  return {get store(){return store},get coordination(){return coordination},get branches(){return branches}, agent,branch,deployment,
+  return {dir,get store(){return store},get coordination(){return coordination},get branches(){return branches}, agent,branch,deployment,
     reopen(){store.close();store=new AgentStore(dir);coordination=new CoordinationV3Store(store.sqlite);branches=new BranchStore(store.sqlite,coordination);}};
 }
 function complete(f,id,text='result') {
@@ -65,11 +68,66 @@ test('idle scheduler skips parked approvals and scans only unpublished checkpoin
  db.prepare(`WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<15000)
    INSERT INTO branch_checkpoints(execution_id,transition_key,kind,evidence_json,created_at,audit_published)
    SELECT ?, 'published-history:'||n,'fixture','{}',?,1 FROM history`).run(executions[0].id,new Date().toISOString());
- db.exec(`ALTER TABLE branch_unit_snapshots DROP COLUMN captured_at;
-  DROP INDEX branch_checkpoints_pending_audit;
-  DROP INDEX branch_paths_execution_state;
-  DELETE FROM _schema_version WHERE name IN ('0052_pending_checkpoint_audit.sql','0053_branch_checkpoint_capture_time.sql','0054_branch_path_execution_lookup.sql')`);
- f.reopen();
+ const predecessor='0051_chat_archives.sql', filename=join(f.dir,'ponderosa.db');
+ const rehearsal=mkdtempSync(join(tmpdir(),'branches-upgrade-'));
+ t.after(()=>rmSync(rehearsal,{recursive:true,force:true}));
+ f.store.close();
+ const older=new Database(':memory:');
+ const quote=name=>'"'+name.replaceAll('"','""')+'"';
+ try{
+  initializePredecessorSchema(older,predecessor);
+  older.prepare('ATTACH DATABASE ? AS source').run(filename);
+  older.exec(older.prepare("SELECT sql FROM source.sqlite_master WHERE name='_state_generation'").get().sql);
+  older.pragma('foreign_keys=OFF');
+  older.transaction(()=>{
+   const tables=older.pragma('main.table_list').filter(({name,type})=>type!=='shadow'&&!name.startsWith('sqlite_')&&name!=='_schema_version');
+   tables.sort((a,b)=>Number(a.name==='collection_generations')-Number(b.name==='collection_generations'));
+   for(const {name,type} of tables){
+    if(name==='collection_generations')older.exec('DELETE FROM main.collection_generations');
+    const visible=older.pragma(`main.table_xinfo(${quote(name)})`).filter(({hidden})=>!hidden).map(({name})=>quote(name));
+    const columns=(type==='virtual'||name==='compaction_history_messages'?['rowid',...visible]:visible).join(',');
+    try{older.exec(`INSERT INTO main.${quote(name)}(${columns}) SELECT ${columns} FROM source.${quote(name)}`);}
+    catch(error){throw Error('Cannot populate predecessor table '+name,{cause:error});}
+   }
+  })();
+  assert.deepEqual(older.pragma('main.foreign_key_check'),[]);
+  assert.equal(older.pragma('main.integrity_check',{simple:true}),'ok');
+  await older.backup(join(rehearsal,'predecessor.db'));
+ }finally{older.close();}
+ renameSync(join(rehearsal,'predecessor.db'),filename);
+ const backup=join(rehearsal,'backup');
+ cpSync(f.dir,backup,{recursive:true});
+ // An exact ledger name cannot admit a foreign or hybrid schema.
+ const incompatible=new Database(filename);
+ incompatible.exec('CREATE TABLE unrecognized_upgrade_fixture (id INTEGER PRIMARY KEY)');
+ incompatible.close();
+ const refusedBytes=readFileSync(filename);
+ assert.throws(()=>f.reopen(),/unsupported or incomplete current state/);
+ assert.deepEqual(readFileSync(filename),refusedBytes);
+ cpSync(join(backup,'ponderosa.db'),filename);
+
+ // Interrupt a later DDL statement after it has run. Its earlier sibling
+ // migrations and their ledger receipts must roll back together.
+ const interrupted=Error('controlled Branch migration interruption');
+ const exec=Database.prototype.exec;
+ const ddl=t.mock.method(Database.prototype,'exec',function(sql){
+  const result=exec.call(this,sql);
+  if(sql.includes('CREATE INDEX branch_paths_execution_state ON'))throw interrupted;
+  return result;
+ });
+ try{assert.throws(()=>f.reopen(),error=>error===interrupted);}
+ finally{ddl.mock.restore();}
+ assert.deepEqual(readFileSync(filename),readFileSync(join(backup,'ponderosa.db')));
+
+ let admissionBudget;
+ const scale=StateReadBudget.prototype.scaleRowsToBytes;
+ const budget=t.mock.method(StateReadBudget.prototype,'scaleRowsToBytes',function(bytes){
+  admissionBudget=this;
+  return scale.call(this,bytes);
+ });
+ const started=performance.now();
+ try{f.reopen();}finally{budget.mock.restore();}
+ t.diagnostic(`Predecessor ${predecessor}: ${statSync(join(backup,'ponderosa.db')).size} bytes, startup ${Math.round(performance.now()-started)}ms, RSS ${process.memoryUsage().rss} bytes, admission ${admissionBudget.rows}/${admissionBudget.rowLimit} read units and ${admissionBudget.bytes} accounted bytes`);
  const migrated=f.store.sqlite;
  const plan=migrated.prepare(`EXPLAIN QUERY PLAN SELECT c.*,e.branch_id,b.chat_id FROM branch_checkpoints c
    JOIN branch_executions e ON e.id=c.execution_id JOIN branches b ON b.id=e.branch_id
@@ -79,7 +137,13 @@ test('idle scheduler skips parked approvals and scans only unpublished checkpoin
  const pathPlan=migrated.prepare("EXPLAIN QUERY PLAN SELECT id FROM branch_paths WHERE execution_id=? AND state='canceling'")
    .all(executions[0].id).map(row=>row.detail).join('\n');
  assert.match(pathPlan,/SEARCH .*branch_paths_execution_state/);
+ assert.equal(migrated.prepare("SELECT count(*) n FROM branch_checkpoints WHERE transition_key LIKE 'published-history:%'").get().n,15000);
+ assert.equal(migrated.pragma('integrity_check',{simple:true}),'ok');
+ assert.deepEqual(migrated.pragma('foreign_key_check'),[]);
+ assert.equal(f.store.getAgent(f.agent.id).title,'Specialist');
+ assert.equal(executions.filter(({id})=>f.branches.detail(id).gates[0]?.state==='waiting').length,45);
  const audit=[];
+ const idleStart=process.cpuUsage();
  const append=event=>audit.push(event);
  f.branches.advance();
  const readExecution=t.mock.method(f.branches,'readExecution');
@@ -90,6 +154,8 @@ test('idle scheduler skips parked approvals and scans only unpublished checkpoin
  }
  assert.equal(readExecution.mock.callCount(),0,'idle ticks must not enter the reducer for parked workflows');
  assert.deepEqual(audit,[]);
+ const idle=process.cpuUsage(idleStart);
+ t.diagnostic(`Six idle ticks: ${idle.user+idle.system} us CPU, zero execution reducer reads and audit publications`);
  const pending=migrated.prepare('SELECT id FROM branch_checkpoints ORDER BY id DESC LIMIT 103').all().map(({id})=>id).reverse();
  migrated.prepare('UPDATE branch_checkpoints SET audit_published=0 WHERE id>=?').run(pending[0]);
  f.branches.publishAudit(append);
@@ -100,6 +166,20 @@ test('idle scheduler skips parked approvals and scans only unpublished checkpoin
  assert.equal(migrated.prepare('SELECT count(*) n FROM branch_checkpoints WHERE audit_published=0').get().n,0);
  f.reopen();
  f.branches.publishAudit(()=>assert.fail('published checkpoint replayed after restart'));
+ // Restore the entire detached fixture while its database is closed.
+ f.store.close();
+ renameSync(f.dir,join(rehearsal,'upgraded'));
+ cpSync(backup,f.dir,{recursive:true});
+ assert.deepEqual(readFileSync(filename),readFileSync(join(backup,'ponderosa.db')));
+ const restored=new Database(filename,{readonly:true,fileMustExist:true});
+ try{
+  assert.equal(restored.prepare('SELECT max(name) name FROM _schema_version').get().name,predecessor);
+  assert.equal(restored.pragma('integrity_check',{simple:true}),'ok');
+  assert.equal(restored.prepare("SELECT count(*) n FROM branch_checkpoints WHERE transition_key LIKE 'published-history:%'").get().n,15000);
+ }finally{restored.close();}
+ f.reopen();
+ assert.equal(f.store.getAgent(f.agent.id).title,'Specialist');
+ f.branches.publishAudit(()=>assert.fail('restored published checkpoint replayed'));
 });
 test('duplicate intake pins accepted version and restart never creates another Request',t=>{
  const f=fixture(t), e=f.branches.accept(f.branch.id,'event','one');
@@ -157,7 +237,8 @@ test('deleting a scheduled Branch disables its trigger and fences new intake',t=
  f.branches.beginDeletion(scheduled.id);
  assert.equal(f.store.sqlite.prepare('SELECT deleting FROM branches WHERE id=?').get(scheduled.id).deleting,1);
  assert.equal(f.branches.triggers.getTriggerDefinition(scheduled.triggerId).enabled,false);
- assert.throws(()=>f.branches.accept(scheduled.id,'after-deletion','input'),/disabled/);
+ assert.throws(()=>f.branches.accept(scheduled.id,'after-deletion','input'),/Branch is unavailable/);
+ assert.equal(f.store.sqlite.prepare('SELECT COUNT(*) n FROM branch_executions WHERE branch_id=?').get(scheduled.id).n,0);
 });
 test('only terminal Request advances; terminal checkpoint and script output survive restart',t=>{
  const f=fixture(t),e=f.branches.accept(f.branch.id,'event','payload');f.branches.advance();

@@ -85,7 +85,7 @@ test('selected run keeps canonical status, results and all focused decisions out
  assert.equal(technical.length,1);
  assert.equal(technical[0].open,false);
  assert.match(html,/<div role="region" aria-label="Review prompt">[^]*?Approve the original result\?/);
- assert.match(html,/<details><summary>If approved<\/summary>[^]*?Exact proposed result[^]*?<\/details>/);
+ assert.match(html,/<section aria-label="Proposed result">[^]*?Exact proposed result[^]*?<\/section>/);
  assert.match(html,/Outcome Needs Reconciliation/);assert.match(html,/Result with the complete original wording/);assert.match(html,/Second line/);assert.match(html,/Review Document/);
  assert.ok(html.indexOf('Exact proposed result')<html.indexOf('Result with the complete original wording'));
  const technicalHeading=html.indexOf('<summary>Technical Details');
@@ -122,7 +122,7 @@ test('Inspect Details loads evidence for the exact older invocation without open
  const html=f.render();
  assert.match(html,/aria-label="Step details"/);assert.equal(f.disclosures[0].open,false);
  assert.equal(f.queries.get('branch-step-evidence').enabled,true);
- assert.deepEqual(Array.from(f.queries.get('branch-step-evidence').queryKey),['branch-step-evidence','run-a','older-step',7]);
+ assert.deepEqual(Array.from(f.queries.get('branch-step-evidence').queryKey),['branch-step-evidence','run-a','older-step',7,false]);
  f.buttons.find(button=>button.children?.[0]?.props?.children==='Back to Steps').onClick();
  f.render();assert.equal(f.queries.get('branch-step-evidence').enabled,false);
 });
@@ -185,9 +185,9 @@ test('a Run advancing during result fetch refreshes the existing query without d
 
 test('large joined results render in full while ordinary Chat still collapses long messages',()=>{
  const f=fixture({output:'branch-result-bundle:11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222'});f.execution.id='11111111-1111-1111-1111-111111111111';
- const content='Readable joined report.\n'.repeat(1000)+'COMPLETE LAST FACT';f.setQuery('branch-result-bundle',{data:{content,contentHash:'original'},isPending:false});
- const html=f.render();assert.doesNotMatch(html,/Show Full Message/);assert.match(html,/COMPLETE LAST FACT/);assert.equal(f.queries.get('branch-result-bundle').enabled,true);
- const chat=renderToStaticMarkup(React.createElement(ChatMessageBody,{text:content}));assert.match(chat,/Show Full Message/);assert.doesNotMatch(chat,/COMPLETE LAST FACT/);
+ const content='Readable joined report.\n\n'.repeat(1000)+'COMPLETE LAST FACT';f.setQuery('branch-result-bundle',{data:{content,contentHash:'original'},isPending:false});
+ const html=f.render();assert.doesNotMatch(html,/See more/);assert.match(html,/COMPLETE LAST FACT/);assert.equal(f.queries.get('branch-result-bundle').enabled,true);
+ const chat=renderToStaticMarkup(React.createElement(ChatMessageBody,{text:content}));assert.match(chat,/See more/);assert.doesNotMatch(chat,/COMPLETE LAST FACT/);
 });
 
 test('opening diagnostics preserves raw Script evidence, receipts, resolved decisions and existing full evidence route',()=>{

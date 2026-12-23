@@ -1157,22 +1157,69 @@ test('working-folder mutation refusal retains context and retries the same commi
 });
 
 test('restart during a working-folder handoff can keep the verified original folder without replay',{timeout:90000},async t=>{
- let store,native;
+ let store,native,authCache;
+ const { EngineAuthStatusCache } = await import('../../apps/server/dist/engine-auth-cache.js');
+ const snapshot=EngineAuthStatusCache.prototype.snapshot;
+ t.mock.method(EngineAuthStatusCache.prototype,'snapshot',function(id){
+  if(id==='codex')authCache=this;
+  return snapshot.call(this,id);
+ });
+ let auth={authenticated:true,billingMode:'subscription',source:'cli_status'};
  await withFixture(t,async f=>{
   const chat=await f.createChat('Interrupted folder Save'),agent=await f.createIdleAgent(chat,'Worker');await prepareFolderGit(f,store,chat);
+  f.ok(await f.api('POST','/api/engines/codex/recheck'));
   await f.send(agent.id,'Preserve the original working context.');await until(async()=>(await native.requests()).some(x=>x.method==='turn/start'),'initial turn');await native.sendWorkResult('Prior native context retained.');await until(()=>store.readEvents(agent.id).some(x=>x.event.type==='tool_result'&&x.event.output==='Prior native context retained.'),'prior native work before reply');await native.sendTool('ponderosa_message',{text:'Prior research is recorded.'});await f.settled(agent.id);
+  const accepted=store.resumeSessionState(agent.id);
+  const sourceInput=store.acceptedProviderSessionInput(agent.id,true);
+  assert.equal(sourceInput.sourceManifest.normalRuntimeContract.observedBillingMode,'subscription');
   const before=store.getAgent(agent.id),saved=f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{workingCopyMode:'separate_git'}));
   await until(async()=>(await native.requests()).filter(x=>x.method==='turn/start').length===2,'handoff submitted');
   await f.reopen();
   const held=await until(async()=>{const x=await folderStatus(f,agent.id);return x.workingCopyChange?.phase==='held'?x:undefined;},'interrupted Save retained',20000);
   assert.equal(held.workingCopy.id,before.workingCopy.id);assert.equal(held.workingCopyChange.rolloverId,saved.workingCopyChange.rolloverId);
   assert.equal(held.workingCopyChange.canKeepCurrent,true,'the original folder is still verified');
-  const kept=f.ok(await f.api('POST',`/api/agents/${agent.id}/working-folder-change/${saved.workingCopyChange.rolloverId}/keep`,{}));
+  const keep=()=>f.api('POST',`/api/agents/${agent.id}/working-folder-change/${saved.workingCopyChange.rolloverId}/keep`,{});
+  for (const observed of [
+    {authenticated:false,status:'unknown',source:'cli_status'},
+    {authenticated:true,billingMode:'api',source:'cli_status'},
+  ]) {
+    auth=observed;
+    await f.api('POST','/api/engines/codex/recheck');
+    const refused=await keep();
+    assert.equal(refused.status,409);
+    assert.match(refused.body.error,/Retained native authentication.*recheck native sign-in/);
+    assert.equal((await folderStatus(f,agent.id)).workingCopyChange.phase,'held');
+    assert.deepEqual(store.resumeSessionState(agent.id),accepted);
+    assert.equal((await native.requests()).filter(x=>x.method==='turn/start').length,2);
+  }
+  auth={authenticated:true,billingMode:'subscription',source:'cli_status'};
+  f.ok(await f.api('POST','/api/engines/codex/recheck'));
+  // Expire only the current observation. The accepted packet and saved folder do not change.
+  const entry=authCache.entries.get('codex');
+  assert.ok(entry?.value?.authenticated);
+  entry.expiresAt=Date.now()-1;
+  const stale=await keep();
+  assert.equal(stale.status,409);
+  assert.match(stale.body.error,/Retained native authentication.*recheck native sign-in/);
+  f.ok(await f.api('POST','/api/engines/codex/recheck'));
+  const policies=new CapabilityPolicyStore(store.sqlite);
+  policies.put({scopeKind:'agent',scopeId:agent.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.browserRead]});
+  const restricted=await keep();
+  assert.equal(restricted.status,409);
+  assert.match(restricted.body.error,/Settings or access changed/);
+  assert.equal((await folderStatus(f,agent.id)).workingCopyChange.phase,'held');
+  assert.deepEqual(store.resumeSessionState(agent.id),accepted);
+  assert.equal((await native.requests()).filter(x=>x.method==='turn/start').length,2);
+  policies.put({scopeKind:'agent',scopeId:agent.id,expectedRevision:1,restrictedCapabilityIds:[]});
+  const kept=f.ok(await keep());
   assert.equal(kept.workingCopyChange.phase,'kept_current');
   assert.equal(kept.workingCopy.id,before.workingCopy.id);
+  assert.deepEqual(store.resumeSessionState(agent.id),accepted);
+  assert.deepEqual(store.acceptedProviderSessionInput(agent.id,true),sourceInput);
+  assert.deepEqual(f.ok(await keep()).workingCopyChange,kept.workingCopyChange);
   assert.equal((await native.requests()).filter(x=>x.method==='turn/start').length,2,'the old handoff is not replayed by recovery');
   assert.equal(store.sqlite.prepare("SELECT count(*) n FROM agent_activations WHERE agent_id=? AND kind='context_rollover_handoff'").get(agent.id).n,1);
- },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+ },{providerAuthStatus:async()=>auth,storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
 });
 
 
@@ -1646,7 +1693,8 @@ for (const persistent of [false, true]) {
     assert.deepEqual(store.resumeSessionState(agent.id),accepted);
     assert.equal((await turns()).length,1,'no provider turn after any of the three refusals');
     const notices=async()=>f.ok(await f.api('GET','/api/notifications')).items.filter(
-     item=>item.agentId===agent.id&&item.body?.includes('Preparation repeatedly'));
+     item=>item.agentId===agent.id&&item.status==='open'&&item.severity==='info'&&
+      item.workContext?.state==='blocked'&&item.workContext.activationIds?.includes(activation.id));
     const [notice]=await until(async()=>(await notices()).length===1&&await notices(),'one visible hold',10000);
     await f.reopen();
     assert.deepEqual(holds(),[hold]);

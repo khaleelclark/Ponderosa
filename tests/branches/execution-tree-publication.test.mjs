@@ -35,7 +35,16 @@ async function fixture(t,unknown=false){
  const close=async()=>{app.prepareForShutdown();await app.close();store.close();};t.after(async()=>{await close();rmSync(directory,{recursive:true,force:true});});
  const api=async(method,url,payload)=>{const response=await app.inject({method,url,...(payload!==undefined?{payload}:{})});assert.equal(response.statusCode,200,response.body);return response.json();};
  const exportTree=async id=>{
-  const pkg=await api('GET',`/api/branches/${id}/package?mode=full&includeValues=true`);
+  const url=`/api/branches/${id}/package?mode=full&includeValues=true`;
+  let response=await app.inject({method:'GET',url});
+  if(activeState===sourceState&&unknown&&response.statusCode===400){
+   assert.deepEqual(response.json(),{error:'Definition dependency source changed during export; review again'});
+   t.diagnostic('Changed source snapshot rejected; requesting one fresh export after the source settles');
+   await source.unitSaver.drain();
+   response=await app.inject({method:'GET',url});
+  }
+  assert.equal(response.statusCode,200,response.body);
+  const pkg=response.json();
   if(activeState===sourceState){
    assert.equal(id,root.id);
    // Source lease recovery must never compete with imported held owners in claim scans.

@@ -659,6 +659,7 @@ context.contextRecoveryMaintenance.recovering=agentId=>{
 };
 
 // The scheduler owns lifecycle maintenance; a browser never starts or polls it.
+const coldRecoveryAuthChecks = new Set<string>();
 context.contextRecoveryMaintenance.reconcile=async()=>{
   if(isClosed())return;
   let candidates:{agent_id:string}[];
@@ -700,7 +701,19 @@ context.contextRecoveryMaintenance.reconcile=async()=>{
     }
     if(!pendingInput&&!progress?.automaticMaintenance&&!progress?.reconstructionRolloverId&&providerProcessAuthority.count({agentId})===0)continue;
     if(!pendingInput&&!progress?.nativeInvoked)continue;
-    if(recoveryContext.blocker?.(agentId)||workspace.listDecisions({projectId:agent.projectId,agentId,status:"pending"}).length)continue;
+    if(workspace.listDecisions({projectId:agent.projectId,agentId,status:"pending"}).length)continue;
+    let blocker=recoveryContext.blocker?.(agentId);
+    const engine=engines.get(agent.activeEngine);
+    if(blocker?.kind==='authentication' && engine?.authStatus &&
+      (progress?.nativeInvoked || progress?.reconstructionRolloverId || progress?.phase==='context_accepted') &&
+      !engineAuthStatuses.snapshot(agent.activeEngine).observedAt && !coldRecoveryAuthChecks.has(agent.activeEngine)) {
+      // Restart drops the in-memory auth observation. Let existing durable work
+      // obtain one current observation without repeatedly probing a genuine hold.
+      coldRecoveryAuthChecks.add(agent.activeEngine);
+      await engineAuthStatuses.read(agent.activeEngine,engine.authStatus);
+      blocker=recoveryContext.blocker?.(agentId);
+    }
+    if(blocker)continue;
     const canCompact=pendingInput && canStartStoppedMaintenance && recovery.sourceRunId===stopped?.executionId &&
       recovery.id===coordinationV3.contextRecovery.byKey(agentId,`maintenance:${recovery.sourceRunId}:${recovery.sourceFence}`)?.id &&
       (!progress || ['reserved','drained'].includes(progress.phase)) && (progress?.maintenanceAttempts??0)<3;

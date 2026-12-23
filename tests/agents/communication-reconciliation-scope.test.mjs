@@ -134,3 +134,60 @@ test('runtime and authored communication IDs both authorize only their project r
     eventId: 'both', surface: 'direct_agent_audit', projectionKey: direct.id,
   }), false);
 }));
+
+test('paged reconciliation preserves SQLite BINARY order for retained runtime conflicts and Request references', async () => withStore(async ({store, hostPath}) => {
+  const project = store.createProject({label: 'Diagnostic ordering', hostPath, defaultEngine: 'codex'});
+  const chat = store.createConversation(project.id, {title: 'Retained messages'});
+  const agent = store.createAgent(project.id, {title: 'Recipient', engine: 'codex', conversationId: chat.id});
+  const runtime = new CoordinationV3Store(store.sqlite);
+  const earlier = '2026-01-01T00:00:00.000Z';
+  const later = '2026-01-01T01:00:00.000Z';
+  const addRequest = store.sqlite.prepare(`
+    INSERT INTO coordination_requests
+      (id, project_id, recipient_agent_id, communication_event_id, payload_json, state, lifetime_kind, created_at, updated_at)
+    VALUES (?, ?, ?, ?, '{}', 'completed', 'indefinite', ?, ?)
+  `);
+  function putRequest(id, reference) {
+    addRequest.run(id, project.id, agent.id, reference, earlier, earlier);
+  }
+  function putConflict(id, eventId, now) {
+    const event = {
+      schemaVersion: 2, eventId, projectId: project.id, conversationId: chat.id,
+      sender: {kind: 'user', userId: 'local-operator'}, intent: 'broadcast',
+      audience: {kind: 'organization', organizationId: project.id},
+      text: 'Canonical message', createdAt: earlier,
+    };
+    store.appendCommunicationEvent(event);
+    assert.ok(store.appendConversationMessage(chat.id, {text: event.text, role: 'user'}, undefined, 'main', undefined, undefined, eventId));
+    runtime.recordRuntimeCommunication({
+      id, projectId: project.id, sender: event.sender, intent: event.intent, audience: event.audience,
+      payload: {communication: {...event, text: 'Conflicting runtime receipt'}}, now,
+    });
+    putRequest(`request-${id}`, `absent-${id}`);
+  }
+
+  const asciiIds = Array.from({length: 130}, (_, index) => `retained-${String(index).padStart(3, '0')}`);
+  // 63 earlier ASCII rows put the two Unicode IDs on opposite sides of a
+  // runtime page boundary. Later timestamps include the first ASCII IDs.
+  asciiIds.toReversed().forEach((id, index) => putConflict(id, id, index < 63 ? earlier : later));
+  putRequest('empty-reference', '');
+  putRequest('null-reference', null);
+  putRequest('duplicate-reference', `absent-${asciiIds[0]}`);
+
+  async function assertReports(conflictEventIds, requestIds) {
+    const synchronous = store.reconcileCommunicationEvents(project.id);
+    const cooperative = await store.reconcileCommunicationEventsCooperatively(project.id, () => true);
+    assert.deepEqual(cooperative, synchronous, 'both report paths preserve the same diagnostics');
+    assert.equal(synchronous.ok, false);
+    assert.deepEqual(synchronous.runtimePayloadConflicts.map(conflict => conflict.eventId), conflictEventIds);
+    assert.deepEqual(synchronous.orphanRequestCommunicationEventIds, ['', ...requestIds.map(id => `absent-${id}`)]);
+  }
+  await assertReports(asciiIds, asciiIds);
+
+  const bmpId = '\uE000';
+  const supplementaryId = '\u{10000}';
+  // Insert in reverse byte order and use authored IDs that sort differently.
+  putConflict(supplementaryId, 'unicode-a', earlier);
+  putConflict(bmpId, 'unicode-z', earlier);
+  await assertReports([...asciiIds, 'unicode-z', 'unicode-a'], [...asciiIds, bmpId, supplementaryId]);
+}));

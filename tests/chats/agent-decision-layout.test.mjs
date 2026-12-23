@@ -63,9 +63,9 @@ function requestFixture(t,{expanded=true,readOnly=false,retryAvailable=true,stat
  mui.Button=p=>{buttons.push(p);return React.createElement('button',{disabled:p.disabled},p.children);};
  mui.Dialog=p=>{dialogs.push(p);return p.open?React.createElement('section',null,p.children):null;};
  const shared={};mui.Box=p=>{if(p.onClick)clickOwners.push(p);return primitive(p);};
- vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../../apps/web/src/components/ConfirmationDialogs.tsx',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX}}).outputText,{exports:shared,require:name=>name==='@mui/material'?mui:require(name)});
+ vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../../apps/web/src/components/ConfirmationDialogs.tsx',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX}}).outputText,{exports:shared,require:name=>name==='@mui/material'?mui:name==='./branches/WorkflowInspectorPage'?{WorkflowInspectorPage:()=>null}:require(name)});
  const exports={},keys={agentWork:{all:['agent-work'],detail:(...args)=>['agent-work',...args]},notifications:{all:['notifications']}};
- vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../../apps/web/src/components/RequestLifecycleCard.tsx',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX}}).outputText,{exports,Error,require:name=>({react,'../clientId':{createClientId:()=> 'held-attempt-id'},'../api/types':{ApiRequestError},'@mui/material':mui,'@tanstack/react-query':{useQuery:options=>{queries.push(options);return{data:{requestLifecycle:lifecycle}};},useQueryClient:()=>client,useMutation:options=>{if(!observer){observer=new MutationObserver(client,options);unsubscribe=observer.subscribe(()=>{});}else observer.setOptions(options);return {...observer.getCurrentResult(),mutateAsync:observer.mutate.bind(observer)};}},'../api':{api:{retryCoordinationRequest:(...args)=>{calls.push(args);return retryCommand(...args);}}},'../queryKeys':{queryKeys:keys},'./WorkspaceReadOnlyContext':{useWorkspaceReadOnly:()=>readOnly},'./chat/useTextReplyProjection':{useRequestReplyProjection:updates=>({rows:updates.map(update=>({key:update.id,update,provisional:false})),feedback:[]}),ReplyReadFeedback:()=>null},'./ConfirmationDialogs':shared}[name]??require(name))});
+ vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../../apps/web/src/components/RequestLifecycleCard.tsx',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX}}).outputText,{exports,Error,require:name=>({react,'../clientId':{createClientId:()=> 'held-attempt-id'},'../api/types':{ApiRequestError},'@mui/material':mui,'@tanstack/react-query':{useQuery:options=>{queries.push(options);return{data:{requestLifecycle:lifecycle}};},useQueryClient:()=>client,useMutation:options=>{if(!observer){observer=new MutationObserver(client,options);unsubscribe=observer.subscribe(()=>{});}else observer.setOptions(options);return {...observer.getCurrentResult(),mutateAsync:observer.mutate.bind(observer)};}},'../api':{api:{retryCoordinationRequest:(...args)=>{calls.push(args);return retryCommand(...args);}}},'../queryKeys':{queryKeys:keys},'./WorkspaceReadOnlyContext':{useWorkspaceReadOnly:()=>readOnly},'./chat/useTextReplyProjection':{useRequestReplyProjection:updates=>({rows:updates.map(update=>({key:update.id,update,provisional:false})),feedback:[]}),ReplyReadFeedback:()=>null},'./ConfirmationDialogs':shared,'./chat/ChatAttachments':{ChatAttachments:()=>null}}[name]??require(name))});
  client.invalidateQueries=async({queryKey})=>{invalidations.push([...queryKey]);};
  const render=()=>{index=0;buttons.length=0;dialogs.length=0;clickOwners.length=0;const tree=exports.RequestLifecycleCard({projectId:'project-a',conversationId:'chat-a',requestId:'request-a',state,recipientAgentId:'worker',requesterAgentId:'manager',updatedAt:'2026-10-23T00:00:00Z',defaultExpanded:expanded,agentTitle:id=>id??'You'});return renderToStaticMarkup(tree);};
  const button=label=>buttons.find(p=>p.children===label);
@@ -97,8 +97,20 @@ test('failed Retry retains the same command identity and error; changed canonica
 });
 
 
-for(const result of [undefined,{requestIds:[]},{requestIds:['next'],retryOfRequestId:'foreign'}])test('unconfirmed Retry success retains confirmation and stable identity',async t=>{
- const f=requestFixture(t,{retryCommand:async()=>result});f.render();f.button('Retry Assignment…').onClick({stopPropagation(){}});f.render();await assert.rejects(f.button('Retry Assignment').onClick(),/Could not confirm/);f.render();assert.equal(f.dialogs[0].open,true);assert.equal(f.invalidations.length,0);assert.ok(f.button('Retry Assignment…'));
+for(const result of [undefined,{requestIds:[],retryOfRequestId:'request-a'},{requestIds:['next'],retryOfRequestId:'foreign'}])test('unconfirmed Retry success retains confirmation and stable identity',async t=>{
+ const f=requestFixture(t,{retryCommand:async()=>result});
+ f.render();f.button('Retry Assignment…').onClick({stopPropagation(){}});f.render();
+ for(let attempt=0;attempt<2;attempt++){
+  await assert.rejects(f.button('Retry Assignment').onClick(),/Could not confirm/);
+  f.render();
+  assert.equal(f.dialogs[0].open,true);
+  assert.equal(f.invalidations.length,0);
+  assert.ok(f.button('Retry Assignment…'));
+ }
+ assert.deepEqual(f.calls.map(([requestId,{idempotencyKey}])=>[requestId,idempotencyKey]),[
+  ['request-a','operator-retry:request-a'],
+  ['request-a','operator-retry:request-a'],
+ ]);
 });
 test('definite Retry rejection preserves the actionable server explanation',async t=>{
  const f=requestFixture(t,{retryCommand:async()=>{throw new ApiRequestError(409,'Request participants are no longer available');}});f.render();f.button('Retry Assignment…').onClick({stopPropagation(){}});f.render();await assert.rejects(f.button('Retry Assignment').onClick(),/participants/);assert.doesNotMatch(f.render(),/Could not confirm/);
@@ -185,7 +197,7 @@ test('Work shows recorded Chat renames and system titles while keeping generic l
   {id:2,projectId:'p',conversationId:'chat',createdAt:'2026-11-07T00:00:02Z',titleChange:{previousTitle:'New Chat',title:'Automatic orchard title',actor:{kind:'system'},origin:'automatic_title'}},
   {id:1,projectId:'p',conversationId:'chat',createdAt:'2026-11-07T00:00:01Z',titleChange:{previousTitle:'Original orchard',title:'Reviewed orchard',actor:{kind:'operator_api'},origin:'operator_request',requestId:'actual-recorded-request'}},
  ]}};
- const imports={'./messageMarkdown':MessageMarkdown,react:React,'@tanstack/react-query':{useQuery:()=>({data,isLoading:false,isFetching:false,isError:false,refetch:noop})},'../api':{api:{}},'../queryKeys':{queryKeys:{agentWork:{list:()=>['work']}}},'../clipboard':{copyText:noop},'./MutationNotifications':{useMutationNotification:()=>noop},'./PrimaryHeaderActions':{PrimaryHeaderActionsOutlet:({children})=>React.createElement('div',null,children)},'./RequestLifecycleCard':{RequestLifecycleCard:()=>null},'./chat/scroll':{isChatNearBottom:()=>true,scrollChatToBottom:noop,ScrollToLatestButton:()=>null}};
+ const imports={'./messageMarkdown':MessageMarkdown,react:React,'@tanstack/react-query':{useQuery:()=>({data,isLoading:false,isFetching:false,isError:false,refetch:noop})},'../api':{api:{}},'../queryKeys':{queryKeys:{agentWork:{list:()=>['work']}}},'../clipboard':{copyText:noop},'./MutationNotifications':{useMutationNotification:()=>noop},'./PrimaryHeaderActions':{PrimaryHeaderActionsOutlet:({children})=>React.createElement('div',null,children)},'./RequestLifecycleCard':{RequestLifecycleCard:()=>null},'./WorkspaceReadOnlyContext':{useWorkspaceReadOnly:()=>false},'./chat/scroll':{isChatNearBottom:()=>true,scrollChatToBottom:noop,ScrollToLatestButton:()=>null}};
  vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../../apps/web/src/components/AgentWorkInspector.tsx',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX}}).outputText,{exports,require:name=>imports[name]??require(name)});
  const html=renderToStaticMarkup(React.createElement(exports.AgentWorkInspector,{open:true,projectId:'p',conversationId:'chat',onClose:noop}));
  assert.match(html,/Chat Changes/u);assert.equal((html.match(/>Chat renamed</gu)??[]).length,2);assert.match(html,/Chat settings changed/u);

@@ -411,6 +411,21 @@ export async function prepareAgentRun(
       !independentProviderSwitchInput(store,agent,incompatibleHandoff.activation_id))) {
     throw new PromptContractAdmissionChanged("The saved reconciliation message no longer matches this Run.");
   }
+  // An unresolved correction remains reviewable in the transcript. Omit its exact
+  // Communication from the automatic seed when admitting independent new work.
+  const uncertainSteeringCommunications = new Set(providerSwitch?.unknownSteer
+    ? (store.sqlite.prepare(`SELECT json_extract(a.payload_json,'$.communication.eventId') AS id
+        FROM scheduler_prompt_injections injection
+        JOIN json_each(injection.activation_ids_json) member
+        JOIN agent_activations a ON a.id=member.value
+        WHERE injection.run_id=? AND injection.kind='steer' AND injection.state='outcome_unknown'
+          AND a.agent_id=? AND a.project_id=? AND a.scope_key=?
+          AND json_type(a.payload_json,'$.communication.eventId')='text'`)
+      .all(providerSwitch.sourceRunId,agent.id,project.id,providerSwitch.scopeKey) as Array<{ id: string }>)
+      .map(row => row.id)
+    : []);
+  const automaticHistoryAllowed = (message: { communicationEventId?: string }) =>
+    !message.communicationEventId || !uncertainSteeringCommunications.has(message.communicationEventId);
   const historicalRunIds = [...new Set([
     ...(providerSwitch ? [providerSwitch.sourceRunId] : []),
     ...(switchScope ? coordinationV3.interruptedProviderSwitchSourceIds(agent.id,project.id,switchScope) : []),
@@ -800,21 +815,9 @@ export async function prepareAgentRun(
   if (rolloverRecovery && !rolloverRecoveryHandoff) {
     throw new Error("authorized context rollover recovery handoff is unavailable");
   }
-  // A generic handoff may contain the uncertain old provider's own account of
-  // its work. The reviewed continuation instead reconstructs canonical context.
-  const candidateHandoff = reviewedSteeringRun || providerSwitch || workflowRefresh || incompatibleHandoff || memoryRefresh || freshSpecialist ? undefined : store.pendingContinuationHandoff(agent.id, schedulerRunScopeKey);
-  const handoffAfterMemoryRetirement = candidateHandoff && (!historyFloor || store.sqlite.prepare(`
-    SELECT 1 FROM scheduler_runs later WHERE later.id=? AND later.agent_id=? AND later.project_id=?
-      AND NOT EXISTS (SELECT 1 FROM scheduler_runs previous JOIN memory_exposure_runs memory ON memory.run_id=previous.id
-        WHERE previous.agent_id=later.agent_id AND previous.project_id=later.project_id
-         AND previous.fencing_token>=later.fencing_token AND memory.assistant_retirement_json IS NOT NULL)
-  `).get(candidateHandoff.executionId,agent.id,project.id));
-  const genericHandoff = candidateHandoff && handoffAfterMemoryRetirement && !historicalRunIds.includes(candidateHandoff.executionId)
-    ? candidateHandoff : undefined;
-  const eligibleContinuationHandoff = rolloverContinuationHandoff
-    ?? rolloverRecoveryHandoff
-    ?? (genericHandoff && !coordinationV3.rolloverOwnsContinuationHandoff(agent.id, genericHandoff.id)
-      ? genericHandoff : undefined);
+  // Only a rollover that owns this exact continuation can supply a handoff.
+  // Unbound historical notes remain available in the audit trail.
+  const eligibleContinuationHandoff = rolloverContinuationHandoff ?? rolloverRecoveryHandoff;
   // Effort and speed can change within a verified native session for the same model.
   let retainedVerifiedContext = false;
   const canRetainRuntimeSettings = () => {
@@ -858,7 +861,7 @@ export async function prepareAgentRun(
       if (providerSwitch.providerSessionId !== resumeSessionState?.sessionId)
         throw new PromptContractAdmissionChanged("The interrupted provider generation changed. The instruction remains saved.");
       const origin = store.providerSessionOriginRunId(agent.id, providerSwitch.providerSessionId);
-      retainedVerifiedContext = Boolean(nativeAdapter && origin && !requestContextRollover &&
+      retainedVerifiedContext = Boolean(nativeAdapter && !providerSwitch.unknownSteer && origin && !requestContextRollover &&
         !memory?.legacyPossibleGlobalRevocation(agent.id, agent.conversationId, origin) &&
         (resumeSessionState.toolContractHash === effectiveRuntimeSessionContractHash || canRetainRuntimeSettings()));
     }
@@ -1141,8 +1144,9 @@ export async function prepareAgentRun(
         sourceContentSha256: message.contentSha256,
       }))
     : pauseRecovery || freshSpecialist ? [] : [...mergedPrivateHistory.newest].reverse();
+  const automaticHistoryInputs = historyInputs.filter(automaticHistoryAllowed);
   const fullHistory: SeedHistoryCandidate[] = await Promise.all(
-    historyInputs.map(async (message) => {
+    automaticHistoryInputs.map(async (message) => {
       const sourceCommunication = message.communicationEventId
         ? store.getCommunicationEvent(project.id, message.communicationEventId)
         : undefined;
@@ -1318,12 +1322,12 @@ export async function prepareAgentRun(
   const pendingRoomMessages = incremental
     ? roomDeltaPage!.items
     : withoutSeedHistoryDuplicates([...(roomSeedPage?.items ?? [])].reverse(), currentPrivateSourceIds);
-  let roomMessages = (replacementCandidateRollover || pauseRecovery) ? [] : pendingRoomMessages.filter(afterHistoryFloor);
+  let roomMessages = (replacementCandidateRollover || pauseRecovery) ? [] : pendingRoomMessages.filter(afterHistoryFloor).filter(automaticHistoryAllowed);
   const pendingFreshRoomMessages = withoutSeedHistoryDuplicates(
     [...(freshRoomSeedPage?.items ?? [])].reverse(),
     seedHistoryCommunicationEventIds,
   );
-  let freshRoomMessages = (replacementCandidateRollover || pauseRecovery) ? [] : pendingFreshRoomMessages.filter(afterHistoryFloor);
+  let freshRoomMessages = (replacementCandidateRollover || pauseRecovery) ? [] : pendingFreshRoomMessages.filter(afterHistoryFloor).filter(automaticHistoryAllowed);
   const roomCanonicalTipId = roomDeltaPage?.latestMessageId
     ?? (sharedCommunication && sourceMasterMessage ? sourceMasterMessage.id : roomSeedPage?.items[0]?.id);
   const broadcastCursorScope = resumeSessionId && routingConversationId && sourceChannel !== "main"
@@ -1345,12 +1349,12 @@ export async function prepareAgentRun(
   const pendingBroadcastMessages = broadcastIncremental
     ? broadcastDeltaPage!.items
     : withoutSeedHistoryDuplicates([...(broadcastSeedPage?.items ?? [])].reverse(), currentPrivateSourceIds);
-  let initialBroadcastContext = (replacementCandidateRollover || pauseRecovery) ? [] : pendingBroadcastMessages.filter(afterHistoryFloor);
+  let initialBroadcastContext = (replacementCandidateRollover || pauseRecovery) ? [] : pendingBroadcastMessages.filter(afterHistoryFloor).filter(automaticHistoryAllowed);
   const pendingFreshBroadcastMessages = withoutSeedHistoryDuplicates(
     [...(freshBroadcastSeedPage?.items ?? [])].reverse(),
     seedHistoryCommunicationEventIds,
   );
-  let freshBroadcastContext = (replacementCandidateRollover || pauseRecovery) ? [] : pendingFreshBroadcastMessages.filter(afterHistoryFloor);
+  let freshBroadcastContext = (replacementCandidateRollover || pauseRecovery) ? [] : pendingFreshBroadcastMessages.filter(afterHistoryFloor).filter(automaticHistoryAllowed);
   const broadcastCanonicalTipId = broadcastDeltaPage?.latestMessageId
     ?? (sharedCommunication && sourceMasterMessage ? sourceMasterMessage.id : broadcastSeedPage?.items[0]?.id);
   const canonicalRetrievalAvailable = availableRuntimeToolNames.includes(PONDEROSA_HISTORY_TOOL.name) && Boolean(historyRetrievalBoundary?.canonicalOrdinal);
@@ -1535,7 +1539,8 @@ export async function prepareAgentRun(
       boundedHistoryOmitted(pendingRoomMessages, roomMessages);
     const broadcast = Boolean(broadcastDeltaPage?.hasMore || broadcastSeedPage?.hasMore) ||
       boundedHistoryOmitted(pendingBroadcastMessages, initialBroadcastContext);
-    const seed = mergedPrivateHistory.hasMore || boundedHistoryOmitted(fullHistory, boundedHistoryCandidates);
+    const seed = mergedPrivateHistory.hasMore || automaticHistoryInputs.length < historyInputs.length ||
+      boundedHistoryOmitted(fullHistory, boundedHistoryCandidates);
     return {
       room, broadcast,
       current: (!resumeSessionId && seed) || room || broadcast,

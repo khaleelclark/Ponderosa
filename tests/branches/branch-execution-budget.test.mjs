@@ -48,10 +48,14 @@ for(const release of ['grant','rollover'])test(`rotating scan starts oldest same
  const queued=Array.from({length:100},(_,i)=>intake(f,b,'queued-'+i));
  const manual=f.branches.accept(b.id,'manual','operator input',now),other=f.deploy('other-'+release),independent=f.branches.accept(other.id,'independent','input',now);
  f.branches.advance(now);
- assert.ok(f.branches.execution(queued[0]).budgetWait);assert.equal(f.branches.execution(queued[99]).budgetWait,undefined);
- const at=release==='grant'?now:'2026-01-02T00:00:00.000Z';if(release==='grant')grant(f,b.id);
- f.branches.advance(at);
+ assert.ok(f.branches.execution(queued[0]).budgetWait);assertAdmissions(f,b,queued,[]);
+ const at=release==='grant'?now:'2026-01-02T00:00:00.000Z';
+ const start=performance.now();
+ if(release==='grant')grant(f,b.id);
+ let ticks=0;
+ while(ticks<2&&!f.branches.execution(queued[0]).admittedAt){f.branches.advance(at);ticks++;}
  assertAdmissions(f,b,queued,[queued[0]],at);
+ t.diagnostic(`Oldest automatic execution admitted after ${ticks} scheduler ticks in ${(performance.now()-start).toFixed(1)} ms`);
  assert.equal(f.branches.executionBudget(b.id,at).used,release==='grant'?2:1);
  assert.ok(f.branches.execution(manual.id).admittedAt);assert.ok(f.branches.execution(independent.id).admittedAt);
  assert.equal(JSON.parse(f.db.prepare('SELECT admission_json FROM branch_executions WHERE id=?').get(manual.id).admission_json).kind,'manual');

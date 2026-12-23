@@ -38,20 +38,22 @@ for (const engine of ['codex','claude']) test(`UI014 ${engine} exact quota survi
     const commandsBefore=f.commands.length;
     const retry=f.ok(await f.api('POST',`/api/projects/${chat.projectId}/message-deliveries/${receipt.activationId}/retry`,{idempotencyKey:'quota-live-explicit-retry'}));
     assert.equal(retry.accepted,true);assert.notEqual(retry.activationId,receipt.activationId);assert.equal(retry.retryMayDuplicate,true);
-    const recovered=await until(()=>store.sqlite.prepare("SELECT * FROM provider_context_recovery_requests WHERE agent_id=? AND source_run_id=? AND state='dismissed'").get(agent.id,failed.id),'automatic context recovery for explicit successor');
-    const progress=JSON.parse(recovered.progress_json);
-    assert.equal(recovered.project_id,chat.projectId);assert.equal(recovered.provider_session_id,failed.provider_session_id);assert.equal(recovered.source_fence,failed.fencing_token);assert.equal(recovered.scope_key,failed.scope_key);assert.equal(recovered.tool_contract_hash,store.getProviderInput(failed.id,true).sourceManifest.normalRuntimeContract.contractHash);
-    assert.equal(progress.phase,'context_accepted');assert.equal(progress.automaticMaintenance,true);assert.equal(progress.nativeInvoked,true);assert.equal(progress.nativeOutcome,'completed');assert.equal(progress.sourceWork,'held_unknown');
-    const measured=store.readEvents(agent.id).find(row=>row.seq===progress.contextUsageEventSequence);
-    assert.ok(measured);assert.equal(measured.event.type,'context_usage');assert.equal(progress.usedTokens,1000);assert.equal(progress.windowTokens,200000);assert.equal(measured.event.usedTokens,progress.usedTokens);assert.equal(measured.event.windowTokens,progress.windowTokens);assert.equal(measured.event.providerSessionId,failed.provider_session_id);
-    assert.deepEqual(measured.event.providerCommand,{name:'compact',executionId:failed.id,fencingToken:failed.fencing_token,invocationId:recovered.id});
-    assert.equal(f.commands.length,commandsBefore+1);assert.equal(f.commands.at(-1).name,'compact');assert.equal(f.commands.at(-1).sessionId,failed.provider_session_id);
-    await until(()=>f.turns.filter(turn=>turn.agentId===agent.id).length===before+1,'user-approved successor starts once after measured recovery');
+    const turns=()=>f.turns.filter(turn=>turn.agentId===agent.id);
+    const acceptedTurn=await until(()=>turns().length===before+1&&turns().at(-1),'user-approved successor starts once');
+    assert.notEqual(acceptedTurn.sessionId,failed.provider_session_id,'The earlier uncertain native session is not reopened');
+    assert.ok(/Preserve this exact limited request/.test(acceptedTurn.input.prompt), 'Provider context contains the expected marker /Preserve this exact limited request/');
+    assert.equal(f.commands.length,commandsBefore,'A fresh successor needs no unverified native maintenance');
     const successor=store.sqlite.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(retry.activationId);assert.ok(successor.payload_json.includes('Preserve this exact limited request'));
     assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(retry.activationId).n,1);
     assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM agent_activations a JOIN scheduler_run_activations r ON r.activation_id=a.id WHERE a.kind='required_reply_recovery' AND json_extract(a.payload_json,'$.requiredReplyRecovery.sourceRunId')=?`).get(failed.id).n,0,'context repair never replays uncertain original work');
     assert.ok((await read()).providerFailureMessages.length,'Keep the notice until recovery succeeds');
     const session=f.sessions.get(agent.id);
+    const admitted=await until(()=>store.sqlite.prepare(`SELECT r.* FROM scheduler_runs r
+      JOIN scheduler_run_activations a ON a.run_id=r.id
+      WHERE a.activation_id=? AND r.prompt_injection_state='injected'`).get(retry.activationId),'verified successor input');
+    const receiptInput=store.getProviderInput(admitted.id,true);
+    assert.equal(admitted.provider_session_id,acceptedTurn.sessionId);
+    assert.ok(/Preserve this exact limited request/.test(receiptInput.exactPrompt), 'Provider context contains the expected marker /Preserve this exact limited request/');
     const reply=await f.tool(session,'ponderosa_message',{text:'Recovered exact quota work'});assert.equal(reply.status,200);session.finish();
     await until(async()=>!(await read()).providerFailureMessages.length,'successful recovery clears active notice');
     assert.equal(f.turns.filter(turn=>turn.agentId===agent.id).length,before+1);
@@ -59,7 +61,7 @@ for (const engine of ['codex','claude']) test(`UI014 ${engine} exact quota survi
     assert.deepEqual(f.ok(await f.api('GET',`/api/runs/${failed.id}/provider-input?exact=1`)),failedInput);
     assert.deepEqual(store.sqlite.prepare('SELECT state,payload_json FROM agent_activations WHERE id=?').get(receipt.activationId),source);
     const retried=f.ok(await f.api('POST',`/api/projects/${chat.projectId}/message-deliveries/${receipt.activationId}/retry`,{idempotencyKey:'quota-live-explicit-retry'}));assert.equal(retried.replayed,true);assert.equal(retried.activationId,retry.activationId);
-    assert.equal(f.turns.filter(turn=>turn.agentId===agent.id).length,before+1);assert.equal(f.commands.length,commandsBefore+1);
+    assert.equal(f.turns.filter(turn=>turn.agentId===agent.id).length,before+1);assert.equal(f.commands.length,commandsBefore);
   },{diagnosticProvider:true,storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
     providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},
     providerCommandResult:({sessionId})=>({outcome:'completed',contextUsage:{usedTokens:1000,windowTokens:200000,providerSessionGeneration:sessionId}})});

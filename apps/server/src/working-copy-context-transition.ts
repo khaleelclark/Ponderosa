@@ -187,10 +187,17 @@ export async function keepCurrentWorkingCopy(ctx:Context,agent:AgentDto,id:strin
  if(!ctx.coordinationV3.canKeepWorkingCopyTransition(id))throw Error('The exact original folder or transition is no longer available.');
  const packet=ctx.store.getProviderInput(current.rollover.sourceRunId,true),contract=packet?.sourceManifest.schemaVersion===3?packet.sourceManifest.normalRuntimeContract:undefined;
  if(!contract)throw Error('The saved context contract is unavailable; the working folder remains held.');
- assertRetainedNativeAuthentication(contract,ctx.engineAuthStatuses.snapshot(agent.activeEngine));
  const memory=ctx.memory,change=current.change;
+ const assertCurrent=()=>{
+  const owner=ctx.store.getAgent(agent.id);
+  if(!owner||settingsHash(ctx,owner)!==change.settingsHash||!ctx.coordinationV3.canKeepWorkingCopyTransition(id))
+   throw Error('Settings or access changed since the working-folder handoff. Context remains held.');
+  assertRetainedNativeAuthentication(contract,ctx.engineAuthStatuses.snapshot(owner.activeEngine));
+ };
+ assertCurrent();
  if(memory&&(!change.authorizationSignatureHash||!change.authorizationOriginRunId||!await memory.validateTransitionReads(agent.id,agent.conversationId,change.authorizationOriginRunId,current.rollover.sourceRunId,current.rollover.sourceRunId,change.authorizationSignatureHash)))
   throw Error('Earlier memory access changed or cannot be verified; context remains held.');
+ assertCurrent();
  ctx.coordinationV3.keepWorkingCopyTransition(id);
  return workingCopyChangeStatus(ctx,agent.id);
 }

@@ -22,13 +22,20 @@ export function WorkflowInspector({open,pane,mobile=false,focusOwner,fallbackFoc
  const resize=(next:number)=>{const clamped=limitWidth(next,max);setPreferred(clamped);try{localStorage.setItem(widthKey,String(clamped))}catch{/* The current view still retains its width. */}};
  useLayoutEffect(()=>{
   const node=root.current;if(!node)return;
-  const observer=new ResizeObserver(([entry])=>{if(entry)setWorkspaceWidth(Math.floor(entry.contentRect.width))});
+  let frame:number|undefined;
+  const observer=new ResizeObserver(([entry])=>{
+   if(!entry)return;
+   const width=Math.floor(entry.contentRect.width);
+   if(frame!==undefined)cancelAnimationFrame(frame);
+   // Docking changes the observed layout. Publish its width outside delivery.
+   frame=requestAnimationFrame(()=>{frame=undefined;setWorkspaceWidth(width)});
+  });
   const track=(event:FocusEvent)=>{
    restoredFocus.current=undefined;
    if(!wasOpen.current&&event.target instanceof HTMLElement&&!panel.current?.contains(event.target))previous.current=event.target;
   };
   document.addEventListener('focusin',track);
-  observer.observe(node);return()=>{observer.disconnect();document.removeEventListener('focusin',track)};
+  observer.observe(node);return()=>{observer.disconnect();if(frame!==undefined)cancelAnimationFrame(frame);document.removeEventListener('focusin',track)};
 
  },[restoredFocus]);
  useLayoutEffect(()=>{

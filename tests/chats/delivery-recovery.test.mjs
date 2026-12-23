@@ -373,6 +373,7 @@ test('ordinary outgoing Chat identity works without Web Crypto and matches serve
   h.react.useCallback = fn => fn;
   const module = load('components/chat/OutgoingMessage.tsx', {
     './ChatAttachments': { ChatAttachments: widget('Attachments') },
+    '../MessageDeliveryStatus': { MessageDeliveryStatus: widget('Delivery status') },
     '../CopyMessageButton':{CopyMessageButton:widget('Copy')},
     './capturedDraftSubmissions':{reconcileAcceptedCapture:async()=>true},
     '@tanstack/react-query': { useQuery: () => ({}),useQueryClient:()=>({}) },
