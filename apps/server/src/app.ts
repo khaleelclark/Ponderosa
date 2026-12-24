@@ -1,3 +1,4 @@
+import { unfinishedAssistantMemoryRetirement } from "./assistant-memory-retirement.js";
 import { createAssistantMessageIntake } from "./assistant-message-intake.js";
 import { BrowserSessionError } from "./browser-security.js";
 import { registerGuardedFormRoute } from "./guarded-browser-form.js";
@@ -26,7 +27,7 @@ import {BranchResourceService} from "./branch-resource-service.js";
 import {BranchInstallationService} from "./branch-installation-service.js";
 import {BranchStore} from "@ponderosa/agents";
 import { CAPABILITY_IDS, chatBrowserOwnerId, browserOwnerId } from "@ponderosa/core";
-import { AgentStore, AssistantTaskStore, CapabilityPolicyStore, CoordinationV3Store, ProjectDeletionInProgressError, WorkspaceStore, type LogEvent } from "@ponderosa/agents";
+import { AgentStore, AssistantTaskStore, chatArchiveBlocksChat, CapabilityPolicyStore, CoordinationV3Store, ProjectDeletionInProgressError, WorkspaceStore, type LogEvent } from "@ponderosa/agents";
 import { windowsJobObjectsSupported } from "@ponderosa/native-host";
 import type {
   BrowserBrokerHoldDto,
@@ -1141,7 +1142,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let reconcileNativeAssistantDeadlines = (_force = false) => 0;
   let assistantMessageIntake: ReturnType<typeof createAssistantMessageIntake> | undefined;
   const coordinationV3Scheduler = createCoordinationScheduler(app, {
-    beginAssistantIntake: signal => assistantMessageIntake?.begin(signal),
+    beginAssistantIntake: (signal, activationId) => assistantMessageIntake?.begin(signal, activationId),
     releaseAssistantIntakeReservations: () => assistantMessageIntake?.releaseFinishedReservations(),
     reconcileAssistantDeadlines: () => { reconcileNativeAssistantDeadlines(); },
     checkAdmission: verifyBrowserBrokerLease && (() => checkBrowserAdmission(Boolean(brokerHold && !brokerHold.recoveredAt))),
@@ -1927,7 +1928,10 @@ app.server.on("upgrade", linkPreviewUpgrade);
       !assistantCheckPolicies.resolveForAgent(owner.agentId).restrictedCapabilityIds.some(
         id => id === CAPABILITY_IDS.workspaceRead || id === CAPABILITY_IDS.managedAgentCreate),
     hasBlockingDecision: (owner, runId) => workspace.listDecisions({...owner,status:"pending"})
-      .some(decision => decision.blocking && decision.coordinationRunId === runId),
+      .some(decision => decision.blocking && (!runId || decision.coordinationRunId === runId)),
+    permitsIdleIntake: owner => coordinationV3Scheduler.isLeasingRuns() &&
+      !contextRecoveryRunning(owner.agentId) && !chatArchiveBlocksChat(store.sqlite, owner.conversationId) &&
+      !unfinishedAssistantMemoryRetirement(store, owner.agentId, owner.projectId),
     interpret: async (engineId, input) => {
       if (!assignmentProviderAvailable(engineId) || (await resourceAdmission.observe()).state === "held" ||
           closed || !coordinationV3Scheduler.isLeasingRuns()) return;

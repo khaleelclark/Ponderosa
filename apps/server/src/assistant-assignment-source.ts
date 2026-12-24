@@ -26,6 +26,9 @@ export function assistantAssignmentSource(store: Pick<AgentStore, "sqlite" | "ge
   const communication: CommunicationEvent | undefined = store.getCommunicationEvent(agent.projectId, row.eventId);
   if (communication?.conversationId !== agent.conversationId || communication?.sender.kind !== "user" ||
       communication.audience.kind !== "user_agent" || communication.audience.agentId !== agent.managerAgentId) return {authorized:false as const};
-  const {dispatch} = JSON.parse(row.payload) as {dispatch:{engine:string; model?:string; effort?:string; speed?:string}};
-  return {authorized:true as const, communication, runtime: dispatch};
+  type Selection = {engine: string; model?: string; effort?: string; speed?: string};
+  const {dispatch,assistantIdleSelection} = JSON.parse(row.payload) as {dispatch?:Selection; assistantIdleSelection?:Selection};
+  const runtime = assistantIdleSelection ?? dispatch;
+  if (typeof runtime?.engine !== "string") return {authorized:false as const};
+  return {authorized:true as const, communication, runtime};
 }

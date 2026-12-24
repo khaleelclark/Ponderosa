@@ -238,3 +238,191 @@ test('Assistant foreground wins the next safe lease and routine follow-through s
     },
   });
 });
+
+test('an idle Assistant burst delegates two assignments before answering the queued question', mounted ? {timeout:60_000} : fixtureTestOptions, async t => {
+  const texts = ['Calculate the synthetic rail budget.', 'Calculate the synthetic lodging budget.', 'What is six times seven?'];
+  let store;
+  let probes = 0;
+  const workerTurns = new Set();
+  const firstWorkerStarted = Promise.withResolvers();
+  let assistantId;
+  await withFixture(t, async f => {
+    const {app:owner} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    assistantId = owner.agentId;
+    f.ok(await f.api('PUT',`/api/branches/output-apps/${owner.agentId}/schedule`,{
+      expectedVersionId:owner.versionId,expectedSettingsRevision:owner.settingsRevision,automatic:false,everyMs:600000,
+    }));
+    f.ok(await f.api('POST','/api/deployment/drain'));
+    const receipts = [];
+    const path = `${prefix}/agents/${owner.agentId}/messages`;
+    let page, browser;
+    try {
+      if (mounted) {
+        const {chromium} = createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
+        const origin = await f.listen();
+        browser = await chromium.launch({headless:true,executablePath:process.env.PONDEROSA_CHROME_PATH ?? '/usr/bin/google-chrome',args:['--no-sandbox']});
+        const context = await browser.newContext({serviceWorkers:'block'});
+        await context.route('**/*',route=>new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+        page = await context.newPage();
+        page.setDefaultTimeout(8000);
+        await page.goto(origin+'/assistant');
+      }
+      for (const [index,text] of texts.entries()) {
+        let started;
+        let receipt;
+        if (page) {
+          const box = page.getByRole('textbox',{name:'Message',exact:true});
+          const button = page.getByRole('button',{name:'Send Message',exact:true});
+          await box.fill(text);
+          assert.equal(await button.count(),1);
+          const response = page.waitForResponse(item=>new URL(item.url()).pathname===path && item.request().method()==='POST');
+          started = performance.now();
+          await button.click();
+          const accepted = await response;
+          assert.equal(accepted.status(),202);
+          receipt = await accepted.json();
+        } else {
+          started = performance.now();
+          receipt = f.ok(await f.api('POST',path,{text,idempotencyKey:'idle-burst-'+index}));
+        }
+        assert(receipt.queued && receipt.deliveryId && receipt.communicationEventId);
+        receipts.push({deliveryId:receipt.deliveryId,communicationEventId:receipt.communicationEventId,ackMs:performance.now()-started});
+      }
+      const db = store.sqlite;
+      const runs = () => db.prepare(`SELECT a.id, a.payload_json payload, r.created_at leasedAt
+        FROM scheduler_run_activations attached JOIN scheduler_runs r ON r.id=attached.run_id
+        JOIN agent_activations a ON a.id=attached.activation_id
+        WHERE a.agent_id=? AND a.kind='human_message' ORDER BY r.rowid, a.rowid`).all(owner.agentId);
+      assert.deepEqual(runs(), [], 'all inputs are durably accepted before the first lease');
+      assert.equal(new Set(receipts.map(item=>item.deliveryId)).size, 3);
+      const resumed = performance.now();
+      f.ok(await f.api('POST','/api/deployment/resume'));
+      await until(()=>f.turns.some(turn=>turn.agentId===owner.agentId),'first Assistant turn');
+      const first = runs()[0];
+      assert(first,`the first Assistant turn has a human activation: ${JSON.stringify(db.prepare(`SELECT a.kind,a.payload_json
+        FROM scheduler_run_activations attached JOIN agent_activations a ON a.id=attached.activation_id
+        WHERE a.agent_id=? ORDER BY attached.run_id`).all(owner.agentId))}`);
+      const payload = JSON.parse(first.payload);
+      t.diagnostic(JSON.stringify({receipts,first:{id:first.id,leasedAt:first.leasedAt,source:payload.communication.eventId},
+        probes,workersAtFirstTurn:workerTurns.size,eligibleToProviderMs:performance.now()-resumed}));
+      assert.equal(first.id,receipts[2].deliveryId,'the question gets the first foreground provider turn');
+      assert.equal(probes,2);
+      const firstQuestionTurn = f.turns.findIndex(turn=>turn.agentId===owner.agentId);
+      assert(f.turns.slice(0,firstQuestionTurn).some(turn=>workerTurns.has(turn.agentId)),
+        'the question begins while a worker is in flight');
+      for (const receipt of receipts.slice(0,2)) {
+        const {manifest} = db.prepare('SELECT source_manifest_json manifest FROM assistant_intake_inputs WHERE activation_id=?').get(receipt.deliveryId);
+        const source = JSON.parse(manifest);
+        assert.equal(source.idleActivationId,receipt.deliveryId);
+        assert.equal(source.messageId,receipt.communicationEventId);
+        assert.equal(source.runId,undefined);
+      }
+      await until(()=>workerTurns.size===2,'two independent native worker starts');
+      const session = f.sessions.get(owner.agentId);
+      f.ok(await f.tool(session,'ponderosa_message',{text:'The answer is 42.'}));
+      session.finish();
+      for (const [index,receipt] of receipts.slice(0,2).entries()) {
+        const task = db.prepare('SELECT id FROM assistant_tasks WHERE communication_id=?').get(receipt.communicationEventId);
+        const worker = db.prepare('SELECT state,recipient_agent_id FROM coordination_requests WHERE id=?').get('assistant-assignment:'+task?.id);
+        assert(workerTurns.has(worker?.recipient_agent_id), `assignment ${index+1} dispatches its own worker`);
+        assert(!['completed','failed','cancelled'].includes(worker.state));
+      }
+      assert.equal((await f.detail(owner.agentId,prefix)).messages.filter(message=>message.text==='The answer is 42.').length,1);
+      if (page) {
+        const result = page.getByText('The answer is 42.',{exact:true});
+        await result.waitFor();
+        assert.equal(await result.count(),1);
+      }
+      t.diagnostic(JSON.stringify({mounted,eligibleToPublishedAnswerMs:performance.now()-resumed}));
+    } finally {
+      await browser?.close();
+    }
+  }, {
+    webDist: mounted ? fileURLToPath(new URL('../../apps/web/dist',import.meta.url)) : undefined,
+    storeFactory: directory=>store=new AgentStore(directory),
+    assistantIntakeOracle: async ({prompt, signal}) => {
+      probes++;
+      if (probes===2) await new Promise(resolve => {
+        const release = () => {
+          signal.removeEventListener('abort',release);
+          resolve();
+        };
+        signal.addEventListener('abort',release,{once:true});
+        void firstWorkerStarted.promise.then(release);
+      });
+      const {message} = JSON.parse(prompt.split('\n').at(-1));
+      return JSON.stringify({kind:message.text.startsWith('Calculate')?'assignment':'conversation'});
+    },
+    providerRunPlan({agentId}) {
+      if (assistantId && agentId !== assistantId) {
+        workerTurns.add(agentId);
+        firstWorkerStarted.resolve();
+      }
+      return {hold:true,output:false};
+    },
+  });
+});
+
+test('idle intake leaves isolated questions alone and releases a timed-out burst in native order', fixtureTestOptions, async t => {
+  let store;
+  let probes = 0;
+  await withFixture(t, async f => {
+    const {app:owner} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    const path = `${prefix}/agents/${owner.agentId}/messages`;
+    const send = (text,idempotencyKey) => f.api('POST',path,{text,idempotencyKey}).then(f.ok);
+    const turns = () => f.turns.filter(turn=>turn.agentId===owner.agentId);
+    const reply = async text => {
+      const session = f.sessions.get(owner.agentId);
+      f.ok(await f.tool(session,'ponderosa_message',{text}));
+      session.finish();
+    };
+    await send('What is two plus two?','single');
+    await until(()=>turns().length===1,'single ordinary provider turn');
+    assert.equal(probes,0);
+    await reply('Four.');
+    await f.settled(owner.agentId,[],prefix);
+
+    f.ok(await f.api('POST','/api/deployment/drain'));
+    const first = await send('Calculate the synthetic budget.','timed-out');
+    const last = await send('What is three plus three?','after-timeout');
+    f.ok(await f.api('POST','/api/deployment/resume'));
+    await until(()=>turns().length===2,'timed-out reservation returns to its normal turn',6_000);
+    assert.equal(probes,1);
+    assert.match(turns()[1].input.prompt,/Calculate the synthetic budget/);
+    const classified = store.sqlite.prepare('SELECT payload_json payload FROM agent_activations WHERE id=?').get(first.deliveryId);
+    assert.equal(JSON.parse(classified.payload).assistantClassification?.reason,'timeout');
+    await reply('I have the budget instruction.');
+    await until(()=>turns().length===3,'later question receives its turn');
+    assert.match(turns()[2].input.prompt,/What is three plus three/);
+    await reply('Six.');
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks').get().n,0);
+    assert.equal((await send('Calculate the synthetic budget.','timed-out')).communicationEventId,first.communicationEventId);
+    assert.equal((await send('What is three plus three?','after-timeout')).communicationEventId,last.communicationEventId);
+    await until(()=>!new CoordinationV3Store(store.sqlite).activeAgentRun(owner.agentId),'ordinary conversation settles');
+
+    f.ok(await f.api('POST','/api/deployment/drain'));
+    const interrupted = await send('Calculate the synthetic rail distance.','interrupted');
+    await send('What is four plus four?','after-interruption');
+    f.ok(await f.api('POST','/api/deployment/resume'));
+    await until(()=>probes===2,'intake probe starts before restart');
+    assert.equal(turns().length,3);
+    await f.reopen();
+    await until(()=>turns().length===4,'restart releases the existing reservation',6_000);
+    assert.equal(probes,2,'a started classification is never replayed after restart');
+    assert.match(turns()[3].input.prompt,/Calculate the synthetic rail distance/);
+    assert.equal((await send('Calculate the synthetic rail distance.','interrupted')).communicationEventId,interrupted.communicationEventId);
+    await reply('I have the rail distance instruction.');
+    await until(()=>turns().length===5,'independent question after restart');
+    assert.match(turns()[4].input.prompt,/four plus four/);
+    await reply('Eight.');
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks').get().n,0);
+  }, {
+    storeFactory:directory=>store=new AgentStore(directory),
+    providerRunPlan:()=>({hold:true,output:false}),
+    assistantIntakeOracle:async ({signal})=>{
+      probes++;
+      await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+      return '{"kind":"assignment"}';
+    },
+  });
+});

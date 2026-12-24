@@ -180,7 +180,7 @@ export class CoordinationV3Scheduler {
       prepareRunAdmission?: (excludedAgentIds:readonly string[]) => Promise<string|null>;
       revalidateRunAdmission?: (activationId:string) => boolean;
       workflowOperations?: WorkflowOperations;
-      beginAssistantIntake?: (signal: AbortSignal) => Promise<void> | undefined;
+      beginAssistantIntake?: (signal: AbortSignal, activationId?: string) => Promise<void> | undefined;
       onPassError?: (error: unknown) => void;
       onPassHealthChanged?: (healthy: boolean) => void;
       reconcileContextRecoveries?: () => Promise<void>;
@@ -361,6 +361,7 @@ export class CoordinationV3Scheduler {
         if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
         if (expectedActivationId === null && this.options.maintainRunAdmission) break;
         if (expectedActivationId && this.options.revalidateRunAdmission?.(expectedActivationId) === false) break;
+        if (expectedActivationId && this.beginAssistantIntake(expectedActivationId)) continue;
         const lease = this.store.leaseNextRun({
           workerId: this.options.workerId,
           leaseMs: this.options.leaseMs,
@@ -375,20 +376,8 @@ export class CoordinationV3Scheduler {
         this.metrics.claimedRuns += 1;
         jobs.push(this.trackDispatch(() => this.dispatchRunLease(lease)));
       }
-      // Interpretation uses spare capacity after normal scheduler leases.
-      if (this.isLeasingRuns() && !this.assistantIntakeJob && this.store.activeRunCount() < this.maxConcurrentRuns) {
-        const work = this.options.beginAssistantIntake?.(this.assistantIntakeShutdown.signal);
-        if (work) {
-          const job = this.trackDispatch(() => work.catch(() => {
-            // If an intake cannot settle, its activation becomes normal work at the saved deadline.
-          }));
-          this.assistantIntakeJob = job;
-          void job.then(() => {
-            if (this.assistantIntakeJob === job) this.assistantIntakeJob = undefined;
-            this.notify();
-          });
-        }
-      }
+      // Active-Run interpretation uses capacity left over after native leases.
+      this.beginAssistantIntake();
       this.maintenanceDrains += 1;
       if (this.maintenanceDrains % 256 === 0) {
         // Deterministically close any crash-separated completed-Run/delivery
@@ -431,6 +420,21 @@ export class CoordinationV3Scheduler {
     if (this.draining || this.dispatchJobs.size) return;
     for (const resolve of this.stopWaiters) resolve();
     this.stopWaiters.clear();
+  }
+
+  private beginAssistantIntake(activationId?: string): boolean {
+    if (!this.isLeasingRuns() || this.assistantIntakeJob || this.store.activeRunCount() >= this.maxConcurrentRuns) return false;
+    const work = this.options.beginAssistantIntake?.(this.assistantIntakeShutdown.signal, activationId);
+    if (!work) return false;
+    const job = this.trackDispatch(() => work.catch(() => {
+      // A reservation that cannot settle becomes normal work at its saved deadline.
+    }));
+    this.assistantIntakeJob = job;
+    void job.then(() => {
+      if (this.assistantIntakeJob === job) this.assistantIntakeJob = undefined;
+      this.notify();
+    });
+    return true;
   }
 
   private async dispatchSteeringLease(steering: SteeringLease): Promise<void> {

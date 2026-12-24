@@ -839,13 +839,14 @@ export function registerAgentMessageRunRoute(
       const concurrentReceipt = savedUserRuntime();
       if (concurrentReceipt) return replayUserSubmission(concurrentReceipt);
       const intendedCommunicationEventId = proposedCommunication?.eventId;
-      const activeIntakeRun = !explicitTask && canSaveAssignment && !providerSlash && text &&
+      const intakeEligible = !explicitTask && canSaveAssignment && !providerSlash && text &&
         !userDocument && Buffer.byteLength(text) <= assistantIntakeTextLimit &&
-        engine.adapter.interpretAssistantIntake && runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access"
-        ? coordinationV3.activeAgentRun(agent.id) : undefined;
+        engine.adapter.interpretAssistantIntake && runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access";
+      const activeIntakeRun = intakeEligible ? coordinationV3.activeAgentRun(agent.id) : undefined;
       const intakeRun = activeIntakeRun && Date.parse(activeIntakeRun.leaseExpiresAt) > Date.now() &&
         coordinationV3.ownsRun(activeIntakeRun.id, activeIntakeRun.fencingToken, coordinationV3WorkerId)
         ? activeIntakeRun : undefined;
+      const idleIntake = Boolean(intakeEligible && !activeIntakeRun && !messageAttachments.length);
       const separateTask = canSaveAssignment && explicitTask;
       const assignmentWait = separateTask ? runContext.assistantAssignmentWait(runtimeEngineId, agent.id) : undefined;
       if (explicitTask && assignmentWait === "access") {
@@ -902,8 +903,11 @@ export function registerAgentMessageRunRoute(
               communication: proposedCommunication,
               ...(requestFingerprint && !committedUserRuntime ? { requestFingerprint } : {}),
               ...(assistantDirectInput ? {assistantForegroundInput:true} : {}),
-              ...(intakeRun ? {assistantInterpretation:true, assistantAssignment:agent.id,
-                assistantIntakeRun:{id:intakeRun.id, fence:intakeRun.fencingToken}} : {}),
+              ...(intakeRun || idleIntake ? {assistantInterpretation:true, assistantAssignment:agent.id} : {}),
+              ...(intakeRun ? {assistantIntakeRun:{id:intakeRun.id, fence:intakeRun.fencingToken}} : {}),
+              ...(idleIntake ? {assistantIdleSelection:{
+                engine:runtimeEngineId, model:effectiveModel, effort:effectiveEffort, speed:effectiveSpeed,
+              }} : {}),
               dispatch: {
                 text: publishedText,
                 ...(shareWithOrganization ? { conversationText: publishedText } : {}),

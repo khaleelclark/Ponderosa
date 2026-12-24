@@ -269,7 +269,7 @@ interface CoordinationSchedulerContext {
   providerProcessAuthority: ProviderProcessAuthority;
   runtimeAdmissionBlocker: ReturnType<typeof import("./engine-control-plane.js").createEngineControlPlane>["runtimeAdmissionBlocker"];
   workflowOperations?: WorkflowOperations;
-  beginAssistantIntake?: (signal: AbortSignal) => Promise<void> | undefined;
+  beginAssistantIntake?: (signal: AbortSignal, activationId?: string) => Promise<void> | undefined;
   releaseAssistantIntakeReservations?: () => void;
 }
 
