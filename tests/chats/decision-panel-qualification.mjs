@@ -121,9 +121,10 @@ try{
     await originalQuestion.getByRole('button',{name:'Close Question',exact:true}).click();
     const short=f.ok(await f.tool(session,'ponderosa_decision',{idempotencyKey:randomUUID(),question:'Which design should I use?',mode:'text',blocking:false}));
     if(view==='chat'){
-     // Leave the resolved Decision deep link before measuring the short question alone.
+     // The Decision deep link can display Main while the URL still selects Team.
      const chatUrl=new URL(page.url());
      chatUrl.searchParams.delete('message');
+     chatUrl.searchParams.set('view','chat');
      await page.goto(chatUrl.href,{waitUntil:'domcontentloaded'});
     }else await page.reload({waitUntil:'domcontentloaded'});
     const shortQuestion=panel.locator(`details[id="decision:${short.id}"]`);
