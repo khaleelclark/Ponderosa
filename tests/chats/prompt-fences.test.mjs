@@ -381,3 +381,62 @@ test('interrupted required-reply recovery yields to a separately authored turn',
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
    providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'}});
 });
+
+for (const accepted of [false,true]) test(`verified settlement respects a canonical Decision with ${accepted ? 'accepted' : 'queued'} recovery and a coalesced human input`, t => {
+  const f = fixture(t), root = taskRoot(f);
+  const origin = f.authorization;
+  const now = new Date().toISOString();
+  const turn = f.injection();
+  f.sqlite.prepare("UPDATE scheduler_prompt_injections SET activation_ids_json=? WHERE id=?")
+    .run(JSON.stringify([root.id]),turn);
+  f.sqlite.prepare("INSERT INTO activation_sources VALUES (?,'communication',?)").run(root.id,root.communication.eventId);
+  f.store.completeRun(origin.runId,origin.fencingToken,now);
+  const wake = f.store.requiredReplyObligationsForRun(origin.runId)[0].recoveryActivationId;
+  assert.ok(wake);
+  const current = f.addRun(randomUUID(),f.agentId,2);
+  const sibling = taskRoot({...f,authorization:current},'An unrelated question with its own reply');
+  const currentTurn = f.injection('turn','acknowledged',0,current);
+  f.sqlite.prepare("INSERT INTO activation_sources VALUES (?,'communication',?)").run(sibling.id,sibling.communication.eventId);
+  f.sqlite.prepare("UPDATE scheduler_prompt_injections SET activation_ids_json=? WHERE id=?")
+    .run(JSON.stringify(accepted ? [wake,sibling.id] : [sibling.id]),currentTurn);
+  if (accepted) {
+    // Retain the ordinary initial-recovery shape: the new owner carries the
+    // recovery activation as its source, alongside an independent human input.
+    f.sqlite.prepare("UPDATE required_reply_obligations SET state='superseded',delivery_phase='initial' WHERE run_id=?").run(origin.runId);
+    f.sqlite.prepare("UPDATE agent_activations SET state='attached' WHERE id=?").run(wake);
+    f.sqlite.prepare("INSERT INTO scheduler_run_activations(run_id,activation_id,attached_at) VALUES(?,?,?)")
+      .run(current.runId,wake,now);
+    f.sqlite.prepare(`INSERT INTO required_reply_obligations
+      (run_id,source_activation_id,project_id,agent_id,scope_key,reply_authority_json,state,attempt_count,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,'pending',1,?,?)`)
+      .run(current.runId,wake,f.projectId,f.agentId,f.scopeKey,'{"intent":"direct_to_user"}',now,now);
+  }
+  const decision = {id:randomUUID(),blocking:true,status:'pending',coordinationRunId:origin.runId,
+    agentId:f.agentId,projectId:f.projectId,conversationId:f.conversationId};
+  const store = new CoordinationV3Store(f.sqlite,{canonicalTaskDecisions:ids=>ids.has(origin.runId)?[decision]:[]});
+  const id = randomUUID();
+  const communication = {...root.communication,eventId:id,
+    sender:{kind:'agent',agentId:f.agentId,executionId:current.runId},text:'Verified result milestone'};
+  const settle = source => store.settleVerifiedAssistantReply({
+    runAuthorization:current,steeringInjectionId:null,projectId:f.projectId,conversationId:f.conversationId,
+    sourceEventId:source.communication.eventId,communicationId:id,
+  },now);
+  f.sqlite.transaction(() => {
+    store.recordRuntimeCommunication({id,projectId:f.projectId,scopeKey:f.scopeKey,runAuthorization:current,
+      sender:communication.sender,intent:communication.intent,audience:communication.audience,
+      payload:{communication},steeringInjectionId:null,now});
+    assert.equal(settle(root),false);
+    const owner = accepted ? current.runId : origin.runId;
+    const held = store.requiredReplyObligationsForRun(owner).find(o=>o.sourceActivationId===(accepted?wake:root.id));
+    assert.equal(held.state,'pending');
+    assert.equal(held.blockingDecisionId,decision.id);
+    assert.equal(f.sqlite.prepare("SELECT state FROM agent_activations WHERE id=?").get(wake).state,accepted?'attached':'cancelled');
+    const other = store.requiredReplyObligationsForRun(current.runId).find(o=>o.sourceActivationId===sibling.id);
+    assert.equal(other.state,'pending');
+    assert.equal(other.blockingDecisionId,undefined);
+    decision.status = 'resolved';
+    decision.response = {text:'Saved answer',respondedAt:now};
+    assert.equal(settle(root),false,'a saved response without provider acceptance cannot release the wait');
+    assert.equal(store.requiredReplyObligationsForRun(owner).find(o=>o.sourceActivationId===held.sourceActivationId).state,'pending');
+  }).immediate();
+});

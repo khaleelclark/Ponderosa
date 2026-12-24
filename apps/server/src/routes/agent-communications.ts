@@ -631,12 +631,24 @@ export function registerAgentCommunicationRoutes(
           requestFingerprint?: unknown;
           requiredReplyFingerprint?: unknown;
           communication?: CommunicationEvent;
+          assistantTaskResults?: ReturnType<typeof assistantTaskResultCoverage>[];
         }
       : undefined;
-    if (requestedReplay && requestedReplayPayload?.requestFingerprint) {
-      if (requestedReplayPayload.requestFingerprint !== requestFingerprint) {
-        return reply.code(409).send({ error: "runtime communication ID collision" });
-      }
+    if (requestedReplayPayload?.requestFingerprint && requestedReplayPayload.requestFingerprint !== requestFingerprint) {
+      return reply.code(409).send({ error: "runtime communication ID collision" });
+    }
+    // A current Task retry can settle new authority while a stale keyed retry
+    // retains its read-only receipt.
+    const keyedCoverage = requestedReplayPayload?.assistantTaskResults;
+    const keyedTaskStore = keyedCoverage?.length ? context.assistantTaskStore() : undefined;
+    const settleKeyedTaskReplay = Boolean((taskResults || terminalResults) && keyedTaskStore &&
+      currentAuthor && capability.conversationId && suppliedSteeringFence === requiredSteeringFence &&
+      keyedCoverage!.every(({taskId,resultKey}) => {
+        const task = keyedTaskStore.get({agentId:capability.agentId,projectId:currentAuthor.projectId,
+          conversationId:capability.conversationId!},taskId);
+        return task && keyedTaskStore.verifiedResultKey(task) === resultKey;
+      }));
+    if (requestedReplay && requestedReplayPayload?.requestFingerprint && !settleKeyedTaskReplay) {
       const communication = requestedReplayPayload.communication;
       const replayAgentIds = [...new Set([
         ...(communication?.sender.kind === "agent" ? [communication.sender.agentId] : []),
@@ -861,10 +873,10 @@ export function registerAgentCommunicationRoutes(
     } catch (error) {
       return reply.code(409).send({ error: error instanceof Error ? error.message : "Terminal results unavailable" });
     }
-    if (verifiedResults.some(result => result.already && result.already !== communicationEventId)) {
+    if (settleKeyedTaskReplay || verifiedResults.some(result => result.already && result.already !== communicationEventId)) {
       const replayId = verifiedResults[0]?.already;
       const prior = replayId ? coordinationV3.runtimeCommunication(replayId)?.payload as
-        {taskResultsReplySourceEventId?: string} | undefined : undefined;
+        {taskResultsReplySourceEventId?: string; communication?: CommunicationEvent} | undefined : undefined;
       if (!replayId || (taskResultsReplySourceEventId && prior?.taskResultsReplySourceEventId !== taskResultsReplySourceEventId) ||
           !verifiedResults.every(result=>result.task && result.already===replayId)) {
         return reply.code(409).send({error:"Some results already have a canonical publication. Publish only the fresh results."});
@@ -877,16 +889,24 @@ export function registerAgentCommunicationRoutes(
             commitAssistantTaskResult(store,coordinationV3,entry.task,entry.key,replayId,new Date().toISOString(),
               runAuthorization(capability),suppliedSteeringFence ?? null);
           }
+          if (taskResultsReplySourceEventId) coordinationV3.settleVerifiedAssistantReply({
+            runAuthorization:runAuthorization(capability),steeringInjectionId:suppliedSteeringFence ?? null,
+            projectId:currentAuthor.projectId,conversationId:capability.conversationId!,
+            sourceEventId:taskResultsReplySourceEventId,communicationId:replayId,currentRunOnly:true,
+          });
         }).immediate();
       } catch (error) {
         return reply.code(409).send({error:(error as Error).message});
       }
+      const artifactId = prior?.communication?.document?.artifactId;
+      const receipt = {intent,eventId:replayId,replayed:true,
+        ...(artifactId ? {resultRef:`ponderosa://artifact/${artifactId}`} : {})};
       try {
         await reconcileRuntimeCommunicationProjections({projectId:currentAuthor.projectId,communicationEventId:replayId});
       } catch {
-        return reply.code(202).send({intent,eventId:replayId,committed:true,recovering:true,replayed:true});
+        return reply.code(202).send({...receipt,committed:true,recovering:true});
       }
-      return {intent,eventId:replayId,messageId:replayId,replayed:true};
+      return {...receipt,messageId:replayId};
     }
     const taskResultPublication = verifiedResults.some(result => result.task);
     if (taskResultPublication && (taskDelivery || replyStream)) {

@@ -2414,10 +2414,14 @@ test("Assistant skips a pending acknowledgement after publishing that assignment
   });
 });
 
-test("a verified Branch watch settles the exact human reply before recovery", async t => {
+for (const decisionRoute of [undefined,'watch','direct']) test(decisionRoute
+  ? `a verified ${decisionRoute} result preserves an unassociated blocking Decision across restart`
+  : "a verified Branch watch settles the exact human reply before recovery", async t => {
   const {withFixture, until} = await import('../shared/fixture.mjs');
   let assistantId, store, target, unrelated, published, release, recoveredWithWatch, unrelatedPublished;
-  let projectionInterrupted = false;
+  let projectionInterrupted = false, decisionRetry, decisionRetried;
+  const decisionQuestion = 'Fixture requires operator input before final delivery';
+  const decisionAnswer = 'Exact Workflow 19 Decision answer';
   const baseline = process.env.PONDEROSA_BASELINE_WORKFLOW_19 === '1';
   const mount = process.env.PONDEROSA_MOUNT_WORKFLOW_19 === '1';
   const gateResolved = new Promise(resolve => { release = resolve; });
@@ -2458,8 +2462,24 @@ test("a verified Branch watch settles the exact human reply before recovery", as
       const obligation = () => store.sqlite.prepare(`
         SELECT o.* FROM required_reply_obligations o JOIN activation_sources s
           ON s.activation_id=o.source_activation_id AND s.source_kind='communication'
-        WHERE s.source_id IN (?,?) AND o.agent_id=? ORDER BY o.created_at LIMIT 1`)
+        WHERE s.source_id IN (?,?) AND o.agent_id=? ORDER BY o.created_at DESC,o.rowid DESC LIMIT 1`)
         .get(human.communicationEventId, `dispatch:${human.communicationEventId}:${assistantId}`, assistantId);
+      if (decisionRoute) {
+        const pending = f.ok(await f.api('GET','/api/branches/engine/decisions?agentId='+assistantId+'&status=pending'))
+          .find(d=>d.question===decisionQuestion);
+        assert.ok(pending?.blocking);
+        assert.equal(obligation().state,'pending');
+        assert.equal(obligation().satisfied_communication_id,null);
+        assert.equal(obligation().blocking_decision_id,pending.id);
+        await until(() => unrelatedPublished, 'unrelated watch independently delivered');
+        await f.settled(assistantId, [], '/api/branches/engine');
+        await f.reopen();
+        assert.equal(obligation().state,'pending');
+        assert.equal(obligation().blocking_decision_id,pending.id);
+        f.ok(await f.api('POST',`/api/branches/engine/decisions/${pending.id}/respond`,{text:decisionAnswer}));
+        await until(() => decisionRetried, 'the Decision answer was accepted and the original publication replayed');
+        assert.equal(decisionRetried,published);
+      }
       await until(() => obligation() && obligation().state !== 'pending', 'terminal original reply state');
       const original = obligation();
       const recovery = original?.recovery_activation_id && await until(() => {
@@ -2529,6 +2549,13 @@ test("a verified Branch watch settles the exact human reply before recovery", as
       const branch = args=>call('ponderosa_branches',args);
       const taskTool = args=>call('ponderosa_assistant_task',args);
       if (target) {
+        if (decisionRetry && input.prompt.includes(decisionAnswer)) {
+          const {name,args,taskId,revision} = decisionRetry;
+          const receipt = await call(name,args);
+          assert.equal(receipt.replayed,true);
+          await taskTool({operation:'update',taskId,revision,patch:{state:'completed'}});
+          decisionRetried = receipt.communicationEventId ?? receipt.eventId;
+        }
         const due = input.prompt.includes('Assistant watch wakes for task IDs:') && input.prompt.includes(unrelated.taskId);
         if (input.prompt.includes('without publishing this source')) {
           recoveredWithWatch = due;
@@ -2589,6 +2616,37 @@ test("a verified Branch watch settles the exact human reply before recovery", as
           assert.equal(store.sqlite.prepare("SELECT id FROM runtime_communications WHERE id GLOB ?")
             .get(`assistant-watch-task-result:${task.id}:*`),undefined);
         } finally { store.sqlite.exec('DROP TRIGGER fail_workflow19_coverage'); }
+      }
+      if (decisionRoute) {
+        store.sqlite.exec(`CREATE TEMP TRIGGER drop_exact_decision_association
+          BEFORE UPDATE OF blocking_decision_id ON required_reply_obligations WHEN NEW.blocking_decision_id IS NOT NULL
+          BEGIN SELECT RAISE(ABORT,'fixture Decision association failure'); END`);
+        const direct = {intent:'direct_to_user',text:result,idempotencyKey:'decision-milestone',
+          taskResults:[{taskId:task.id,receipt:verified.resultVerification.receiptId}]};
+        try {
+          const failed = await session.tool('ponderosa_decision',{
+            mode:'text',question:decisionQuestion,blocking:true,idempotencyKey:'workflow19-blocking-decision',
+          });
+          assert.equal(failed.success,false);
+          assert.match(failed.text,/fixture Decision association failure/);
+          if (decisionRoute==='direct') {
+            const premature = await session.tool('ponderosa_message',{...direct,
+              taskResultsReplySourceEventId:communicationEventId});
+            assert.equal(premature.success,false);
+            assert.match(premature.text,/exact current, unblocked human reply obligation/);
+          }
+        } finally { store.sqlite.exec('DROP TRIGGER drop_exact_decision_association'); }
+        const replay = decisionRoute==='direct' ? {name:'ponderosa_message',args:direct}
+          : {name:'ponderosa_assistant_task',args:notice};
+        const first = await call(replay.name,replay.args);
+        const communicationId = first.eventId ?? first.communicationEventId;
+        assert.equal(first.recovering,true);
+        const repeated = await call(replay.name,replay.args);
+        assert.equal(repeated.eventId ?? repeated.communicationEventId,communicationId);
+        assert.equal(repeated.replayed,true);
+        decisionRetry = {...replay,taskId:task.id,revision:verified.revision};
+        published = communicationId;
+        return;
       }
       const first = await taskTool(notice);
       if (!baseline) assert.equal(first.recovering,true);
