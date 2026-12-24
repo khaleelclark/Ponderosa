@@ -4027,13 +4027,21 @@ export class BranchStore {
     if(!this.validSavedStateWrites(execution,step,text))return 'The saved output does not satisfy the step’s declared state writes.';
   }
 
+  inspectOperatorSavedResult(executionId:string,stepExecutionId:string) {
+    const saved=this.savedResultCandidate(executionId,stepExecutionId);
+    if(!saved)return;
+    const execution=this.execution(executionId)!;
+    const step=this.savedResultStep(execution,stepExecutionId)!;
+    return {saved,completionBlockedReason:this.savedResultCompletionRefusal(execution,step,saved.text)};
+  }
+
   inspectSavedResult(executionId:string,stepExecutionId:string) {
     const saved=this.savedResultCandidate(executionId,stepExecutionId);
     if(!saved)return;
     const execution=this.execution(executionId)!;
     const step=this.savedResultStep(execution,stepExecutionId)!;
     const completionBlockedReason=this.savedResultCompletionRefusal(execution,step,saved.text);
-    const candidate={saved,completionBlockedReason,review:undefined};
+    const candidate={saved,review:undefined};
     const owner=this.savedResultOwner(executionId,stepExecutionId,step,saved.requestId);
     if(!owner)return {...candidate,owner:undefined,reason:'The original Agent, Chat or current attempt no longer matches the pinned step.'} as const;
     const proof=this.savedResultProof(step,saved,owner);
