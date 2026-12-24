@@ -1189,6 +1189,14 @@
       "origin": "Production audit: bounded historical artifact metadata without losing canonical text, primary documents or authorization"
     },
     {
+      "path": "tests/context-recovery/retired-history-artifact.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server/agents, disposable real Chroma and inert native Codex; no provider account",
+      "origin": "Assistant memory withdrawal fences automatic, passive and historical file resolution while preserving explicit current file input"
+    },
+    {
       "path": "tests/chats/receipt-batching.test.mjs",
       "feature": "chats",
       "lane": "server",

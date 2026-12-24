@@ -435,7 +435,8 @@ export function registerAgentRuntimeToolRoutes(
         boundary: historyBoundary,
         readableArtifactReferences: (event: import("@ponderosa/core").CommunicationEvent,
           chunk: { text: string; start: number; end: number }) =>
-          historyArtifactReferences({ projectId: agent.projectId, agentId: agent.id, store, assets, event, chunk }),
+          historyArtifactReferences({ projectId: agent.projectId, agentId: agent.id, store, assets, event, chunk,
+            allowFileMaterialization: !store.assistantMemoryHistoryFloor(agent.id, agent.projectId) }),
         excludedCommunicationEventIds: new Set(
           capability.historyRetrievalExcludedCommunicationEventIds,
         ),
