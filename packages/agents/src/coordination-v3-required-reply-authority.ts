@@ -1095,6 +1095,73 @@ export class CoordinationV3RequiredReplyAuthority {
     return satisfied;
   }
 
+  /** A verified Assistant publication can fulfill its own authored input even
+   * when the current Run was leased for a watch or a coalesced callback. */
+  settleVerifiedAssistantReply(input: {
+    runId: string; projectId: string; agentId: string; scopeKey: string;
+    sourceEventId: string; communicationId: string; now: string; currentRunOnly?: boolean;
+  }): boolean {
+    const {runId, projectId, agentId, scopeKey, sourceEventId, communicationId, now} = input;
+    const candidates = this.sqlite.prepare(`
+      WITH RECURSIVE roots(id) AS (
+        SELECT a.id FROM activation_sources source JOIN agent_activations a ON a.id=source.activation_id
+        WHERE source.source_kind='communication' AND source.source_id IN (?,?)
+          AND a.kind='human_message' AND a.agent_id=? AND a.project_id=? AND a.scope_key=?
+          AND json_extract(a.payload_json,'$.communication.eventId')=?
+          AND json_extract(a.payload_json,'$.communication.sender.kind')='user'
+          AND json_extract(a.payload_json,'$.communication.sender.userId')='local-operator'
+          AND json_extract(a.payload_json,'$.communication.intent')='user_dm'
+          AND json_extract(a.payload_json,'$.communication.audience.kind')='user_agent'
+          AND json_extract(a.payload_json,'$.communication.audience.agentId')=a.agent_id
+          AND json_extract(a.payload_json,'$.communication.audience.userId')='local-operator'
+      ), lineage(id) AS (
+        SELECT id FROM roots
+        UNION
+        SELECT o.recovery_activation_id FROM lineage JOIN required_reply_obligations o
+          ON o.source_activation_id=lineage.id AND o.project_id=? AND o.agent_id=? AND o.scope_key=?
+        WHERE o.recovery_activation_id IS NOT NULL
+      )
+      SELECT o.run_id runId,o.source_activation_id sourceActivationId,r.status
+      FROM lineage JOIN required_reply_obligations o ON o.source_activation_id=lineage.id
+        AND o.project_id=? AND o.agent_id=? AND o.scope_key=?
+      JOIN scheduler_runs r ON r.id=o.run_id
+      WHERE (SELECT count(*) FROM roots)=1
+        AND EXISTS (SELECT 1 FROM roots JOIN prompt_injection_members m ON m.activation_id=roots.id
+          JOIN scheduler_prompt_injections p ON p.id=m.injection_id
+          JOIN scheduler_runs origin ON origin.id=p.run_id
+          WHERE p.state='acknowledged' AND origin.agent_id=o.agent_id AND origin.project_id=o.project_id
+            AND origin.scope_key=o.scope_key)
+      ORDER BY r.rowid DESC, o.attempt_count DESC LIMIT 1
+    `).get(sourceEventId,`dispatch:${sourceEventId}:${agentId}`,agentId,projectId,scopeKey,sourceEventId,
+      projectId,agentId,scopeKey,projectId,agentId,scopeKey) as
+      {runId: string; sourceActivationId: string; status: string} | undefined;
+    if (!candidates || (candidates.runId !== runId && (input.currentRunOnly || candidates.status !== 'completed'))) return false;
+    const obligation = this.forRun(candidates.runId).find(o => o.sourceActivationId === candidates.sourceActivationId);
+    if (obligation?.state === 'satisfied') return obligation.satisfiedCommunicationId === communicationId;
+    if (!obligation || !['pending','recovery_pending'].includes(obligation.state) ||
+        obligation.replyAuthority.intent !== 'direct_to_user' || obligation.blockingDecisionId ||
+        obligation.interimCommunicationId === communicationId ||
+        hasUnresolvedHumanSteering(this.sqlite,runId) ||
+        (candidates.runId !== runId && hasUnresolvedHumanSteering(this.sqlite,candidates.runId)) ||
+        hasOutstandingDelegation(this.sqlite,{...obligation,runId})) return false;
+    if (obligation.state === 'recovery_pending') {
+      const cancelled = this.sqlite.prepare(`
+        UPDATE agent_activations SET state='cancelled',updated_at=?,terminal_at=?
+        WHERE id=? AND kind='required_reply_recovery' AND state IN ('pending','retry_pending')
+          AND agent_id=? AND project_id=? AND scope_key=?
+          AND EXISTS (SELECT 1 FROM activation_sources s WHERE s.activation_id=agent_activations.id
+            AND s.source_kind='required_reply' AND s.source_id=?)
+      `).run(now,now,obligation.recoveryActivationId,agentId,projectId,scopeKey,
+        `${obligation.runId}:${obligation.sourceActivationId}`);
+      if (cancelled.changes !== 1) return false;
+    }
+    return this.sqlite.prepare(`
+      UPDATE required_reply_obligations
+      SET state='satisfied',satisfied_communication_id=?,updated_at=?,terminal_at=?
+      WHERE run_id=? AND source_activation_id=? AND state IN ('pending','recovery_pending')
+    `).run(communicationId,now,now,obligation.runId,obligation.sourceActivationId).changes === 1;
+  }
+
   recoverPending(runId: string, now: string): RequiredReplyObligation[] {
     // An operator-reviewed continuation must never acquire an automatic
     // successor after its outcome becomes uncertain.

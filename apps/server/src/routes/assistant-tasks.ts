@@ -1,6 +1,6 @@
 import { correctionSelectionForAnswer, correctionExchangeForAnswer } from "../assistant-correction-choices.js";
 import {assistantForegroundControl, conflictsWithNamedCorrectionTarget} from "../assistant-message-intake.js";
-import { assistantProjectTitle, assistantWorkLink, executionResultKey, recordAssistantResult, reportedAssistantResult, requestResultKey } from "../assistant-result-delivery.js";
+import { assistantProjectTitle, assistantTaskResultCoverage, assistantWorkLink, executionResultKey, commitAssistantTaskResult, reportedAssistantResult, requestResultKey } from "../assistant-result-delivery.js";
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { assistantWorkerAvailable, CapabilityPolicyStore, type AgentStore, type AssistantTaskStore, type CoordinationV3Store } from '@ponderosa/agents';
@@ -299,12 +299,15 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       communication?: CommunicationEvent;
       assistantWatch?: {taskId: string; resultKey?: string; sourceKey?: string};
       terminalResults?: Array<{requestId:string; version:number}>;
+      assistantTaskResults?: Array<ReturnType<typeof assistantTaskResultCoverage>>;
       assistantResultText?: string;
     } | undefined;
     const communication = payload?.communication;
     if (!id || saved?.projectId !== task.projectId || communication?.conversationId !== task.conversationId ||
         communication.sender.kind !== 'agent' || communication.sender.agentId !== task.agentId ||
         communication.intent !== 'user_dm') return;
+    const covered = payload?.assistantTaskResults?.find(item => item.taskId === task.id && item.resultKey === key && item.sourceEventId === task.communicationEventId);
+    if (covered) return {sourceKey:key,communicationEventId:id,result:covered.result,sources:covered.sources};
     const watch = payload?.assistantWatch;
     if (watch && (watch.taskId !== task.id || watch.resultKey !== key || !watch.sourceKey)) return;
     const sources = watch?.sourceKey ? [watch.sourceKey]
@@ -832,6 +835,8 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           const resultKey = notificationText === task.result ? verifiedKey : undefined;
           const delivered = verifiedKey ? finalDelivery(task,verifiedKey) : undefined;
           if (delivered && sourceKey && delivered.sources.includes(sourceKey) && notificationText === delivered.result) {
+            commitAssistantTaskResult(store,coordination,task,verifiedKey!,delivered.communicationEventId,
+              new Date().toISOString(),runAuthorization,steeringInjectionId ?? null);
             return {communicationEventId:delivered.communicationEventId,replayed:true};
           }
           if (sourceKey && (!resultKey || delivered)) {
@@ -847,7 +852,11 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
               }
             }
           }
-          if (delivered && resultKey) return {communicationEventId:delivered.communicationEventId,replayed:true};
+          if (delivered && resultKey) {
+            commitAssistantTaskResult(store,coordination,task,resultKey,delivered.communicationEventId,
+              new Date().toISOString(),runAuthorization,steeringInjectionId ?? null);
+            return {communicationEventId:delivered.communicationEventId,replayed:true};
+          }
           if (resultKey && reportedAssistantResult(store,current.agentId,resultKey)) {
             throw failure('The recorded final delivery could not be read.',409);
           }
@@ -875,14 +884,20 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
             id: eventId, projectId: current.projectId, sender: communication.sender,
             intent: communication.intent, audience: communication.audience,
             payload: {communication, assistantWatch: {taskId, watchId: watch.id, evidenceId: evidence.id,
-              ...(resultKey ? {resultKey, sourceKey} : {})},
+              ...(resultKey ? {resultKey, sourceKey, sourceEventId:task.communicationEventId,
+                verifiedRevision:task.resultVerification!.revision} : {})},
               ...(resultKey ? {assistantResultText:notificationText} : {})},
             scopeKey: `conversation:${current.conversationId}`, runAuthorization, steeringInjectionId: steeringInjectionId ?? null,
           });
-          if (resultKey) recordAssistantResult(store,current.agentId,resultKey,eventId,communication.createdAt);
+          if (resultKey) commitAssistantTaskResult(store,coordination,task,resultKey,eventId,communication.createdAt,
+            runAuthorization,steeringInjectionId ?? null);
           return {communicationEventId:eventId,replayed:false};
         }).immediate();
-        await context.reconcile({projectId: current.projectId, communicationEventId: notification.communicationEventId});
+        try {
+          await context.reconcile({projectId: current.projectId, communicationEventId: notification.communicationEventId});
+        } catch {
+          return reply.code(202).send({...notification,committed:true,recovering:true});
+        }
         return notification;
       }
       if (task.state !== 'open' && task.state !== 'waiting') throw failure('The task is no longer active.', 409);

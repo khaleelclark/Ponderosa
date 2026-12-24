@@ -817,6 +817,30 @@ export class CoordinationV3Store {
     return this.coordinateAuthority.protectMessageAttachments(input);
   }
 
+  settleVerifiedAssistantReply(input: {
+    runAuthorization: RunAuthorizationV3; steeringInjectionId: string | null;
+    projectId: string; conversationId: string; sourceEventId: string; communicationId: string; currentRunOnly?: boolean;
+  }, now = new Date().toISOString()): boolean {
+    if (!this.sqlite.inTransaction) throw Error("Verified reply settlement requires the publication transaction");
+    const scopeKey = `conversation:${input.conversationId}`;
+    this.support.requireAuthorizedRun(input.runAuthorization, scopeKey);
+    this.requireCurrentPromptInjection(input.runAuthorization, input.steeringInjectionId);
+    const saved = this.runtimeCommunication(input.communicationId);
+    const communication = (saved?.payload as {communication?: CommunicationEvent} | undefined)?.communication;
+    const {agentId,runId} = input.runAuthorization;
+    if (saved?.projectId !== input.projectId || communication?.conversationId !== input.conversationId ||
+        communication.eventId !== input.communicationId || communication.projectId !== input.projectId ||
+        communication.sender.kind !== 'agent' || communication.sender.agentId !== agentId ||
+        communication.intent !== 'user_dm' || communication.audience.kind !== 'user_agent' ||
+        communication.audience.userId !== 'local-operator' || communication.audience.agentId !== agentId) {
+      throw Error("Verified reply publication has different communication authority");
+    }
+    return this.requiredReplyAuthority.settleVerifiedAssistantReply({
+      runId,agentId,scopeKey,projectId:input.projectId,sourceEventId:input.sourceEventId,
+      communicationId:input.communicationId,now,currentRunOnly:input.currentRunOnly,
+    });
+  }
+
   waitForTaskDecision(input: { runAuthorization: RunAuthorizationV3; decisionId: string; scopeKey: string }, now = new Date().toISOString()): void {
     this.sqlite.transaction(() => {
       this.support.requireAuthorizedRun(input.runAuthorization, input.scopeKey);

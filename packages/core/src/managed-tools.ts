@@ -278,6 +278,8 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
             { required: ["citations"] },
             { required: ["taskDelivery"] },
             { required: ["terminalResults"] },
+            { required: ["taskResults"] },
+            { required: ["taskResultsReplySourceEventId"] },
             { required: ["assistantCorrectionSourceEventId"] },
             { required: ["assistantCorrectionChoices"] },
             { required: ["assistantCorrectionAnswerEventId"] },
@@ -315,6 +317,16 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
         description: "Current Assistant only. For a direct summary, list exact Request IDs and versions. Write a concise milestone with the project name, change and verification. The server adds exact result links and records coverage atomically. Keep raw worker output in its trace. Leave out results already delivered and retry with only fresh results if a concurrent delivery wins. An explicitly requested recap can be an ordinary reply.",
         items: { type: "object", additionalProperties: false, required: ["requestId", "version"],
           properties: { requestId: {type: "string", minLength: 1, maxLength: 200}, version: {type: "integer", minimum: 1} } },
+      },
+      taskResults: {
+        type: "array", minItems: 1, maxItems: 20,
+        description: "Current Assistant only. For a private report, identify each current verified Task by taskId and resultVerification.receiptId (or its legacy revision as a string). The server appends each exact saved result and evidence link. Use text for your editorial summary. For an explicitly requested recap of previously delivered work, send an ordinary reply.",
+        items: { type: "object", additionalProperties: false, required: ["taskId", "receipt"],
+          properties: { taskId: {type: "string", minLength: 1, maxLength: 200}, receipt: {type: "string", minLength: 1, maxLength: 200} } },
+      },
+      taskResultsReplySourceEventId: {
+        type: "string", minLength: 1, maxLength: 200,
+        description: "With taskResults only, the exact current human message ID explicitly asking for this first report. Omit on task watches. A separate recap of already published results is an ordinary reply.",
       },
       taskDelivery: { type: "string", enum: ["final", "blocked"], description: "Operator-task outcome: final requires the whole human objective complete and all tracked results integrated. blocked requires an actionable blocking Decision; the task waits for its answer. Batch completion or remaining implementation is progress: continue. Grants no permissions and cancels no delegated work." },
       artifactIds: {

@@ -862,7 +862,9 @@ test("a scheduled watch retains its zone and wake after restart and edits in pla
   assert.equal(updated.target.nextCheckAt,"2026-11-01T15:00:00.000Z");
 });
 
-test("explicitly queued Assistant sends preserve separate Branch watches", async t => {
+for (const combined of [false,true]) test(combined
+  ? "one editorial Assistant delivery closes two independently verified Branch tasks"
+  : "explicitly queued Assistant sends preserve separate Branch watches", async t => {
   const {withFixture, until}=await import('../shared/fixture.mjs');
   const taskByText = new Map();
   let assistantId, releaseFirst, firstStarted, releaseSecond, secondActive, store;
@@ -908,9 +910,21 @@ test("explicitly queued Assistant sends preserve separate Branch watches", async
       const busyRun = store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status='running'").get(assistantId);
       assert(busyRun);
       releaseSecond();
+      let reportInput;
+      if (combined) {
+        await until(() => [...taskByText.values()].every(({taskId}) =>
+          store.sqlite.prepare("SELECT json_type(details_json,'$.resultVerification') verified FROM assistant_tasks WHERE id=?")
+            .get(taskId)?.verified==='object'), 'two exact verified results before final report');
+        reportInput = await send('Publish the first combined report for both samples.','ordinary-final-report');
+      }
       const replies=await until(async()=>{
         const detail=await f.detail(assistantId,'/api/branches/engine');
         const updates=detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-task-result:'));
+        if (combined) {
+          const report = detail.messages.filter(message=>message.text.startsWith('The two independent samples are ready.'));
+          return report.length===1 && [...taskByText.values()].every(({taskId}) =>
+            store.sqlite.prepare("SELECT state FROM assistant_tasks WHERE id=?").get(taskId)?.state==='completed') && detail.messages;
+        }
         return updates.length===2 && detail.messages;
       },'two verified result notices');
       const runs=(await f.detail(assistantId,'/api/branches/engine')).runs;
@@ -925,17 +939,29 @@ test("explicitly queued Assistant sends preserve separate Branch watches", async
         assert(latency>=0 && latency<=5000,'wake is enqueued after settlement within five seconds');
         const lease=store.sqlite.prepare(`SELECT r.created_at FROM scheduler_run_activations a
           JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=?`).get(activationId);
-        const result=replies.find(message=>message.text.startsWith('Verified: '+text));
+        const result=replies.find(message=>combined ? message.text.includes('Verified: '+text) : message.text.startsWith('Verified: '+text));
         assert(result);
         t.diagnostic(JSON.stringify({settlementToEnqueueMs:latency,
           enqueueToLeaseMs:Date.parse(lease.created_at)-Date.parse(wake.created_at),
           leaseToReplyMs:Date.parse(result.createdAt)-Date.parse(lease.created_at)}));
         assert.equal(replies.filter(message=>message.text===text).length,1);
         assert.equal(replies.filter(message=>message.text.startsWith('Saved: '+text)).length,1);
-        assert.equal(replies.filter(message=>message.text.startsWith('Verified: '+text)).length,1);
+        assert.equal(replies.filter(message=>message.text.includes('Verified: '+text)).length,1);
+        if (combined) {
+          assert.ok(result.text.includes('#assistant-task='+entry.taskId));
+          assert.equal(store.sqlite.prepare(`SELECT communication_id FROM assistant_report_sources
+            WHERE speaker_agent_id=? AND source_key GLOB ?`).get(assistantId,`task-result:${entry.taskId}:*`).communication_id,
+            result.communicationEventId);
+        }
         const wakes=f.turns.filter(turn=>turn.agentId===assistantId &&
           (turn.input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./)?.[1] ?? '').includes(entry.taskId));
-        assert.equal(wakes.length,1);
+        if (!combined) assert.equal(wakes.length,1);
+      }
+      if (combined) {
+        const report = replies.find(message => message.text.startsWith('The two independent samples are ready.'));
+        const reply = store.sqlite.prepare(`SELECT state,satisfied_communication_id FROM required_reply_obligations
+          WHERE source_activation_id=?`).get(reportInput.deliveryId);
+        assert.deepEqual(reply,{state:'satisfied',satisfied_communication_id:report.communicationEventId});
       }
       assert.equal(f.steers.length,0);
     } finally { releaseFirst?.(); releaseSecond?.(); }
@@ -950,19 +976,46 @@ test("explicitly queued Assistant sends preserve separate Branch watches", async
       const taskTool=args=>call('ponderosa_assistant_task',args);
       const branch=args=>call('ponderosa_branches',args);
       const wakes=input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./);
-      if(wakes){
-        for(const taskId of JSON.parse(wakes[1])){
+      const finalReport = combined && input.prompt.includes('Publish the first combined report for both samples.');
+      if(wakes || finalReport){
+        const ready = [];
+        const taskIds = combined ? [...taskByText.values()].map(entry=>entry.taskId) : JSON.parse(wakes[1]);
+        for(const taskId of taskIds){
           const {task}=await taskTool({operation:'get',taskId});
+          if (task.state==='completed') continue;
           const {target}=task.watches.find(watch=>watch.target.kind==='execution');
           const {execution}=await branch({operation:'execution',branchId:target.branchId,executionId:target.id});
           assert.equal(execution.state,'completed');
           const evidence=task.evidence.find(item=>item.referenceId===execution.id);
           assert(evidence);
           const result='Verified: '+task.outcome;
-          await taskTool({operation:'update',taskId,revision:task.revision,patch:{result}});
-          await taskTool({operation:'notify',taskId,evidenceId:evidence.id,text:result});
-          const {task:published} = await taskTool({operation:'get',taskId});
-          await taskTool({operation:'update',taskId,revision:published.revision,patch:{state:'completed'}});
+          const {task:verified} = await taskTool({operation:'update',taskId,revision:task.revision,patch:{result}});
+          const notice = {operation:'notify',taskId,evidenceId:evidence.id,text:result};
+          if (combined) ready.push({verified,notice});
+          else {
+            await taskTool(notice);
+            await taskTool({operation:'update',taskId,revision:verified.revision,patch:{state:'completed'}});
+          }
+        }
+        if (ready.length && finalReport) {
+          assert.equal(ready.length,2);
+          const taskResults = ready.map(({verified}) => ({taskId:verified.id,receipt:verified.resultVerification.receiptId}));
+          const [taskResultsReplySourceEventId] = JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+          const report = {intent:'direct_to_user',text:'The two independent samples are ready.',taskResults,taskResultsReplySourceEventId};
+          const stale = await session.tool('ponderosa_message',{...report,taskResults:[taskResults[0],{...taskResults[1],receipt:'stale'}]});
+          assert.equal(stale.success,false);
+          const wrongSource = await session.tool('ponderosa_message',{...report,
+            taskResultsReplySourceEventId:taskByText.get('Verify the workflow').communicationEventId});
+          assert.equal(wrongSource.success,false);
+          assert.match(wrongSource.text,/exact current, unblocked human reply/);
+          const publication = await call('ponderosa_message',report);
+          const retry = await call('ponderosa_message',{...report,text:'Different editorial wrapper for the same verified results.'});
+          assert.equal(retry.eventId,publication.eventId);
+          assert.equal(retry.replayed,true);
+          for (const {verified,notice} of ready) {
+            assert.equal((await taskTool(notice)).communicationEventId,publication.eventId);
+            await taskTool({operation:'update',taskId:verified.id,revision:verified.revision,patch:{state:'completed'}});
+          }
         }
         return;
       }
@@ -2359,4 +2412,195 @@ test("Assistant skips a pending acknowledgement after publishing that assignment
     providerRunPlan:()=>({hold:true,output:false}),
     assistantIntakeOracle:async ()=>'{"kind":"assignment"}',
   });
+});
+
+test("a verified Branch watch settles the exact human reply before recovery", async t => {
+  const {withFixture, until} = await import('../shared/fixture.mjs');
+  let assistantId, store, target, unrelated, published, release, recoveredWithWatch, unrelatedPublished;
+  let projectionInterrupted = false;
+  const baseline = process.env.PONDEROSA_BASELINE_WORKFLOW_19 === '1';
+  const mount = process.env.PONDEROSA_MOUNT_WORKFLOW_19 === '1';
+  const gateResolved = new Promise(resolve => { release = resolve; });
+  await withFixture(t, async f => {
+    assistantId = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app.agentId;
+    const path = '/api/branches/engine/agents/' + assistantId;
+    try {
+      f.ok(await f.api('POST', path + '/messages', {
+        text:'Set up the unrelated sample.', idempotencyKey:'workflow-19-unrelated',
+      }));
+      await until(() => unrelated, 'unrelated watch set up');
+      await f.settled(assistantId, [], '/api/branches/engine');
+      const human = f.ok(await f.api('POST', path + '/messages', {
+        text:'Run the sample Branch and report the verified outcome.', idempotencyKey:'workflow-19',
+      }));
+      await until(() => target, 'owned Branch created by Assistant');
+      // Align only the unrelated wake's availability with a baseline recovery
+      // when one exists. Both activations and their outcomes come from the Engine.
+      assert.match(unrelated.taskId,/^[a-f0-9-]+$/u);
+      assert.match(human.deliveryId,/^[a-f0-9-]+$/u);
+      store.sqlite.exec(`CREATE TEMP TRIGGER coalesce_workflow19_watch AFTER INSERT ON agent_activations
+        WHEN NEW.kind='assistant_task_watch'
+          AND json_extract(NEW.payload_json,'$.taskId')='${unrelated.taskId}'
+        BEGIN
+          UPDATE agent_activations SET available_at=COALESCE((
+            SELECT a.available_at FROM required_reply_obligations o JOIN agent_activations a ON a.id=o.recovery_activation_id
+            WHERE o.source_activation_id='${human.deliveryId}' AND o.state='recovery_pending'
+          ),NEW.available_at) WHERE id=NEW.id;
+        END`);
+      for (const id of [target,unrelated.executionId]) {
+        const gate = await until(async () => f.ok(await f.api('GET','/api/branch-executions/'+id))
+          .gates.find(candidate => candidate.state === 'waiting'), 'sample gate');
+        f.ok(await f.api('POST','/api/branch-gates/'+gate.id+'/resolve',
+          {commandKey:'workflow-19-approve-'+id,expectedRevision:gate.revision,decision:'approve'}));
+      }
+      release();
+      await until(() => published, 'verified canonical watch publication');
+      const obligation = () => store.sqlite.prepare(`
+        SELECT o.* FROM required_reply_obligations o JOIN activation_sources s
+          ON s.activation_id=o.source_activation_id AND s.source_kind='communication'
+        WHERE s.source_id IN (?,?) AND o.agent_id=? ORDER BY o.created_at LIMIT 1`)
+        .get(human.communicationEventId, `dispatch:${human.communicationEventId}:${assistantId}`, assistantId);
+      await until(() => obligation() && obligation().state !== 'pending', 'terminal original reply state');
+      const original = obligation();
+      const recovery = original?.recovery_activation_id && await until(() => {
+        const successor = store.sqlite.prepare(`SELECT o.* FROM required_reply_obligations o
+          JOIN scheduler_run_activations a ON a.run_id=o.run_id WHERE a.activation_id=?`)
+          .get(original.recovery_activation_id);
+        return successor?.state === 'satisfied' && successor;
+      }, 'explicit missing-required-reply recovery');
+      await until(() => unrelatedPublished, 'unrelated watch independently delivered');
+      const messages = (await f.settled(assistantId, [], '/api/branches/engine')).messages;
+      t.diagnostic(JSON.stringify({original,recovery,published,recoveredWithWatch,unrelatedPublished,
+        resultMessages:messages.filter(m=>m.text.includes('Sample outcome verified')).map(m=>m.communicationEventId)}));
+      assert.equal(original.state,'satisfied');
+      assert.equal(original.satisfied_communication_id,published);
+      assert.equal(original.recovery_activation_id,null);
+      assert.deepEqual(messages.filter(m=>m.text.includes('Sample outcome verified')).map(m=>m.communicationEventId),[published]);
+      assert.equal(recoveredWithWatch,undefined);
+      assert.notEqual(unrelatedPublished,published);
+      await f.reopen();
+      const reopened = await f.detail(assistantId,'/api/branches/engine');
+      assert.deepEqual(reopened.messages.filter(m=>m.text.includes('Sample outcome verified')).map(m=>m.communicationEventId),[published]);
+      assert.equal(obligation().satisfied_communication_id,published);
+      assert(projectionInterrupted);
+      if (mount) {
+        const {createRequire} = await import('node:module');
+        const {chromium} = createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
+        const origin = await f.listen();
+        const browser = await chromium.launch({headless:true,
+          executablePath:process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome'});
+        try {
+          const context = await browser.newContext({serviceWorkers:'block'});
+          await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+          const page = await context.newPage();
+          await page.goto(origin+'/assistant',{waitUntil:'domcontentloaded'});
+          const replies = page.locator('[data-assistant-layout] .chat-message-frame')
+            .filter({hasText:'Sample outcome verified'});
+          await replies.first().waitFor({timeout:18000});
+          assert.equal(await replies.count(),1);
+          await page.reload();
+          await replies.first().waitFor({timeout:18000});
+          assert.equal(await replies.count(),1);
+          t.diagnostic('Mounted Assistant showed one Workflow 19 result before and after browser reload.');
+        } finally { await browser.close(); }
+      }
+    } finally { release(); }
+  }, {
+    ...(mount ? {webDist:new URL('../../apps/web/dist',import.meta.url).pathname} : {}),
+    storeFactory:directory=>{
+      store = new AgentStore(directory);
+      const append = store.appendCommunicationEvent.bind(store);
+      store.appendCommunicationEvent = event => {
+        if (!baseline && !projectionInterrupted && event.text.startsWith('Sample outcome verified')) {
+          projectionInterrupted = true;
+          throw Error('Fixture interrupted projection after commit');
+        }
+        return append(event);
+      };
+      return store;
+    }, providerRunPlan:({agentId,input})=>{
+    if(agentId!==assistantId) return;
+    return {run:async session=>{
+      const call = async (name,args)=>{
+        const response = await session.tool(name,args);
+        assert(response.success,response.text);
+        return JSON.parse(response.text);
+      };
+      const branch = args=>call('ponderosa_branches',args);
+      const taskTool = args=>call('ponderosa_assistant_task',args);
+      if (target) {
+        const due = input.prompt.includes('Assistant watch wakes for task IDs:') && input.prompt.includes(unrelated.taskId);
+        if (input.prompt.includes('without publishing this source')) {
+          recoveredWithWatch = due;
+          await call('ponderosa_message',{intent:'direct_to_user',text:'Sample outcome verified in recovery.'});
+        }
+        if (due) {
+          const {task} = await taskTool({operation:'get',taskId:unrelated.taskId});
+          const evidence = task.evidence.find(item=>item.referenceId===unrelated.executionId && item.state==='completed');
+          const result = 'The unrelated sample passed.';
+          const {task:verified} = await taskTool({operation:'update',taskId:task.id,revision:task.revision,patch:{result}});
+          const receipt = await taskTool({operation:'notify',taskId:task.id,evidenceId:evidence.id,text:result});
+          await taskTool({operation:'update',taskId:task.id,revision:verified.revision,patch:{state:'completed'}});
+          unrelatedPublished = receipt.communicationEventId;
+        }
+        return;
+      }
+      const [communicationEventId] = JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+      const prelude = !unrelated;
+      const name = prelude ? 'Unrelated sample' : 'Workflow 19';
+      const key = operation => `${name}:${operation}`;
+      const {task} = await taskTool({operation:'create',assignment:{
+        communicationEventId, outcome:name, acceptanceCriteria:['Read the exact completed sample execution'],
+      }});
+      const {branchId,draftRevision} = await branch({operation:'create',name,idempotencyKey:key('create')});
+      const edited = await branch({operation:'save',branchId,versionId:'',draftRevision,idempotencyKey:key('save'),
+        definition:{schema:'ponderosa.branch.v1',name,entry:'review',trigger:{kind:'manual'},
+          steps:[{id:'review',kind:'human_gate',prompt:'Approve disposable sample',editable:false}],controls:[],edges:[],
+          policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}},bindings:{agents:{},directories:{}}});
+      const saved = await branch({operation:'publish',branchId,versionId:'',draftRevision:edited.draftRevision,idempotencyKey:key('publish')});
+      const {executionId} = await branch({operation:'test',branchId,versionId:saved.versionId,bindingRevisionId:saved.bindingRevisionId,
+        input:'Workflow 19 sample',idempotencyKey:key('test'),taskId:task.id});
+      if (prelude) {
+        await call('ponderosa_message',{text:'I started the unrelated sample.'});
+        unrelated = {taskId:task.id,executionId};
+        return;
+      }
+      target = executionId;
+      await gateResolved;
+      const current = await until(async ()=>{
+        const {task:latest} = await taskTool({operation:'get',taskId:task.id});
+        return latest.evidence.some(item=>item.referenceId===executionId && item.state==='completed') && latest;
+      }, 'completed watch evidence in the original Run');
+      const evidence = current.evidence.find(item=>item.referenceId===executionId && item.state==='completed');
+      const {execution} = await branch({operation:'execution',branchId,executionId});
+      assert.equal(execution.state,'completed');
+      const result = 'Sample outcome verified from the exact Branch execution.';
+      const {task:verified} = await taskTool({operation:'update',taskId:task.id,revision:current.revision,patch:{result}});
+      const notice = {operation:'notify',taskId:task.id,evidenceId:evidence.id,text:result};
+      if (!baseline) {
+        assert.match(task.id,/^[a-f0-9-]+$/u);
+        store.sqlite.exec(`CREATE TEMP TRIGGER fail_workflow19_coverage BEFORE INSERT ON assistant_report_sources
+          WHEN NEW.source_key GLOB 'task-result:${task.id}:*'
+          BEGIN SELECT RAISE(ABORT,'fixture coverage failure'); END`);
+        try {
+          const failed = await session.tool('ponderosa_assistant_task',notice);
+          assert.equal(failed.success,false);
+          assert.match(failed.text,/fixture coverage failure/);
+          assert.equal(store.sqlite.prepare("SELECT id FROM runtime_communications WHERE id GLOB ?")
+            .get(`assistant-watch-task-result:${task.id}:*`),undefined);
+        } finally { store.sqlite.exec('DROP TRIGGER fail_workflow19_coverage'); }
+      }
+      const first = await taskTool(notice);
+      if (!baseline) assert.equal(first.recovering,true);
+      assert.deepEqual(await taskTool(notice),{communicationEventId:first.communicationEventId,replayed:true});
+      if (!baseline) {
+        const direct = await call('ponderosa_message',{intent:'direct_to_user',text:'Reviewed the sample.',
+          taskResults:[{taskId:task.id,receipt:verified.resultVerification.receiptId}]});
+        assert.equal(direct.eventId,first.communicationEventId);
+        assert.equal(direct.replayed,true);
+      }
+      await taskTool({operation:'update',taskId:task.id,revision:verified.revision,patch:{state:'completed'}});
+      published = first.communicationEventId;
+    }};
+  }});
 });

@@ -1,5 +1,5 @@
-import { ownedChatPath, projectAgentPath, type AssistantTaskOwner } from "@ponderosa/core";
-import type { AgentStore, AssistantTaskStore } from "@ponderosa/agents";
+import { BRANCH_FINISHED_STATES, TERMINAL_REQUEST_STATES, ownedChatPath, projectAgentPath, type AssistantTask, type AssistantTaskOwner } from "@ponderosa/core";
+import type { AgentStore, AssistantTaskStore, CoordinationV3Store } from "@ponderosa/agents";
 import { requestUpdateCommunicationEventId } from "./request-update-communication.js";
 
 export const executionResultKey = (executionId: string, versionId: string, state: string) =>
@@ -18,6 +18,44 @@ export function recordAssistantResult(store: AgentStore, speaker: string, key: s
   store.sqlite.prepare("INSERT INTO assistant_report_sources VALUES(?,?,?,?)").run(speaker, key, communicationId, at);
 }
 
+export function assistantTaskResultCoverage(task: AssistantTask, key: string) {
+  return {taskId:task.id, resultKey:key, sourceEventId:task.communicationEventId,
+    verifiedRevision:task.resultVerification!.revision, sources:task.resultVerification!.sources, result:task.result!};
+}
+
+export function commitAssistantTaskResult(store: AgentStore, coordination: CoordinationV3Store,
+  task: AssistantTask, key: string, communicationId: string, at: string,
+  runAuthorization: Parameters<CoordinationV3Store["requireCurrentPromptInjection"]>[0], steeringInjectionId: string | null): void {
+  const existing = reportedAssistantResult(store,task.agentId,key);
+  if (existing && existing !== communicationId) throw Error("The verified result already has a canonical publication");
+  if (!existing) recordAssistantResult(store,task.agentId,key,communicationId,at);
+
+  // A milestone can be published before the whole task is ready. Only a
+  // verified follow-through result with settled native dependencies answers it.
+  const correction = task.corrections?.at(-1);
+  const watches = task.watches.filter(({event,commitment,target}) => event === 'terminal' && commitment === 'follow_through' &&
+    (target.kind === 'execution' || (target.kind === 'request' &&
+      (!correction || target.id === correction.requestId) && !coordination.getRequest(target.id)?.recoverySuccessorRequestId)));
+  const sources = task.resultVerification!.sources;
+  if (!watches.some(({target}) => target.kind === 'execution'
+    ? sources.includes(executionResultKey(target.id,target.versionId,'completed'))
+    : target.kind === 'request' && sources.includes(requestResultKey(target.id,coordination.getRequest(target.id)?.version ?? -1)))) return;
+  if (watches.some(({target}) => {
+    if (target.kind === 'request') {
+      const request = coordination.getRequest(target.id);
+      return !request || !TERMINAL_REQUEST_STATES.has(request.state);
+    }
+    if (target.kind !== 'execution') return true;
+    const execution = store.sqlite.prepare('SELECT state FROM branch_executions WHERE id=? AND branch_id=? AND version_id=?')
+      .get(target.id,target.branchId,target.versionId) as {state:string} | undefined;
+    return !BRANCH_FINISHED_STATES.some(state=>state===execution?.state);
+  })) return;
+  coordination.settleVerifiedAssistantReply({
+    runAuthorization,steeringInjectionId,projectId:task.projectId,conversationId:task.conversationId,
+    sourceEventId:task.communicationEventId,communicationId,
+  },at);
+}
+
 /** A watched Request keeps its native handoff in the trace while Josh publishes the milestone. */
 export function assistantEditorialRequest(store: AgentStore, speaker: string, requestId: string):
   {title: string} | undefined {
@@ -31,18 +69,18 @@ export function assistantEditorialRequest(store: AgentStore, speaker: string, re
 
 /** Watched Requests can be linked in a final reply only with its exact saved result. */
 export function assistantRequestDeliveryKey(store: AgentStore, tasks: AssistantTaskStore | undefined,
-  owner: AssistantTaskOwner, requestId: string, version: number, text: string): string {
+  owner: AssistantTaskOwner, requestId: string, version: number, text: string): {key: string; task?: AssistantTask} {
   const sourceKey = requestResultKey(requestId,version);
   const watched = store.sqlite.prepare(`SELECT DISTINCT task.id FROM assistant_task_watches watch
     JOIN assistant_tasks task ON task.id=watch.task_id
     WHERE watch.target_kind='request' AND watch.target_id=? AND task.agent_id=? AND task.project_id=? AND task.conversation_id=?
       AND json_extract(watch.input_json,'$.event')='terminal'`)
     .all(requestId,owner.agentId,owner.projectId,owner.conversationId) as Array<{id:string}>;
-  if (!watched.length) return sourceKey;
+  if (!watched.length) return {key:sourceKey};
   if (watched.length === 1) {
     const task = tasks?.get(owner,watched[0]!.id);
     const verified = task?.result === text && tasks?.verifiedResultKey(task,sourceKey);
-    if (verified) return verified;
+    if (verified && task) return {key:verified,task};
   }
   throw Error("Record the verified current task revision and publish its exact saved result.");
 }
