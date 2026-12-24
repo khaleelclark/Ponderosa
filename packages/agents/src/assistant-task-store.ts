@@ -309,6 +309,13 @@ export class AssistantTaskStore {
       .get(binding.destinationProjectId,binding.workerAgentId,binding.workspaceActionId,owner.agentId,agent.spawnedByExecutionId));
   }
 
+  private workspaceReviewRequired(task: AssistantTask): boolean {
+    return (task.reviewConfirmation !== undefined &&
+      task.reviewConfirmation.instructionRevision === task.instructionRevision) ||
+      task.corrections?.at(-1)?.reviewRequired === true ||
+      task.assignments?.some(item=>item.role === "reviewer") === true;
+  }
+
   private completedResultSources(task: AssistantTask): string[] {
     const correction = task.corrections?.at(-1);
     const builder = this.latestBuilder(task);
@@ -325,8 +332,8 @@ export class AssistantTaskStore {
       if (!result) return [];
       return [target.kind === "request" ? result.key : `execution:${target.id}:${target.versionId}:completed`];
     });
-    if (builder && task.assignments?.some(item=>item.role === "reviewer")) {
-      const review = task.assignments.filter(item=>item.role === "reviewer" &&
+    if (builder && this.workspaceReviewRequired(task)) {
+      const review = task.assignments?.filter(item=>item.role === "reviewer" &&
         (correction ? item.requestId === correction.reviewRequestId :
           item.supersedesRequestId && item.instructionRevision === builder.instructionRevision)).at(-1);
       const version = review && this.exactWorkspaceReview(task,builder,review);
@@ -522,6 +529,10 @@ export class AssistantTaskStore {
         }
         if (patch.result !== undefined && suppliedText !== reviewedText) {
           throw Error("Assistant task result must match the exact worker evidence");
+        }
+        const task = this.project(row);
+        if (this.latestBuilder(task) && !this.completedResultSources(task).includes(`request:${receipt.requestId}:${version}`)) {
+          throw Error("Completion needs worker and outstanding review evidence for the exact correction revision");
         }
         details.result = reviewedText;
         details.resultRevision = latestCorrection.revision;
@@ -760,6 +771,11 @@ Exact worker result: ${result.text}`,
       if (task.revision !== revision) throw Error("The task changed. Load the current revision.");
       const details: Details = JSON.parse(this.row(owner,taskId)!.details);
       details.reviewConfirmation = {sourceEventId,instructionRevision};
+      const correction = details.corrections?.at(-1);
+      if (correction?.revision === instructionRevision) correction.reviewRequired = true;
+      if (details.resultVerification && !this.verifiedResultKey({...task,reviewConfirmation:details.reviewConfirmation})) {
+        delete details.resultVerification;
+      }
       this.db.prepare("UPDATE assistant_tasks SET details_json=?,revision=revision+1,updated_at=? WHERE id=?")
         .run(stableJson(details),now,taskId);
       return this.get(owner,taskId)!;
@@ -932,8 +948,7 @@ Exact worker result: ${result.text}`,
       const revision = previous.revision + 1;
       const correction: Correction = {sourceId:source.eventId, previousRevision:expectedRevision, revision,
         ...(resolution ? {resolution} : {}),
-        ...(previous.corrections?.at(-1)?.reviewRequired || previous.assignments?.some(item=>item.role === "reviewer")
-          ? {reviewRequired:true} : {})};
+        ...(this.workspaceReviewRequired(previous) ? {reviewRequired:true} : {})};
       const bound = this.latestBuilder(previous);
       let workBinding: AssistantTaskAssignment | undefined;
       if (bound) {
