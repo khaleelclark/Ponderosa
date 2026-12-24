@@ -1887,7 +1887,7 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    const {task}=await get(session,row);
    return call(session,{operation:'update',taskId:task.id,revision:task.revision,patch:data});
   };
-  let initialReview,correctedReview;
+  let initialReview,correctedReview,earlierAmberReceipt;
   complete(indigo.reviewer.id,JSON.stringify({accepted:false,reason:'Retain the original total in the evidence.'}));
   await run(f,store,app,async session=>{
    assert.equal((await patch(session,indigo,{resultEvidence:{requestId:receipt.requestId,version:builderVersion}})).status,409,
@@ -1897,6 +1897,8 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    correctedReview=f.ok(await call(session,{operation:'reviewCorrection',taskId:task.id,revision:task.revision,reviewerAgentId:indigo.reviewer.id})).receipt.reviewRequestId;
    const saved=f.ok(await patch(session,amber,{resultEvidence:{requestId:amber.primary.requestId,version:request(amber.primary.requestId).version}})).task;
    assert.equal(saved.resultVerification.sources.length,1,'builder-only verification existed before the human required review');
+   earlierAmberReceipt=saved.resultVerification.receiptId;
+   assert.ok(earlierAmberReceipt);
    const blocked = await f.tool(session,'ponderosa_message',{
     intent:'direct_to_user',text:'Both totals are ready.',taskResults:[
      {taskId:amber.taskId,receipt:saved.resultVerification.receiptId},
@@ -1988,11 +1990,14 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
     const progress=f.ok(await patch(session,row,{progress:'Both original and review receipts checked.'})).task;
     assert.deepEqual(progress.resultVerification,ver,'progress does not change the instruction receipt');
     assert.equal((await patch(session,row,{state:'completed'})).status,409,'publication still gates closure');
-    verified.push({row,workerRequest,ver});
+    const {taskResultRef}=await get(session,row);
+    assert.deepEqual(taskResultRef,{taskId:row.taskId,receipt:ver.receiptId});
+    verified.push({row,workerRequest,ver,taskResultRef});
    }
   });
   const reportText='AMBER and INDIGO totals are independently verified.';
-  const taskResults=verified.map(({row,ver})=>({taskId:row.taskId,receipt:ver.receiptId}));
+  const taskResults=verified.map(({taskResultRef})=>taskResultRef);
+  let sentReport;
   async function humanReply(text,callback){
    let input;
    const done=Promise.withResolvers();
@@ -2007,26 +2012,66 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    return done.promise;
   }
   const published=await humanReply('Publish one combined report for AMBER and INDIGO.',async(session,input)=>{
-   const report={intent:'direct_to_user',text:reportText,taskResults,taskResultsReplySourceEventId:input.communicationEventId};
+   const report=sentReport={intent:'direct_to_user',text:reportText,taskResults,taskResultsReplySourceEventId:input.communicationEventId};
+   const obligation=()=>store.sqlite.prepare(`SELECT state,satisfied_communication_id
+    FROM required_reply_obligations WHERE source_activation_id=?`).get(input.deliveryId);
+   const message=body=>f.tool(session,'ponderosa_message',body);
+   const refusals=[];
+   for(const wrongKey of ['verificationReceiptId','receiptId']){
+    const failure=await message({...report,taskResults:taskResults.map(({taskId,receipt})=>({taskId,[wrongKey]:receipt}))});
+    assert.equal(failure.status,400);
+    assert.match(failure.body.error,/\{taskId, receipt\}/);
+    refusals.push(failure);
+   }
+   const requestResults=verified.map(({workerRequest})=>({requestId:workerRequest,version:request(workerRequest).version}));
+   const wrongShape=await message({intent:'direct_to_user',text:reportText,
+    terminalResults:[{...requestResults[0],taskId:amber.taskId}]});
+   assert.equal(wrongShape.status,400);
+   assert.match(wrongShape.body.error,/taskResults/);
+   const wrongRoute=await message({intent:'direct_to_user',text:reportText,terminalResults:requestResults});
+   assert.equal(wrongRoute.status,409);
+   assert.match(wrongRoute.body.error,/taskResultRef into taskResults/);
+   assert.notEqual(earlierAmberReceipt,taskResults[0].receipt);
+   const stale=await message({...report,taskResults:[{taskId:amber.taskId,receipt:earlierAmberReceipt},taskResults[1]]});
+   assert.equal(stale.status,409);
+   assert.match(stale.body.error,/receipt changed/);
+   const wrongSource=await message({...report,taskResultsReplySourceEventId:confirmation.communicationEventId});
+   assert.equal(wrongSource.status,409);
+   assert.match(wrongSource.body.error,/exact current/);
+   assert.equal((await message({...report,messagePurpose:'progress'})).status,400);
+   const progressBody={intent:'direct_to_user',messagePurpose:'progress',text:'I am preparing the combined report.',idempotencyKey:'combined-progress'};
+   const progress=f.ok(await message(progressBody));
+   const progressReplay=f.ok(await message(progressBody));
+   assert.equal(progressReplay.eventId,progress.eventId);
+   assert.equal(progressReplay.replayed,true);
+   assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
    const policyPath='/api/conversations/'+indigo.chat.id+'/capabilities';
    await restrict(f,policyPath,[CAPABILITY_IDS.workspaceRead]);
    try {
-    const denied=await f.tool(session,'ponderosa_message',report);
+    assert.equal((await get(session,indigo)).taskResultRef,undefined);
+    assert.deepEqual((await get(session,amber)).taskResultRef,taskResults[0]);
+    const denied=await message(report);
     assert.equal(denied.status,409,'prepared coverage cannot be submitted after destination read revocation');
    } finally { await restrict(f,policyPath,[]); }
-   for(const {row} of verified)assert.deepEqual((await get(session,row)).deliveries,[]);
+   for(const {row,taskResultRef} of verified){
+    const readback=await get(session,row);
+    assert.deepEqual(readback.taskResultRef,taskResultRef);
+    assert.deepEqual(readback.deliveries,[]);
+    assert.ok(['open','waiting'].includes(readback.task.state));
+   }
+   assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
+   t.diagnostic(JSON.stringify({wrongField:refusals[0],wrongShape,wrongRoute,stale,wrongSource,progress:progress.eventId}));
    const first=f.ok(await f.tool(session,'ponderosa_message',report));
    const replay=f.ok(await f.tool(session,'ponderosa_message',{...report,text:'Retry the same exact receipts.'}));
    assert.equal(replay.eventId,first.eventId);
    assert.equal(replay.replayed,true);
-   const obligation=store.sqlite.prepare(`SELECT state,satisfied_communication_id
-    FROM required_reply_obligations WHERE source_activation_id=?`).get(input.deliveryId);
-   assert.deepEqual(obligation,{state:'satisfied',satisfied_communication_id:first.eventId});
+   assert.deepEqual(obligation(),{state:'satisfied',satisfied_communication_id:first.eventId});
    return first;
   });
   await run(f,store,app,async session=>{
    for(const {row,ver} of verified){
-    const {task,deliveries}=await get(session,row);
+    const {task,deliveries,taskResultRef}=await get(session,row);
+    assert.equal(taskResultRef,undefined);
     assert.equal(deliveries[0].communicationEventId,published.eventId);
     assert.deepEqual(task.resultVerification,ver);
     assert.equal(f.ok(await patch(session,row,{state:'completed'})).task.state,'completed');
@@ -2037,10 +2082,15 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    assert.equal(request(amber.primary.requestId).state,'completed','retirement retains native result history');
   });
   await f.reopen();
-  const recap=await humanReply('Please summarize those results again.',async session=>
-   f.ok(await f.tool(session,'ponderosa_message',{
-    intent:'direct_to_user',text:'Recap: AMBER and INDIGO are complete.',
-   })));
+  const recap=await humanReply('Please summarize those results again.',async(session,input)=>{
+   const reopened=f.ok(await f.tool(session,'ponderosa_message',sentReport));
+   assert.equal(reopened.eventId,published.eventId);
+   assert.equal(reopened.replayed,true);
+   assert.equal(store.sqlite.prepare('SELECT state FROM required_reply_obligations WHERE source_activation_id=?').pluck()
+    .get(input.deliveryId),'pending');
+   for(const {row} of verified)assert.equal((await get(session,row)).task.state,'completed');
+   return f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Recap: AMBER and INDIGO are complete.'}));
+  });
   assert.notEqual(recap.eventId,published.eventId);
   const detail=await f.detail(app.agentId,'/api/branches/engine');
   const report=detail.messages.filter(item=>item.text.startsWith(reportText));
@@ -2049,6 +2099,7 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   assert.match(report[0].text,/19303/);
   for(const {row} of verified)assert.ok(report[0].text.includes('#assistant-task='+row.taskId));
   assert.equal(detail.messages.filter(item=>item.text==='Recap: AMBER and INDIGO are complete.').length,1);
+  assert.equal(detail.messages.filter(item=>item.text==='I am preparing the combined report.').length,1);
   t.diagnostic(JSON.stringify({report:published.eventId,recap:recap.eventId,
    tasks:verified.map(({row,ver})=>({task:row.taskId,sources:ver.sources,revision:ver.instructionRevision}))}));
   if(webDist){

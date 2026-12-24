@@ -3,7 +3,7 @@ import { acknowledgedInputSequence } from "../request-steering-evidence.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
-import { assistantWorkLink, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion, assistantRequestDeliveryKey, assistantTaskResultCoverage, commitAssistantTaskResult, assistantProjectTitle } from "../assistant-result-delivery.js";
+import { assistantWorkLink, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion, assistantRequestDeliveryKey, assistantTaskResultCoverage, commitAssistantTaskResult, assistantProjectTitle, verifiedAssistantTaskResult } from "../assistant-result-delivery.js";
 import { requestUpdateCommunicationEventId } from "../request-update-communication.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -151,7 +151,7 @@ export function validateAgentMessageBodyShape(body: unknown): string | undefined
           Object.keys(ref).length !== 2 || typeof ref.requestId !== "string" || !ref.requestId.trim() ||
           ref.requestId.length > 200 || !Number.isSafeInteger(ref.version) || ref.version < 1) ||
         new Set(candidate.terminalResults.map(ref => requestResultKey(ref.requestId, ref.version))).size !== candidate.terminalResults.length)) {
-    return "terminalResults requires 1 to 20 unique exact Request versions on a direct_to_user message";
+    return "terminalResults takes exact {requestId, version} entries on a private reply. For a Task report use taskResults with the Task get references.";
   }
   if (candidate.taskResults !== undefined &&
       ((candidate.intent !== undefined && candidate.intent !== "direct_to_user") || candidate.delivery !== undefined ||
@@ -161,7 +161,7 @@ export function validateAgentMessageBodyShape(body: unknown): string | undefined
           Object.keys(ref).length !== 2 || typeof ref.taskId !== "string" || !ref.taskId.trim() ||
           ref.taskId.length > 200 || typeof ref.receipt !== "string" || !ref.receipt.trim() || ref.receipt.length > 200) ||
         new Set(candidate.taskResults.map(ref => ref.taskId)).size !== candidate.taskResults.length)) {
-    return "taskResults requires 1 to 20 distinct current verified Tasks on a private result message";
+    return "taskResults requires 1 to 20 distinct {taskId, receipt} entries on a private reply. Copy each Task get taskResultRef unchanged.";
   }
   if (candidate.taskResultsReplySourceEventId !== undefined &&
       (!candidate.taskResults || typeof candidate.taskResultsReplySourceEventId !== "string" ||
@@ -453,8 +453,18 @@ export function registerAgentCommunicationRoutes(
       });
     }
     const intent: "broadcast" | "direct_to_user" | "collaboration" = candidateIntent;
-    if (messagePurpose !== undefined && intent !== "collaboration") {
-      return reply.code(400).send({ error: "messagePurpose is valid only for immediate collaboration" });
+    const assistantProgress = request.body?.intent === "direct_to_user" && messagePurpose === "progress";
+    if (messagePurpose !== undefined && intent !== "collaboration" && !assistantProgress) {
+      return reply.code(400).send({ error: "Use messagePurpose for immediate collaboration or a private Assistant progress update" });
+    }
+    if (assistantProgress && (
+        workspace.getPreferences().outputApps?.speakerAgentId !== capability.agentId ||
+        !capability.conversationId || currentAuthor?.conversationId !== capability.conversationId)) {
+      return reply.code(403).send({ error: "Only the current Assistant can send private progress in its Chat" });
+    }
+    if (assistantProgress && (!text || "taskDelivery" in request.body || artifactIds || request.body.document !== undefined ||
+        "terminalResults" in request.body || "taskResults" in request.body || "assistantCorrectionSourceEventId" in request.body)) {
+      return reply.code(400).send({ error: "Send private progress as its own text message without result or clarification fields" });
     }
     const actionableCollaboration = intent === "collaboration" && (
       messagePurpose === "instruction" || messagePurpose === "question" ||
@@ -727,7 +737,7 @@ export function registerAgentCommunicationRoutes(
       keyedReplayRequiredReplyFingerprint,
       steeringFenceMatches: !requiredSteeringFence || suppliedSteeringFence === requiredSteeringFence,
     });
-    const inferredReplyFingerprint = requiredReplyAction && !taskResults
+    const inferredReplyFingerprint = requiredReplyAction && !taskResults && !assistantProgress
       ? candidateRequiredReplyFingerprint
       : undefined;
     const nativeReply = active?.voiceReply;
@@ -822,14 +832,13 @@ export function registerAgentCommunicationRoutes(
       const taskOwner = {agentId:speaker,projectId:currentAuthor.projectId,conversationId:capability.conversationId};
       if (taskResults) return taskResults.map(({taskId,receipt}) => {
         const task = tasks?.get(taskOwner,taskId);
-        const verification = task?.resultVerification;
-        const key = task && tasks?.verifiedResultKey(task);
-        if (!task || !key || !verification || receipt !== String(verification.receiptId ?? verification.revision)) {
-          throw Error("Use the current verified result receipt for each Task");
+        const verified = tasks && task && verifiedAssistantTaskResult(store,tasks,task);
+        if (!task || !verified || receipt !== verified.reference.receipt) {
+          throw Error("The Task result is unavailable or its receipt changed. Reload each authorized Task and use its current taskResultRef.");
         }
         const title = assistantProjectTitle(task.outcome).replace(/[\\`*_[\]{}<>!#|]/gu, "\\$&");
         const link = `/assistant#assistant-task=${encodeURIComponent(task.id)}`;
-        return {key,task,already:reportedAssistantResult(store,speaker,key),
+        return {key:verified.key,task,already:verified.already,
           markdown:`**${title}**\n\n${task.result}\n\n[Verified Task evidence](${link})`};
       });
       return (terminalResults ?? []).map(({requestId, version}, index) => {
@@ -1031,6 +1040,7 @@ export function registerAgentCommunicationRoutes(
             ...(taskResultsReplySourceEventId ? {taskResultsReplySourceEventId} : {}),
             ...(assistantCorrectionSourceEventId ? {assistantCorrectionSourceEventId, assistantCorrectionChoices, assistantCorrectionAnswerEventId, assistantCorrectionPromptId} : {}),
             ...(taskDelivery ? { taskDelivery } : {}),
+            ...(assistantProgress ? { messagePurpose:"progress" } : {}),
             ...(!replay ? { requestFingerprint } : {}),
             ...(inferredReplyFingerprint && !taskResultPublication
               ? { requiredReplyFingerprint: inferredReplyFingerprint, requiredReplyRequestKey: publishedReplyKey, requiredReplySourceActivationIds: sourceIds }

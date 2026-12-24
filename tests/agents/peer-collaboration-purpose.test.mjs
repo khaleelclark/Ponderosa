@@ -54,6 +54,8 @@ test('actionable collaboration steers by default while marked progress and FYIs 
   await until(()=>steerRows(store,targetRun).filter(row=>row.state==='acknowledged').length===2,'unmarked progress also steers');
   assert.equal(coordination.requiredReplyObligationsForRun(targetRun).length,beforeObligations,'peer sends create no automatic reply obligation');
   assert.equal(f.steers.filter(item=>item.agentId===a.id).length,0,'no automatic return steer');
+  const privateProgress=await f.tool(sender,'ponderosa_message',{intent:'direct_to_user',messagePurpose:'progress',text:'Assistant-only progress'});
+  assert.equal(privateProgress.status,403,JSON.stringify(privateProgress));
   const originalReply=await f.tool(sender,'ponderosa_message',{intent:'direct_to_user',text:'An operator reply'});
   assert.equal(originalReply.status,200,JSON.stringify(originalReply));
   target.finish();sender.finish();

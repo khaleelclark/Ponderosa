@@ -1,6 +1,6 @@
 import { correctionSelectionForAnswer, correctionExchangeForAnswer } from "../assistant-correction-choices.js";
 import {assistantForegroundControl, conflictsWithNamedCorrectionTarget} from "../assistant-message-intake.js";
-import { assistantProjectTitle, assistantTaskResultCoverage, assistantWorkLink, executionResultKey, commitAssistantTaskResult, reportedAssistantResult, requestResultKey } from "../assistant-result-delivery.js";
+import { assistantProjectTitle, assistantTaskResultCoverage, assistantWorkLink, executionResultKey, commitAssistantTaskResult, reportedAssistantResult, requestResultKey, verifiedAssistantTaskResult } from "../assistant-result-delivery.js";
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { assistantWorkerAvailable, CapabilityPolicyStore, type AgentStore, type AssistantTaskStore, type CoordinationV3Store } from '@ponderosa/agents';
@@ -914,10 +914,11 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
               : binding?.assistantTaskId === task.id ? {taskRevision:binding.assistantTaskRevision} : {}),
             ...(result?.text && result.version === row.version ? {text:result.text, version:result.version} : {})}];
         });
-        const sourceKey = tasks.verifiedResultKey(task);
-        const delivery = sourceKey ? finalDelivery(task,sourceKey) : undefined;
-        const deliveries = delivery ? [{sourceKey,communicationEventId:delivery.communicationEventId,result:delivery.result}] : [];
+        const verified = verifiedAssistantTaskResult(store,tasks,task);
+        const delivery = verified?.already ? finalDelivery(task,verified.key) : undefined;
+        const deliveries = delivery ? [{sourceKey:delivery.sourceKey,communicationEventId:delivery.communicationEventId,result:delivery.result}] : [];
         return {task, requestResults, deliveries,
+          ...(verified && !verified.already ? {taskResultRef:verified.reference} : {}),
           href:`/assistant#assistant-task=${encode(task.id)}`, feedback:taskFeedback(task)};
       }
       if (operation === 'host') {

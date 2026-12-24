@@ -1,4 +1,4 @@
-import { BRANCH_FINISHED_STATES, TERMINAL_REQUEST_STATES, ownedChatPath, projectAgentPath, type AssistantTask, type AssistantTaskOwner } from "@ponderosa/core";
+import { BRANCH_FINISHED_STATES, TERMINAL_REQUEST_STATES, ownedChatPath, projectAgentPath, type AssistantTask, type AssistantTaskOwner, type AssistantTaskResultReference } from "@ponderosa/core";
 import type { AgentStore, AssistantTaskStore, CoordinationV3Store } from "@ponderosa/agents";
 import { requestUpdateCommunicationEventId } from "./request-update-communication.js";
 
@@ -11,6 +11,15 @@ export function reportedAssistantResult(store: AgentStore, speaker: string, key:
   const saved = store.sqlite.prepare("SELECT communication_id id FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key=?")
     .get(speaker, key) as { id: string } | undefined;
   return saved?.id;
+}
+
+export function verifiedAssistantTaskResult(store: AgentStore, tasks: AssistantTaskStore, task: AssistantTask):
+  {key: string; reference: AssistantTaskResultReference; already?: string} | undefined {
+  const verification = task.resultVerification;
+  const key = verification && tasks.verifiedResultKey(task);
+  if (!key || !verification) return;
+  return {key, reference:{taskId:task.id,receipt:String(verification.receiptId ?? verification.revision)},
+    already:reportedAssistantResult(store,task.agentId,key)};
 }
 
 /** Use in the same SQLite transaction as the canonical delivery. */
@@ -79,10 +88,11 @@ export function assistantRequestDeliveryKey(store: AgentStore, tasks: AssistantT
   if (!watched.length) return {key:sourceKey};
   if (watched.length === 1) {
     const task = tasks?.get(owner,watched[0]!.id);
-    const verified = task?.result === text && tasks?.verifiedResultKey(task,sourceKey);
-    if (verified && task) return {key:verified,task};
+    const verified = task && tasks?.verifiedResultKey(task,sourceKey);
+    if (!verified || !task) throw Error("No current verified Task result matches this Request. Reload the Task and verify its current evidence.");
+    if (task.result === text) return {key:verified,task};
   }
-  throw Error("Record the verified current task revision and publish its exact saved result.");
+  throw Error("For an editorial or combined Task report, load each Task with ponderosa_assistant_task get and copy taskResultRef into taskResults. terminalResults requires an exact saved result.");
 }
 
 export function assistantWorkLink(chat: {id: string; projectId: string; branchId?: string | null; executionId?: string | null},

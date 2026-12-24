@@ -314,19 +314,19 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
       },
       terminalResults: {
         type: "array", minItems: 1, maxItems: 20, uniqueItems: true,
-        description: "Current Assistant only. For a direct summary, list exact Request IDs and versions. Write a concise milestone with the project name, change and verification. The server adds exact result links and records coverage atomically. Keep raw worker output in its trace. Leave out results already delivered and retry with only fresh results if a concurrent delivery wins. An explicitly requested recap can be an ordinary reply.",
+        description: "Current Assistant only. Publish exact Request results by ID and version. Use taskResults for editorial Task reports. The server adds evidence links. Omit delivered results or send an ordinary recap if requested.",
         items: { type: "object", additionalProperties: false, required: ["requestId", "version"],
           properties: { requestId: {type: "string", minLength: 1, maxLength: 200}, version: {type: "integer", minimum: 1} } },
       },
       taskResults: {
         type: "array", minItems: 1, maxItems: 20,
-        description: "Current Assistant only. For a private report, identify each current verified Task by taskId and resultVerification.receiptId (or its legacy revision as a string). The server appends each exact saved result and evidence link. Use text for your editorial summary. For an explicitly requested recap of previously delivered work, send an ordinary reply.",
+        description: "For a private Assistant report covering one or more Tasks, copy each Task get taskResultRef unchanged into taskResults. The server appends each saved result and evidence link. Use text for your summary.",
         items: { type: "object", additionalProperties: false, required: ["taskId", "receipt"],
           properties: { taskId: {type: "string", minLength: 1, maxLength: 200}, receipt: {type: "string", minLength: 1, maxLength: 200} } },
       },
       taskResultsReplySourceEventId: {
         type: "string", minLength: 1, maxLength: 200,
-        description: "With taskResults only, the exact current human message ID explicitly asking for this first report. Omit on task watches. A separate recap of already published results is an ordinary reply.",
+        description: "With taskResults, use the exact current human report request ID. Omit on task watches.",
       },
       taskDelivery: { type: "string", enum: ["final", "blocked"], description: "Operator-task outcome: final requires the whole human objective complete and all tracked results integrated. blocked requires an actionable blocking Decision; the task waits for its answer. Batch completion or remaining implementation is progress: continue. Grants no permissions and cancels no delegated work." },
       artifactIds: {
@@ -343,7 +343,7 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
         items: { type: "string", minLength: 1, maxLength: 200 },
         description: "Stable Agent IDs, required even for one collaboration/next_run recipient. Immediate recipients require intent:collaboration; next_run omits intent.",
       },
-      messagePurpose: { type: "string", enum: ["instruction", "question", "progress", "fyi"], description: "Immediate collaboration: instruction/question steers; progress/fyi is visible without interruption. Omission steers." },
+      messagePurpose: { type: "string", enum: ["instruction", "question", "progress", "fyi"], description: "Collaboration: instruction/question steers; progress/fyi is visible without interruption. Omission steers. Private Assistant progress keeps the human reply pending." },
       urgency: { type: "string", enum: ["ordinary", "urgent"] },
       expiresAt: {
         type: "string", minLength: 1, maxLength: 100, format: "date-time",
