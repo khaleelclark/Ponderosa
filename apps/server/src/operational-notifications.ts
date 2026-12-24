@@ -101,6 +101,7 @@ export function createOperationalNotifications(context: OperationalNotifications
     });
     return issue;
   };
+  const deferredFailureProjects = new Set<string>();
   const reconcileCommunicationFailureNotifications = (): void => {
     for (const failure of communicationAttentionActivations()) {
       const key = `communication-delivery:${failure.id}:${failure.terminalOutcome ?? failure.state}`;
@@ -109,6 +110,16 @@ export function createOperationalNotifications(context: OperationalNotifications
       // Intent, not priority or rendered text, keeps internal Collaboration out
       // of the operator notification tree.
       if (!failure.communicationEventId || failure.communicationIntent === "collaboration") continue;
+      // Startup can quarantine a Project before the delivery ledger is reconciled.
+      // Leave its failures and Decisions intact for the next healthy projection.
+      if (!store.getProject(failure.projectId)) {
+        if (!deferredFailureProjects.has(failure.projectId)) {
+          context.logError({ projectId: failure.projectId }, "Delivery notification deferred: Project projection unavailable");
+          deferredFailureProjects.add(failure.projectId);
+        }
+        continue;
+      }
+      deferredFailureProjects.delete(failure.projectId);
       const conversationId = failure.scopeKey?.startsWith("conversation:")
         ? failure.scopeKey.slice("conversation:".length)
         : undefined;
