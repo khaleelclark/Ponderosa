@@ -269,3 +269,142 @@ test('Assistant Delete rechecks native admission after review and rolls back its
     t.diagnostic('A new execution invalidated the first review. A native failure rolled back the second receipt, and the same Decision then safely admitted one deletion.');
   });
 });
+
+test('Assistant reviews only the exact saved Branch result approved by the operator', async t => {
+  await withAssistant(t, async ({f, send, approve, plan, wait, store, branches, assistant}) => {
+    const post = async (path, body) => f.ok(await f.api('POST',path,body));
+    const target = branches().create('Saved resident result',randomUUID());
+    const chat = f.ok(await f.api('POST',`/api/branches/${target.id}/chats`,{label:'Resident work',defaultEngine:'codex'},
+      {'idempotency-key':randomUUID()}));
+    const resident = await post(`/api/branches/engine/projects/${chat.projectId}/agents`,{
+      title:'Resident',conversationId:chat.id,engine:'codex',idempotencyKey:randomUUID(),
+    });
+    branches().deploy({chatId:'',branchId:target.id,expectedVersionId:'',idempotencyKey:'publish',
+      definition:definition(target.name,[{id:'work',kind:'agent',target:{kind:'persistent_agent',ref:'resident'},
+        instructions:'Return the saved fixture result.'}]),
+      bindings:{agents:{resident:resident.id},directories:{}}});
+    const output = 'A saved result for operator review.';
+    let turns=0;
+    f.plans.set(resident.id,[{output:false,run:async session=>{
+      turns++;
+      session.events.push({type:'text',delta:output+'\n\n',presentation:'progress'});
+    }}]);
+    const execution = await post(`/api/branches/${target.id}/executions`,{input:'Review fixture',occurrenceKey:randomUUID()});
+    const detail = await wait(()=>{
+      const detail=branches().detail(execution.id);
+      return detail.execution.effectiveStatus==='needs_attention'&&detail;
+    },'saved result awaiting review');
+    const ids={branchId:target.id,executionId:execution.id,stepExecutionId:detail.steps[0].id};
+    const saved=branches().savedResultCandidate(execution.id,ids.stepExecutionId);
+    assert.equal(saved.text,output);
+    assert.equal(saved.finalResult,false);
+    const operatorPreview=f.ok(await f.api('GET',`/api/branch-executions/${execution.id}/steps/${ids.stepExecutionId}/saved-result`));
+    if(operatorPreview.reason){
+      assert.match(operatorPreview.reason,/lacks an exact native final-result receipt/);
+      assert.equal(operatorPreview.sourceRunId,saved.sourceRunId);
+      assert.equal(operatorPreview.text,output);
+    }
+    assert.equal((await f.api('POST','/api/agent-branches',{operation:'inspect_saved_result',...ids})).status,401);
+    let decision, applied;
+    plan(async session=>{
+      const tool=(args,status)=>branchTool(f,session,{...ids,...args},status);
+      const preview=await tool({operation:'inspect_saved_result'});
+      assert.equal(preview.sourceRunId,saved.sourceRunId);
+      assert.equal(preview.preview,output);
+      assert.match(preview.reason,/lacks an exact native final-result receipt/);
+      const {executionRevision,sourceRunId,outputHash}=preview;
+      const selection={executionRevision,sourceRunId,outputHash,disposition:'completed'};
+      const request={operation:'request_saved_result_review',...selection,idempotencyKey:'saved-review'};
+      await tool({...request,executionRevision:executionRevision+1},409);
+      await tool({...request,outputHash:'0'.repeat(64)},409);
+      decision=await tool(request);
+      assert.equal(decision.state,'awaiting_approval');
+      assert.deepEqual(await tool(request),decision);
+      await tool({operation:'apply_saved_result_review',...selection,decisionId:decision.decisionId},409);
+    });
+    await send();
+    await wait(()=>decision,'saved result Decision');
+    await f.settled(assistant.agentId,[],'/api/branches/engine');
+    const [pending]=f.ok(await f.api('GET','/api/branches/engine/decisions?id='+decision.decisionId));
+    assert.match(pending.context,/A saved result for operator review/);
+    assert.ok(pending.context.includes(saved.sourceRunId));
+    assert.equal(pending.approvalScope.kind,'assistant_branch_lifecycle');
+    assert.equal(pending.approvalScope.action,'review_saved_result');
+    await f.reopen();
+    plan(async session=>{
+      const tool=(args,status)=>branchTool(f,session,{...ids,...args},status);
+      const db=store().sqlite;
+      const preview=await tool({operation:'inspect_saved_result'});
+      const {executionRevision,sourceRunId,outputHash}=preview;
+      const apply={operation:'apply_saved_result_review',executionRevision,sourceRunId,outputHash,
+        disposition:'completed',decisionId:decision.decisionId};
+      await tool({...apply,disposition:'blocked'},409);
+      const open=()=>db.prepare('SELECT state FROM coordination_requests WHERE id=?').pluck().get(saved.requestId);
+      assert.equal(open(),'open');
+      db.prepare('UPDATE branch_executions SET revision=revision+1 WHERE id=?').run(execution.id);
+      try {
+        const current=await tool({operation:'inspect_saved_result'});
+        assert.equal(current.executionRevision,executionRevision+1);
+        await tool(apply,409);
+        assert.match((await tool({...apply,executionRevision:current.executionRevision},409)).error,/approved result selection changed/);
+        assert.equal(open(),'open');
+      } finally {
+        db.prepare('UPDATE branch_executions SET revision=? WHERE id=?').run(executionRevision,execution.id);
+      }
+      const date=new Date().toISOString();
+      const unknown=db.prepare(`INSERT INTO provider_operation_outbox
+        (run_id,operation,idempotency_key,payload_json,state,available_at,created_at,updated_at,dead_lettered_at)
+        VALUES(?,'interrupt',?,'{}','failed',?,?,?,?)`).run(sourceRunId,randomUUID(),date,date,date,date).lastInsertRowid;
+      try {
+        const held=await tool({operation:'inspect_saved_result'});
+        assert.equal(held.canReview,false);
+        assert.match(held.reason,/inconsistent or unsettled delivery/);
+        await tool(apply,409);
+        assert.equal(open(),'open');
+      } finally {
+        db.prepare('DELETE FROM provider_operation_outbox WHERE id=?').run(unknown);
+      }
+      db.prepare('UPDATE agents SET conversation_id=NULL WHERE id=?').run(resident.id);
+      try {
+        await tool({operation:'inspect_saved_result'},404);
+        await tool(apply,404);
+        assert.equal(open(),'open');
+      } finally {
+        db.prepare('UPDATE agents SET conversation_id=? WHERE id=?').run(chat.id,resident.id);
+      }
+      const policies=new CapabilityPolicyStore(db);
+      policies.put({scopeKind:'agent',scopeId:resident.id,expectedRevision:0,restrictedCapabilityIds:[CAPABILITY_IDS.workspaceRead]});
+      try {
+        await tool({operation:'inspect_saved_result'},404);
+        await tool(apply,404);
+        assert.equal(open(),'open');
+      } finally {
+        policies.put({scopeKind:'agent',scopeId:resident.id,expectedRevision:1,restrictedCapabilityIds:[]});
+      }
+      db.exec(`CREATE TEMP TRIGGER fail_saved_review_receipt BEFORE INSERT ON workspace_agent_actions
+        WHEN NEW.operation='branches.apply_saved_result_review'
+        BEGIN SELECT RAISE(ABORT,'fixture interrupted before review commit'); END`);
+      try {
+        assert.match((await tool(apply,400)).error,/fixture interrupted before review commit/);
+        assert.equal(open(),'open');
+      } finally {
+        db.exec('DROP TRIGGER fail_saved_review_receipt');
+      }
+      const result=await tool(apply);
+      assert.equal(result.replayed,false);
+      assert.equal((await tool(apply)).replayed,true);
+      applied=true;
+    });
+    await approve(decision.decisionId);
+    await wait(()=>applied,'exact Decision applied in later Run');
+    const done=await wait(()=>{
+      const detail=branches().detail(execution.id);
+      return detail.execution.state==='completed'&&detail;
+    },'reviewed result sealed');
+    assert.equal(done.sealedResults.length,1);
+    assert.equal(done.sealedResults[0].result.output,output);
+    assert.equal(turns,1);
+    assert.equal(store().sqlite.prepare(`SELECT count(*) FROM coordination_request_updates
+      WHERE request_id=? AND actor_id='branch-result-recovery' AND resulting_state='completed'`).pluck().get(saved.requestId),1);
+  });
+});

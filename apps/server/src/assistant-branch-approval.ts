@@ -107,7 +107,8 @@ export function assistantBranchApproval(workspace:WorkspaceStore, owner:Owner) {
       decision = prior;
     } else {
       const prompt = { mode:'approval' as const,
-        question:input.action==='enable'?'Enable this workflow?':'Permanently delete this workflow?',
+        question:input.action==='review_saved_result'?'Record this saved workflow result?':
+          input.action==='enable'?'Enable this workflow?':'Permanently delete this workflow?',
         context:input.context, options:[{id:'approve',label:'Approve'},{id:'decline',label:'Decline'}], allowOther:false,
       };
       if (decisionPayloadError(prompt)) throw refusal('This exact workflow review is too large for one Decision.',413);

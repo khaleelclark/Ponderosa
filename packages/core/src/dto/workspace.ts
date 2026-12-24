@@ -749,7 +749,7 @@ export interface DecisionDto {
     }>;
   } | {
     kind: "assistant_branch_lifecycle";
-    action: "enable" | "delete";
+    action: "enable" | "delete" | "review_saved_result";
     branchId: string;
     assistantEpoch: number;
     reviewHash: string;

@@ -1,4 +1,4 @@
-import {hasExactBranchRecoveryProof} from './branch-result-recovery-proof.js';
+import {inspectExactBranchRecoveryProof} from './branch-result-recovery-proof.js';
 import {persistentBranchResultOwner} from './branch-result-resident-owner.js';
 import { branchAdmissionHeld, branchAdmissionHoldsExecution } from "./branch-admission-hold.js";
 import {readBranchExpertCopy,reserveBranchExpertCopy,sealBranchExpertSnapshot,bindBranchExpertCopy,reserveBranchExpertChat,reserveBranchExpertImport,reviewBranchExpertAccess,reserveBranchExpertFinal,sealBranchExpertFinal,verifyBranchExpertFinal,renewBranchExpertSnapshot,renewBranchExpertFinal,resumeBranchExpertSnapshot,type BranchExpertCopyReceipt} from "./branch-expert-copy.js";
@@ -64,6 +64,9 @@ import { CapabilityPolicyStore } from "./capability-policy-store.js";
 import {activeAgentProductSql} from './product-scope-sql.js';
 
 type Row = Record<string, any>;
+type SavedBranchResult = {requestId:string;sourceRunId:string;reportId:string;outputSeq:number;text:string;
+  outputHash:string;finalResult:boolean;canComplete:boolean};
+type SavedBranchOwner = {projectId:string;agentId:string;conversationId:string;requiresUserCommunication?:boolean};
 const MERGE_TARGET_STATES:readonly string[]=['queued','running','waiting','completed'];
 /** Durable diagnostic key for a Branch's final deletion step. */
 export const branchDeletionErrorResourceId=(id:string):string=>`branch-finalize:${id}`;
@@ -3959,28 +3962,12 @@ export class BranchStore {
   private recoverExactResult(execution:BranchExecutionDto,attempt:Row,step:BranchStep,now:string):void {
     if(step.kind!=='agent'||step.requireUserCommunication||
        (step.target.kind!=='persistent_agent'&&step.target.kind!=='ephemeral_agent')||!this.functionalReady(execution.id))return;
-    const persistentRequestId=step.target.kind==='persistent_agent'?attempt.request_id as string:undefined;
     const saved=this.savedResultCandidate(execution.id,attempt.step_execution_id);
     if(!saved?.finalResult||saved.requestId!==attempt.request_id)return;
-    const resident=persistentRequestId?persistentBranchResultOwner(this.sqlite,persistentRequestId):undefined;
-    if(persistentRequestId&&(resident?.executionId!==execution.id||resident.stepExecutionId!==attempt.step_execution_id))return;
-    const owner=persistentRequestId?resident:this.row(`SELECT request.project_id AS projectId,request.recipient_agent_id AS agentId,
-      request.conversation_id AS conversationId FROM branch_resources resource
-      JOIN coordination_requests request ON request.id=?
-        AND request.recipient_agent_id=resource.root_agent_id AND request.conversation_id=resource.chat_id
-      JOIN agents agent ON agent.id=request.recipient_agent_id AND agent.project_id=request.project_id
-        AND agent.conversation_id=request.conversation_id AND agent.deleted_at IS NULL
-      WHERE resource.execution_id=? AND resource.step_execution_id=?
-        AND resource.state='active' AND resource.retry_draining=0`,attempt.request_id,execution.id,attempt.step_execution_id);
-    if(!owner)return;
-    if(step.stateWrites?.length){
-      try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),
-        this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,{failed:false,output:saved.text});}
-      catch{return;}
-    }
-    const proof=hasExactBranchRecoveryProof(this.sqlite,{...saved,agentId:owner.agentId,projectId:owner.projectId,
-      conversationId:owner.conversationId,persistentRequestId});
-    if(!proof)return;
+    const owner=this.savedResultOwner(execution.id,attempt.step_execution_id,step,saved.requestId);
+    if(!owner||owner.requiresUserCommunication||!this.validSavedStateWrites(execution,step,saved.text))return;
+    const proof=this.savedResultProof(step,saved,owner);
+    if(!('sourceFence' in proof))return;
     const outcome=this.coordination.recordExactBranchResult({...saved,...proof,now});
     if(outcome.state!=='completed')throw Error('Exact Branch Request result could not be recorded');
     const terminal=this.row(`SELECT id FROM coordination_request_updates WHERE request_id=? AND resulting_version=?
@@ -3998,7 +3985,65 @@ export class BranchStore {
     },now);
   }
 
-  savedResultCandidate(executionId:string,stepExecutionId:string):{requestId:string;sourceRunId:string;reportId:string;outputSeq:number;text:string;outputHash:string;finalResult:boolean;canComplete:boolean}|undefined {
+  private savedResultOwner(executionId:string,stepExecutionId:string,step:Extract<BranchStep,{kind:'agent'}>,
+    requestId:string):SavedBranchOwner|undefined {
+    if(step.target.kind==='persistent_agent'){
+      const resident=persistentBranchResultOwner(this.sqlite,requestId);
+      return resident?.executionId===executionId&&resident.stepExecutionId===stepExecutionId?resident:undefined;
+    }
+    if(step.target.kind!=='ephemeral_agent')return;
+    return this.row(`SELECT request.project_id AS projectId,request.recipient_agent_id AS agentId,
+      request.conversation_id AS conversationId FROM branch_resources resource
+      JOIN coordination_requests request ON request.id=?
+        AND request.recipient_agent_id=resource.root_agent_id AND request.conversation_id=resource.chat_id
+      JOIN agents agent ON agent.id=request.recipient_agent_id AND agent.project_id=request.project_id
+        AND agent.conversation_id=request.conversation_id AND agent.deleted_at IS NULL
+      WHERE resource.execution_id=? AND resource.step_execution_id=?
+        AND resource.state='active' AND resource.retry_draining=0`,requestId,executionId,stepExecutionId) as SavedBranchOwner|undefined;
+  }
+
+  private validSavedStateWrites(execution:BranchExecutionDto,step:Extract<BranchStep,{kind:'agent'}>,text:string):boolean {
+    if(!step.stateWrites?.length)return true;
+    try {
+      branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),
+        this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,{failed:false,output:text});
+      return true;
+    } catch {return false;}
+  }
+
+  private savedResultProof(step:Extract<BranchStep,{kind:'agent'}>,saved:SavedBranchResult,owner:SavedBranchOwner) {
+    return inspectExactBranchRecoveryProof(this.sqlite,{...saved,...owner,
+      persistentRequestId:step.target.kind==='persistent_agent'?saved.requestId:undefined});
+  }
+
+  inspectSavedResult(executionId:string,stepExecutionId:string) {
+    const saved=this.savedResultCandidate(executionId,stepExecutionId);
+    if(!saved)return;
+    const execution=this.execution(executionId)!;
+    const {step_id:stepId}=this.row('SELECT step_id FROM branch_step_executions WHERE id=?',stepExecutionId)!;
+    const step=this.definition(execution).steps.find(item=>item.id===stepId) as Extract<BranchStep,{kind:'agent'}>;
+    const owner=this.savedResultOwner(executionId,stepExecutionId,step,saved.requestId);
+    if(!owner)return {saved,reason:'The original Agent, Chat or current attempt no longer matches the pinned step.'} as const;
+    const proof=this.savedResultProof(step,saved,owner);
+    if('reason' in proof)return {saved,owner,reason:proof.reason} as const;
+    if(!this.functionalReady(executionId))return {saved,owner,reason:'The execution is paused for an admission or checkpoint hold.'} as const;
+    if(!this.row(`SELECT 1 FROM branch_attempts attempt JOIN branch_step_executions step ON step.id=attempt.step_execution_id
+      JOIN branch_paths path ON path.id=step.path_id AND path.execution_id=step.execution_id
+      WHERE attempt.request_id=? AND attempt.purpose='step' AND path.state IN ('active','waiting')
+        AND NOT EXISTS(SELECT 1 FROM branch_gates gate WHERE gate.step_execution_id=step.id AND gate.state='waiting')`,saved.requestId))
+      return {saved,owner,reason:'The current path or step still requires separate intervention.'} as const;
+    const stateWritesValid=this.validSavedStateWrites(execution,step,saved.text);
+    const canComplete=saved.canComplete&&stateWritesValid;
+    const reason=!saved.canComplete?'The step requires a separate Communication to the operator.':
+      !stateWritesValid?'The saved output does not satisfy the step’s declared state writes.':
+      !saved.finalResult?'The saved text lacks an exact native final-result receipt.':
+      'The native final result passes automatic proof and is awaiting reconciliation.';
+    const requestVersion:number=this.row('SELECT version FROM coordination_requests WHERE id=?',saved.requestId)!.version;
+    return {saved,owner,reason,review:{executionRevision:execution.revision,versionId:execution.versionId,
+      bindingRevisionId:execution.bindingRevisionId,requestVersion,sourceFence:proof.sourceFence,canComplete}} as const;
+  }
+
+  savedResultCandidate(executionId:string,stepExecutionId:string):SavedBranchResult|undefined {
     const execution=this.execution(executionId);
     if(!execution||!['queued','running','waiting'].includes(execution.state))return;
     const stepRow=this.row('SELECT step_id FROM branch_step_executions WHERE id=? AND execution_id=?',stepExecutionId,executionId);

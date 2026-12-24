@@ -2,8 +2,8 @@ import type Database from 'better-sqlite3';
 import type {BranchBindings,BranchDefinition} from '@ponderosa/core';
 import {payloadHash} from './coordination-v3-canonical-json.js';
 
-type ResidentOwner = {agentId:string;projectId:string;conversationId:string;executionId:string;stepExecutionId:string};
-type OwnerPins = ResidentOwner & {stepId:string; definitionJson:string;definitionHash:string;bindingsJson:string;bindingsHash:string};
+type ResidentOwner = {agentId:string;projectId:string;conversationId:string;executionId:string;stepExecutionId:string;requiresUserCommunication:boolean};
+type OwnerPins = Omit<ResidentOwner,'requiresUserCommunication'> & {stepId:string; definitionJson:string;definitionHash:string;bindingsJson:string;bindingsHash:string};
 
 /** Only an ordinary resident bound to the waiting execution can own a generationless result. */
 export function persistentBranchResultOwner(db:Database.Database,requestId:string):ResidentOwner|undefined {
@@ -43,9 +43,9 @@ export function persistentBranchResultOwner(db:Database.Database,requestId:strin
   const bindings=JSON.parse(bindingsJson) as BranchBindings;
   if(payloadHash(definition)!==definitionHash||payloadHash(bindings)!==bindingsHash)return;
   const step=definition.steps.find(node=>node.id===stepId);
-  if(step?.kind==='agent'&&step.target.kind==='persistent_agent'&&!step.requireUserCommunication&&
+  if(step?.kind==='agent'&&step.target.kind==='persistent_agent'&&
      step.jobHandling!=='copy'&&step.jobHandling!=='steer'&&Object.hasOwn(bindings.agents,step.target.ref)&&
-     bindings.agents[step.target.ref]===owner.agentId)return owner;
+     bindings.agents[step.target.ref]===owner.agentId)return {...owner,requiresUserCommunication:step.requireUserCommunication===true};
  }catch {
   // Corrupt or absent pins leave the saved result for review.
  }

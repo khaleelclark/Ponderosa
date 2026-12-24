@@ -54,6 +54,11 @@ const fields = {
   retry_attempt: ['branchId', 'executionId', 'attemptId', 'executionRevision', 'reason', 'idempotencyKey'],
   resume_checkpoint: ['branchId', 'executionId', 'interruptionId', 'idempotencyKey'],
   execution: ['branchId', 'executionId', 'cursor'],
+  inspect_saved_result: ['branchId', 'executionId', 'stepExecutionId'],
+  request_saved_result_review: ['branchId', 'executionId', 'stepExecutionId', 'executionRevision', 'sourceRunId', 'outputHash',
+    'disposition', 'idempotencyKey'],
+  apply_saved_result_review: ['branchId', 'executionId', 'stepExecutionId', 'executionRevision', 'sourceRunId', 'outputHash',
+    'disposition', 'decisionId'],
   create: ['name', 'idempotencyKey'],
   validate: ['branchId', 'versionId', 'bindingRevisionId', 'draftRevision', 'definition', 'bindings', 'configureTrigger'],
   save: ['branchId', 'versionId', 'bindingRevisionId', 'definition', 'bindings', 'configureTrigger', 'idempotencyKey', 'draftRevision'],
@@ -121,7 +126,7 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
       const operation = text(body, 'operation') as Operation;
       if (!Object.hasOwn(fields, operation)) throw failure('Unknown Branches operation', 400);
       exactObjectFields(body, ['operation', 'steeringInjectionId', ...fields[operation]], 'Branches action');
-      const read = ['list', 'inspect', 'history', 'execution', 'list_chats', 'list_residents'].includes(operation);
+      const read = ['list', 'inspect', 'history', 'execution', 'list_chats', 'list_residents', 'inspect_saved_result'].includes(operation);
       const required: string[] = [CAPABILITY_IDS.workspaceRead];
       if (!read) required.push(CAPABILITY_IDS.workspaceStartWork);
       if (operation === 'create_chat') required.push(CAPABILITY_IDS.workspaceCreateChat);
@@ -261,20 +266,20 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
           versions: body.versionId === undefined ? branches.versions(branch!.id) : undefined,
           href: branchLink(branch!.id) };
       }
+      const readableArtifact = (project: string, encodedId: string): boolean => {
+        try {
+          const artifactId = decodeURIComponent(encodedId);
+          return store.operatorCanReadProjectArtifact(project, artifactId) &&
+            store.agentCanReadProjectArtifact(project, artifactId, cap.agentId);
+        } catch { return false; }
+      };
       if (operation === 'execution') {
         const id = text(body, 'executionId');
         if (branches.execution(id)?.branchId !== branchId) throw failure('Execution not found in this workflow', 404);
         const cursor = body.cursor === undefined ? undefined : text(body, 'cursor', 2000);
         const detail = branches.detail(id, cursor)!;
-        const readable = (project: string, encodedId: string): boolean => {
-          try {
-            const artifactId = decodeURIComponent(encodedId);
-            return store.operatorCanReadProjectArtifact(project, artifactId) &&
-              store.agentCanReadProjectArtifact(project, artifactId, cap.agentId);
-          } catch { return false; }
-        };
         const output = (value?: string) => value?.replace(artifactPath, (link, project, artifactId) =>
-          readable(project, artifactId) ? link : '[restricted artifact]').slice(0, 1024);
+          readableArtifact(project, artifactId) ? link : '[restricted artifact]').slice(0, 1024);
         const execution = detail.execution;
         return {
           execution: { id, branchId: execution.branchId, versionId: execution.versionId,
@@ -286,7 +291,7 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
             const publication = sealed ? branchPublishedResult(step.result?.output)?.publication : undefined;
             const artifacts = sealed ? branchResultFiles(step.result).filter(file => {
               const match = file.href.matchAll(artifactPath).next().value;
-              return match && readable(match[1]!, match[2]!);
+              return match && readableArtifact(match[1]!, match[2]!);
             }) : [];
             return {
               id: step.id, stepId: step.stepId, state: step.state, sealedResultId: step.sealedResultId,
@@ -304,6 +309,45 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
           })),
           nextCursor: detail.nextCursor,
         };
+      }
+
+      function requireSavedResultOwner(agentId:string,chatId:string,executionId:string) {
+        const owner = activeChatResourceOwner(store,'agent',agentId);
+        if (!owner || owner.branchId!==branchId || (owner.executionId!==null&&owner.executionId!==executionId) ||
+            store.getAgent(agentId)?.conversationId!==chatId ||
+            store.sqlite.prepare('SELECT 1 FROM chat_archives WHERE conversation_id=? AND archived_at IS NOT NULL').get(chatId) ||
+            [policies.resolveForChat(chatId),policies.resolveForAgent(agentId)]
+              .some(policy=>required.some(id=>policy.restrictedCapabilityIds.includes(id)))) {
+          throw failure('Saved result owner unavailable or restricted',404);
+        }
+      }
+      function savedResultSelection() {
+        const id=text(body,'executionId'), stepId=text(body,'stepExecutionId');
+        const execution=branches.execution(id);
+        if(execution?.branchId!==branchId || !store.sqlite.prepare(
+          'SELECT 1 FROM branch_step_executions WHERE execution_id=? AND id=?').get(id,stepId))
+          throw failure('Step not found in this workflow execution',404);
+        return {id,stepId,execution:execution!};
+      }
+      function inspectSavedResult(id:string,stepId:string) {
+        const inspected=branches.inspectSavedResult(id,stepId);
+        if(!inspected)return;
+        if(!inspected.owner)throw failure('Saved result owner unavailable or restricted',404);
+        const {owner,saved}=inspected;
+        requireSavedResultOwner(owner.agentId,owner.conversationId,id);
+        if([...saved.text.matchAll(artifactPath)].some(match=>!readableArtifact(match[1]!,match[2]!)))
+          throw failure('The saved result refers to an unavailable or restricted artifact',404);
+        const preview=saved.text.length>2048?saved.text.slice(0,2048)+'…':saved.text;
+        return {...inspected,owner,preview};
+      }
+      if(operation==='inspect_saved_result'){
+        const {id,stepId,execution}=savedResultSelection();
+        const inspected=inspectSavedResult(id,stepId);
+        if(!inspected)return {available:false,reason:'No current saved result has exact original Request and Run evidence.'};
+        const {saved,review,reason,preview}=inspected;
+        return {available:true,sourceRunId:saved.sourceRunId,outputHash:saved.outputHash,executionRevision:execution.revision,
+          canReview:Boolean(review),canComplete:review?.canComplete??false,reason,preview,
+          href:executionLink(branchId!,id,stepId)};
       }
 
       if (branchId === speaker.branchId) {
@@ -360,7 +404,7 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
           ...(operation==='diff'?{preview:branches.preview(input)}:{}) };
       }
 
-      const applyDecision = operation==='enable' || operation==='delete';
+      const applyDecision = operation==='enable' || operation==='delete' || operation==='apply_saved_result_review';
       const key = applyDecision ? text(body,'decisionId') : text(body,'idempotencyKey',128).trim();
       const action = 'branches.' + operation;
       const actionId = 'assistant-branches:' + hash([cap.agentId, action, key]);
@@ -389,6 +433,55 @@ export function registerAgentBranchesActions(app: FastifyInstance, context: Cont
         insertReceipt.run(actionId, cap.agentId, cap.runId, action, key, fingerprint, JSON.stringify(receipt), new Date().toISOString());
       }
       const approval = () => assistantBranchApproval(context.workspace,speaker);
+      if(operation==='request_saved_result_review'||operation==='apply_saved_result_review'){
+        const {id,stepId}=savedResultSelection();
+        const expectedRevision=integer('executionRevision');
+        const sourceRunId=text(body,'sourceRunId'),outputHash=text(body,'outputHash',64);
+        const disposition=body.disposition;
+        if(!/^[0-9a-f]{64}$/.test(outputHash)||(disposition!=='completed'&&disposition!=='blocked'))
+          throw failure('Invalid saved result review selection',400);
+        const href=executionLink(branchId!,id,stepId);
+        function reviewSelection() {
+          const inspected=inspectSavedResult(id,stepId);
+          if(!inspected?.review)throw failure(inspected?.reason??'No current saved result is available for review.',409);
+          const {saved,owner,reason,preview,review}=inspected;
+          if(expectedRevision!==review.executionRevision||sourceRunId!==saved.sourceRunId||outputHash!==saved.outputHash)
+            throw failure('The execution or saved result changed. Inspect it before requesting review.',409);
+          if(disposition==='completed'&&!review.canComplete)throw failure(reason,409);
+          const reviewHash=hash({branchId,id,stepId,review,owner,disposition,sourceRunId,outputHash,
+            requestId:saved.requestId,reportId:saved.reportId,outputSeq:saved.outputSeq,reason});
+          return {reviewHash,owner,reason,preview};
+        }
+        if(!applyDecision){
+          const {reviewHash,reason,preview}=reviewSelection();
+          const cursor=context.workspace.cursor();
+          const result=approval().request({action:'review_saved_result',branchId:branchId!,key,reviewHash,
+            runId:cap.runId,coordinationRunId:cap.v3SchedulerRunId,
+            context:[`Workflow ${branchId}, execution ${id}, step ${stepId} (revision ${expectedRevision})`,
+              `Original Run ${sourceRunId}. Record as ${disposition}.`,reason,
+              'Saved text preview (worker output)', '', '    '+JSON.stringify(preview)].join('\n')});
+          context.publishWorkspaceSince(cursor);
+          return {...result,href};
+        }
+        const applied=branches.unitTransaction(()=>{
+          assertSourceAccess();
+          requireBranch(branchId!);
+          coordinationV3.requireCurrentPromptInjection(authorization,injection);
+          const scope=approval().approved(key,'review_saved_result',branchId!);
+          const prior=priorReceipt();
+          if(prior){
+            requireSavedResultOwner(prior.agentId!,prior.chatId!,id);
+            return {execution:branches.execution(id)!,replayed:true};
+          }
+          const {reviewHash,owner}=reviewSelection();
+          if(scope.reviewHash!==reviewHash)throw failure('The approved result selection changed. Request a fresh review.',409);
+          const result=branches.recoverSavedResult(id,stepId,{commandKey:actionId,expectedRevision,sourceRunId,outputHash,disposition});
+          record({...branchReceipt(branch!),executionId:id,agentId:owner.agentId,chatId:owner.conversationId});
+          return {execution:result.execution,replayed:false};
+        }).immediate();
+        if(!applied.replayed)context.notify();
+        return {executionId:id,state:applied.execution.state,revision:applied.execution.revision,replayed:applied.replayed,href};
+      }
       if (operation==='request_enable' || operation==='request_delete') {
         const current = exactEditableBranch();
         const action = operation==='request_enable' ? 'enable' : 'delete';
