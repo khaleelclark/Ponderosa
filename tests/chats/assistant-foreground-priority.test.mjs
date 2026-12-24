@@ -428,10 +428,13 @@ test('idle intake leaves isolated questions alone and releases a timed-out burst
   });
 });
 
-test('ordinary Codex turns hand off exact new assignments and yield to the queued question',fixtureTestOptions,async t=>{
+for (const clarification of [false,true]) test(clarification
+  ? 'a typed clarification prevents delegation of the exact ambiguous correction'
+  : 'ordinary Codex turns hand off exact new assignments and yield to the queued question',fixtureTestOptions,async t=>{
   let store,native;
   const baseline=process.env.PONDEROSA_TEST_NATIVE_HANDOFF_BASELINE==='1';
-  const texts=['Calculate the synthetic rail budget.','Calculate the synthetic lodging budget.','What is six times seven?'];
+  const texts=['Calculate the synthetic rail budget.','Calculate the synthetic lodging budget.',
+    clarification ? 'Use 716 for that one.' : 'What is six times seven?'];
   await withFixture(t,async f=>{
     const {app:owner}=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
     f.ok(await f.api('PUT',`/api/branches/output-apps/${owner.agentId}/schedule`,{
@@ -448,10 +451,10 @@ test('ordinary Codex turns hand off exact new assignments and yield to the queue
     assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_runs WHERE agent_id=?').get(owner.agentId).n,0);
     const starts=async()=> (await native.requests()).filter(entry=>entry.method==='turn/start');
     const taskFor=source=>store.sqlite.prepare('SELECT id FROM assistant_tasks WHERE communication_id=?').get(source);
-    const tool=async(threadId,name,args)=>{
+    const tool=async(threadId,name,args,keepTurnOpen=name!=='ponderosa_message')=>{
       const replies=async()=> (await native.requests()).filter(entry=>entry.toolResponse);
       const offset=(await replies()).length;
-      await native.sendTool(name,args,{threadId,keepTurnOpen:name!=='ponderosa_message'});
+      await native.sendTool(name,args,{threadId,keepTurnOpen});
       return await until(async()=> (await replies())[offset]?.toolResponse.result,'native tool receipt');
     };
     const delegate=(threadId,index)=>tool(threadId,'ponderosa_assistant_task',{operation:'delegate',
@@ -490,22 +493,57 @@ test('ordinary Codex turns hand off exact new assignments and yield to the queue
       assert.notEqual(request.agentId,owner.agentId);
       assert.equal(worker.params.model,turn.params.model);
       assert.equal(worker.params.effort,turn.params.effort);
-      const ack=await tool(thread,'ponderosa_message',{text:'Saved the assignment for the worker.'+ (i===1?' It covers lodging.':' It covers rail.')});
+      const ack=await tool(thread,'ponderosa_message',{text:'Saved the assignment for the worker.'+ (i===1?' It covers lodging.':' It covers rail.')},i===0);
       assert(ack.success,JSON.stringify(ack));
+      if(i===0) {
+        const replay=await delegate(thread,i);
+        assert(replay.success,JSON.stringify(replay));
+        assert.equal(JSON.parse(replay.contentItems[0].text).task.id,task.id,'acknowledgement preserves exact handoff replay');
+        assert((await tool(thread,'ponderosa_assistant_task',{operation:'list'},false)).success);
+      }
       measurements.push({taskId:task.id,workerId:request.agentId,foregroundObservedMs:started-resumed,
         acceptedMs,requestMs,workerMs,foregroundReplyMs:performance.now()-resumed});
     }
     const question=await until(async()=> (await mainStarts())[2],'independent question foreground turn');
-    assert.match(JSON.stringify(question.params.input),/six times seven/);
+    assert.match(JSON.stringify(question.params.input),clarification ? /Use 716 for that one/ : /six times seven/);
     assert.equal(new Set(measurements.map(item=>item.workerId)).size,2);
     for(const item of measurements) assert(store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE agent_id=? AND status='running'").get(item.workerId));
     const questionMs=performance.now()-resumed;
-    assert((await tool(thread,'ponderosa_message',{text:'The answer is 42.'})).success);
+    const replyText=clarification ? 'Which task should use 716?' : 'The answer is 42.';
+    const typedQuestion=clarification ? {assistantCorrectionSourceEventId:receipts[2].communicationEventId,
+      assistantCorrectionChoices:measurements.map(({taskId},i)=>{
+        const {revision}=store.sqlite.prepare('SELECT revision FROM assistant_tasks WHERE id=?').get(taskId);
+        return {taskId,revision,label:i===0?'Rail budget':'Lodging budget'};
+      })} : {};
+    const publication=await tool(thread,'ponderosa_message',{text:replyText,...typedQuestion},true);
+    assert(publication.success,JSON.stringify(publication));
+    const obligation=store.sqlite.prepare(`SELECT state,satisfied_communication_id receipt
+      FROM required_reply_obligations WHERE source_activation_id=?`).get(receipts[2].deliveryId);
+    assert.equal(obligation.state,'satisfied');
+    assert(obligation.receipt);
+    const sourceState=()=>store.sqlite.prepare(`SELECT payload_json FROM agent_activations WHERE id=?`).get(receipts[2].deliveryId);
+    const outbox=()=>store.sqlite.prepare('SELECT id,event_kind FROM activation_outbox WHERE activation_id=? ORDER BY id')
+      .all(receipts[2].deliveryId);
+    const before=sourceState(), outboxBefore=outbox();
+    const refused=await delegate(thread,2);
+    assert.equal(refused.success,false,JSON.stringify(refused));
+    assert.equal(JSON.parse(refused.contentItems[0].text).statusCode,409);
+    assert.deepEqual(sourceState(),before);
+    assert.deepEqual(outbox(),outboxBefore);
     assert.equal(taskFor(receipts[2].communicationEventId),undefined);
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM coordination_requests WHERE communication_event_id=?').get(receipts[2].communicationEventId).n,0);
     assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_intake_inputs').get().n,0);
-    const reply=(await f.detail(owner.agentId,prefix)).messages.filter(m=>m.text==='The answer is 42.');
-    assert.equal(reply.length,1);
+    if (clarification) {
+      const typed=store.sqlite.prepare(`SELECT id FROM runtime_communications
+        WHERE project_id=? AND json_extract(payload_json,'$.assistantCorrectionSourceEventId')=?`)
+        .all(owner.projectId,receipts[2].communicationEventId);
+      assert.deepEqual(typed,[{id:obligation.receipt}]);
+    } else {
+      const reply=(await f.detail(owner.agentId,prefix)).messages.filter(m=>m.text===replyText);
+      assert.equal(reply.length,1);
+    }
     const questionReplyMs=performance.now()-resumed;
+    assert((await tool(thread,'ponderosa_assistant_task',{operation:'list'},false)).success);
     const terminal=await until(()=>{
       const rows=store.sqlite.prepare(`SELECT a.activation_id,r.terminal_at FROM scheduler_run_activations a
         JOIN scheduler_runs r ON r.id=a.run_id WHERE r.status='completed'

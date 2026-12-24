@@ -83,6 +83,13 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       AND NOT EXISTS (SELECT 1 FROM activation_sources other
         WHERE other.activation_id=a.id AND other.source_kind<>'communication')
     LIMIT 1`);
+  const pendingForegroundReply = store.sqlite.prepare(`
+    SELECT 1 FROM required_reply_obligations
+    WHERE run_id=? AND source_activation_id=? AND agent_id=? AND project_id=? AND scope_key=?
+      AND state='pending' AND delivery_phase='initial' AND terminal_at IS NULL
+      AND satisfied_communication_id IS NULL AND interim_communication_id IS NULL
+      AND blocking_decision_id IS NULL AND recovery_activation_id IS NULL
+      AND json_extract(reply_authority_json,'$.intent')='direct_to_user'`);
   const saveForegroundAssignment = store.sqlite.prepare(`UPDATE agent_activations
     SET payload_json=json_set(payload_json,'$.assistantDisposition','assignment','$.assistantAcknowledgementTaskId',?),
       updated_at=? WHERE id=? AND state='attached' AND json_extract(payload_json,'$.assistantDisposition') IS NULL`);
@@ -751,6 +758,12 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           if (wait === 'access') throw failure('Assistant assignment access is restricted.',403);
           const prior = tasks.taskForSource(current,id);
           if (prior && bound.taskId !== prior) throw failure('This source already owns a Task.',409);
+          // A saved handoff is replayable after its acknowledgement. A new
+          // handoff needs the exact source's untouched initial reply obligation.
+          if (!prior && !pendingForegroundReply.get(runAuthorization.runId,bound.id,current.agentId,current.projectId,
+            'conversation:'+current.conversationId)) {
+            throw failure('This input has already been answered or handed off.',409);
+          }
           const task = tasks.create(current,input);
           if (!prior && !saveForegroundAssignment.run(task.id,new Date().toISOString(),bound.id).changes) {
             throw failure('The foreground source has already been settled.',409);
