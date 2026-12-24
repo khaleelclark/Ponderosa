@@ -1790,7 +1790,8 @@ test('busy Assistant routes exact next-Run settings Send to foreground with no a
 });
 
 test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correction to the exact builder',options,t=>{
- let store, assistantId, confirmationPlan, creationPlan;
+ let store, assistantId, confirmationPlan, creationPlan, reportPlan;
+ const webDist=process.env.PONDEROSA_TEST_AMBER_INDIGO_WEB_DIST;
  return withFixture(t,async f=>{
   const app=await assistant(f), route='/api/branches/assistant/tasks';
   assistantId=app.agentId;
@@ -1815,7 +1816,7 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
      }}));
      const start=agent=>f.tool(session,'ponderosa_workspace_start_work',{chatId:chat.id,
       ...(agent ? {agentId:agent.id} : {title:name+' builder',engine:'codex'}),
-      text:'Build or review '+name,idempotencyKey:randomUUID()});
+      text:(agent?.id===reviewer.id?'Review ':'Build ')+name,idempotencyKey:randomUUID()});
      const primary=f.ok(await start(worker)), review=f.ok(await start(reviewer));
      worker ??= store.getAgent(primary.agentId);
      assert.notEqual(primary.projectId,app.projectId);
@@ -1896,6 +1897,15 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    correctedReview=f.ok(await call(session,{operation:'reviewCorrection',taskId:task.id,revision:task.revision,reviewerAgentId:indigo.reviewer.id})).receipt.reviewRequestId;
    const saved=f.ok(await patch(session,amber,{resultEvidence:{requestId:amber.primary.requestId,version:request(amber.primary.requestId).version}})).task;
    assert.equal(saved.resultVerification.sources.length,1,'builder-only verification existed before the human required review');
+   const blocked = await f.tool(session,'ponderosa_message',{
+    intent:'direct_to_user',text:'Both totals are ready.',taskResults:[
+     {taskId:amber.taskId,receipt:saved.resultVerification.receiptId},
+     {taskId:indigo.taskId,receipt:'not-yet-reviewed'},
+    ],
+   });
+   assert.equal(blocked.status,409,'the blocked sibling prevents partial combined publication');
+   assert.deepEqual((await get(session,amber)).deliveries,[]);
+   assert.deepEqual((await get(session,indigo)).deliveries,[]);
   });
   assert.equal(request(correctedReview).payload.reviewedRequestId,receipt.requestId);
   assert.equal(request(correctedReview).payload.reviewedRequestVersion,builderVersion);
@@ -1981,14 +1991,44 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
     verified.push({row,workerRequest,ver});
    }
   });
+  const reportText='AMBER and INDIGO totals are independently verified.';
+  const taskResults=verified.map(({row,ver})=>({taskId:row.taskId,receipt:ver.receiptId}));
+  async function humanReply(text,callback){
+   let input;
+   const done=Promise.withResolvers();
+   reportPlan={text,plan:{output:false,run:async session=>{
+    try {
+     await until(()=>input,'durable human report request');
+     done.resolve(await callback(session,input));
+    } catch(error){done.reject(error);}
+   }}};
+   input=f.ok(await f.api('POST','/api/branches/engine/agents/'+app.agentId+'/messages',
+    {text,idempotencyKey:randomUUID()}));
+   return done.promise;
+  }
+  const published=await humanReply('Publish one combined report for AMBER and INDIGO.',async(session,input)=>{
+   const report={intent:'direct_to_user',text:reportText,taskResults,taskResultsReplySourceEventId:input.communicationEventId};
+   const policyPath='/api/conversations/'+indigo.chat.id+'/capabilities';
+   await restrict(f,policyPath,[CAPABILITY_IDS.workspaceRead]);
+   try {
+    const denied=await f.tool(session,'ponderosa_message',report);
+    assert.equal(denied.status,409,'prepared coverage cannot be submitted after destination read revocation');
+   } finally { await restrict(f,policyPath,[]); }
+   for(const {row} of verified)assert.deepEqual((await get(session,row)).deliveries,[]);
+   const first=f.ok(await f.tool(session,'ponderosa_message',report));
+   const replay=f.ok(await f.tool(session,'ponderosa_message',{...report,text:'Retry the same exact receipts.'}));
+   assert.equal(replay.eventId,first.eventId);
+   assert.equal(replay.replayed,true);
+   const obligation=store.sqlite.prepare(`SELECT state,satisfied_communication_id
+    FROM required_reply_obligations WHERE source_activation_id=?`).get(input.deliveryId);
+   assert.deepEqual(obligation,{state:'satisfied',satisfied_communication_id:first.eventId});
+   return first;
+  });
   await run(f,store,app,async session=>{
-   for(const {row,workerRequest,ver} of verified){
-    const {task}=await get(session,row);
-    const evidence=task.evidence.find(item=>item.referenceId===workerRequest&&item.state==='completed');
-    assert.ok(evidence,'native worker watch evidence');
-    const notification=f.ok(await call(session,{operation:'notify',taskId:task.id,evidenceId:evidence.id,text:task.result}));
-    assert.equal((await get(session,row)).deliveries[0].communicationEventId,notification.communicationEventId);
-    assert.deepEqual((await get(session,row)).task.resultVerification,ver);
+   for(const {row,ver} of verified){
+    const {task,deliveries}=await get(session,row);
+    assert.equal(deliveries[0].communicationEventId,published.eventId);
+    assert.deepEqual(task.resultVerification,ver);
     assert.equal(f.ok(await patch(session,row,{state:'completed'})).task.state,'completed');
    }
    assert.equal((await call(session,{operation:'retireWorker',taskId:indigo.taskId,workerAgentId:indigo.worker.id})).status,404);
@@ -1996,12 +2036,52 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    assert.equal(retired.workerAgentId,amber.worker.id);
    assert.equal(request(amber.primary.requestId).state,'completed','retirement retains native result history');
   });
- },{storeFactory:directory=>store=new AgentStore(directory),
+  await f.reopen();
+  const recap=await humanReply('Please summarize those results again.',async session=>
+   f.ok(await f.tool(session,'ponderosa_message',{
+    intent:'direct_to_user',text:'Recap: AMBER and INDIGO are complete.',
+   })));
+  assert.notEqual(recap.eventId,published.eventId);
+  const detail=await f.detail(app.agentId,'/api/branches/engine');
+  const report=detail.messages.filter(item=>item.text.startsWith(reportText));
+  assert.equal(report.length,1);
+  assert.match(report[0].text,/48008/);
+  assert.match(report[0].text,/19303/);
+  for(const {row} of verified)assert.ok(report[0].text.includes('#assistant-task='+row.taskId));
+  assert.equal(detail.messages.filter(item=>item.text==='Recap: AMBER and INDIGO are complete.').length,1);
+  t.diagnostic(JSON.stringify({report:published.eventId,recap:recap.eventId,
+   tasks:verified.map(({row,ver})=>({task:row.taskId,sources:ver.sources,revision:ver.instructionRevision}))}));
+  if(webDist){
+   const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
+   const origin=await f.listen();
+   const browser=await chromium.launch({executablePath:process.env.PONDEROSA_BROWSER_EXECUTABLE??'/usr/bin/google-chrome',headless:true});
+   try {
+    const context=await browser.newContext({serviceWorkers:'block',
+     viewport:{width:Number(process.env.TEST_WIDTH??1365),height:800}});
+    await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    const page=await context.newPage();
+    await page.goto(origin+'/assistant');
+    const message=page.locator('.chat-message-frame').filter({hasText:reportText});
+    await message.waitFor({timeout:8000});
+    assert.equal(await message.count(),1);
+    assert.equal(await message.getByRole('link',{name:'Verified Task evidence'}).count(),2);
+   } finally { await browser.close(); }
+  }
+ },{webDist,storeFactory:directory=>store=new AgentStore(directory),
   providerRunPlan:({agentId,input})=>{
-   if(agentId!==assistantId)return;
+   if(agentId!==assistantId){
+    if(input.prompt.includes('Build AMBER')) return {output:false,run:async session=>
+     assert.equal((await session.tool('ponderosa_update_request',{text:'AMBER verified total 48008.'})).success,true)};
+    return;
+   }
    if(creationPlan&&input.prompt.includes(creationPlan.text)){
     const {plan}=creationPlan;
     creationPlan=undefined;
+    return plan;
+   }
+   if(reportPlan&&input.prompt.includes(reportPlan.text)){
+    const {plan}=reportPlan;
+    reportPlan=undefined;
     return plan;
    }
    if(confirmationPlan&&input.prompt.includes('I confirm review for AMBER and INDIGO.'))return confirmationPlan;
