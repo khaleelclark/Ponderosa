@@ -4032,7 +4032,11 @@ export class BranchStore {
     if(!saved)return;
     const execution=this.execution(executionId)!;
     const step=this.savedResultStep(execution,stepExecutionId)!;
-    return {saved,completionBlockedReason:this.savedResultCompletionRefusal(execution,step,saved.text)};
+    const completionBlockedReason=this.savedResultCompletionRefusal(execution,step,saved.text);
+    // Pinned recovery diagnostics explain automatic holds without controlling operator review.
+    const reason=completionBlockedReason??(step.target.kind==='persistent_agent'||step.target.kind==='ephemeral_agent'
+      ?this.inspectPinnedSavedResult(execution,stepExecutionId,step,saved,completionBlockedReason).reason:undefined);
+    return {saved,completionBlockedReason,reason};
   }
 
   inspectSavedResult(executionId:string,stepExecutionId:string) {
@@ -4041,12 +4045,17 @@ export class BranchStore {
     const execution=this.execution(executionId)!;
     const step=this.savedResultStep(execution,stepExecutionId)!;
     const completionBlockedReason=this.savedResultCompletionRefusal(execution,step,saved.text);
+    return this.inspectPinnedSavedResult(execution,stepExecutionId,step,saved,completionBlockedReason);
+  }
+
+  private inspectPinnedSavedResult(execution:BranchExecutionDto,stepExecutionId:string,
+    step:Extract<BranchStep,{kind:'agent'}>,saved:SavedBranchResult,completionBlockedReason:string|undefined) {
     const candidate={saved,review:undefined};
-    const owner=this.savedResultOwner(executionId,stepExecutionId,step,saved.requestId);
+    const owner=this.savedResultOwner(execution.id,stepExecutionId,step,saved.requestId);
     if(!owner)return {...candidate,owner:undefined,reason:'The original Agent, Chat or current attempt no longer matches the pinned step.'} as const;
     const proof=this.savedResultProof(step,saved,owner);
     if('reason' in proof)return {...candidate,owner,reason:proof.reason} as const;
-    if(!this.functionalReady(executionId))return {...candidate,owner,reason:'The execution is paused for an admission or checkpoint hold.'} as const;
+    if(!this.functionalReady(execution.id))return {...candidate,owner,reason:'The execution is paused for an admission or checkpoint hold.'} as const;
     if(!this.row(`SELECT 1 FROM branch_attempts attempt JOIN branch_step_executions step ON step.id=attempt.step_execution_id
       JOIN branch_paths path ON path.id=step.path_id AND path.execution_id=step.execution_id
       WHERE attempt.request_id=? AND attempt.purpose='step' AND path.state IN ('active','waiting')

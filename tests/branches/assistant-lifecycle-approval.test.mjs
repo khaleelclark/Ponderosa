@@ -299,11 +299,9 @@ test('Assistant reviews only the exact saved Branch result approved by the opera
     assert.equal(saved.text,output);
     assert.equal(saved.finalResult,false);
     const operatorPreview=f.ok(await f.api('GET',`/api/branch-executions/${execution.id}/steps/${ids.stepExecutionId}/saved-result`));
-    if(operatorPreview.reason){
-      assert.match(operatorPreview.reason,/lacks an exact native final-result receipt/);
-      assert.equal(operatorPreview.sourceRunId,saved.sourceRunId);
-      assert.equal(operatorPreview.text,output);
-    }
+    assert.match(operatorPreview.reason??'',/lacks an exact native final-result receipt/);
+    assert.equal(operatorPreview.sourceRunId,saved.sourceRunId);
+    assert.equal(operatorPreview.text,output);
     assert.equal((await f.api('POST','/api/agent-branches',{operation:'inspect_saved_result',...ids})).status,401);
     let decision, applied;
     plan(async session=>{
