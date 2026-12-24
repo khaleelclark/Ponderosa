@@ -2269,7 +2269,7 @@ Own durable assignments for the current Assistant. Create one task from the exac
 
 ### `ponderosa_branches`
 
-List and inspect authorized workflows. Inspect the current version, binding and trigger before changing ownership or creating resources. Use list_chats and list_residents to reuse existing persistent resources in the exact workflow. Create_chat and create_resident require current version and binding pins. They create an empty managed Chat or an idle Agent, respectively. Create makes an inactive draft. Stage prepares an already disabled workflow for Assistant draft edits without changing its published version or enabling anything. Save its definition and intended bindings with the exact draftRevision, then publish that saved draft without enabling it. Test runs the exact published version and binding once while disabled and requires an active owned taskId. Review_enable previews consent. Request_enable or request_delete creates an exact native Decision. After the human approves, enable or delete applies that Decision to the same reviewed state. Disable pauses admission. History lists exact saved versions or executions, diff previews intended changes, and configure updates non-secret workflow settings by revision. Retry_attempt and resume_checkpoint act on exact admitted work and preserve existing recovery fences. Start runs an already enabled workflow and requires an active owned taskId. Test and start save the exact execution watch in the same transaction. Reuse the same idempotencyKey for a retry. Existing enabled workflows retain their ordinary save behavior.
+List and inspect authorized workflows. Inspect the current version, binding and trigger before changing ownership or creating resources. Use list_chats and list_residents to reuse existing persistent resources in the exact workflow. Create_chat and create_resident require current version and binding pins. They create an empty managed Chat or an idle Agent, respectively. Create makes an inactive draft. Stage prepares an already disabled workflow for Assistant draft edits without changing its published version or enabling anything. Save its definition and intended bindings with the exact draftRevision, then publish that saved draft without enabling it. Test runs the exact published version and binding once while disabled and requires an active owned taskId. Review_enable previews consent. Request_enable or request_delete creates an exact native Decision. After the human approves, enable or delete applies that Decision to the same reviewed state. Disable pauses admission. History lists exact saved versions or executions, diff previews intended changes, and configure updates non-secret workflow settings by revision. Retry_attempt and resume_checkpoint act on exact admitted work and preserve existing recovery fences. Inspect_saved_result shows the original Run, saved preview and reason for a recovery hold. Request_saved_result_review opens an operator Decision for the exact result and disposition. Apply_saved_result_review requires that approved Decision and the same selection. This records only the saved result, never repeats the work. Start runs an already enabled workflow and requires an active owned taskId. Test and start save the exact execution watch in the same transaction. Reuse the same idempotencyKey for a retry. Existing enabled workflows retain their ordinary save behavior.
 
 [Source](../../packages/core/src/assistant-branches.ts)
 
@@ -2308,7 +2308,10 @@ List and inspect authorized workflows. Inspect the current version, binding and 
         "retry_attempt",
         "resume_checkpoint",
         "start",
-        "execution"
+        "execution",
+        "inspect_saved_result",
+        "request_saved_result_review",
+        "apply_saved_result_review"
       ]
     },
     "search": {
@@ -2334,7 +2337,7 @@ List and inspect authorized workflows. Inspect the current version, binding and 
     },
     "decisionId": {
       "type": "string",
-      "description": "Native operator Decision ID from request_enable or request_delete."
+      "description": "Native operator Decision ID from request_enable, request_delete or request_saved_result_review."
     },
     "attemptId": {
       "type": "string",
@@ -2343,7 +2346,27 @@ List and inspect authorized workflows. Inspect the current version, binding and 
     "executionRevision": {
       "type": "integer",
       "minimum": 0,
-      "description": "Exact execution revision for retry_attempt."
+      "description": "Exact execution revision from inspect_saved_result or for retry_attempt."
+    },
+    "stepExecutionId": {
+      "type": "string",
+      "description": "Exact step execution ID for saved-result inspection or review."
+    },
+    "sourceRunId": {
+      "type": "string",
+      "description": "Original Run ID from inspect_saved_result."
+    },
+    "outputHash": {
+      "type": "string",
+      "description": "Exact output hash from inspect_saved_result."
+    },
+    "disposition": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "blocked"
+      ],
+      "description": "Which decision to request and apply for the saved result."
     },
     "interruptionId": {
       "type": "string",
@@ -2419,7 +2442,7 @@ List and inspect authorized workflows. Inspect the current version, binding and 
     },
     "idempotencyKey": {
       "type": "string",
-      "description": "Stable key for each new write or approval request. Enable and delete use the exact Decision ID as their durable key."
+      "description": "Stable key for each new write or approval request. Decision-backed writes use the exact Decision ID as their durable key."
     },
     "steeringInjectionId": {
       "type": "string"
