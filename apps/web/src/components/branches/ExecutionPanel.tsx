@@ -116,7 +116,7 @@ function SavedResultReview({execution,stepExecutionId,disabled,onChanged}:{execu
    <DialogTitle>Use the result from the finished step</DialogTitle>
    <DialogContent>
     <Typography>{saved.canComplete===false
-     ? 'This step requires a message to you from the Agent. You can review the saved text and record the step as blocked.'
+     ? 'You can review the saved text and record the step as blocked.'
      : 'You can use this saved text as the step result or record that the step was blocked.'}</Typography>
     {saved.reason ? <Typography>{saved.reason}</Typography> : null}
     <Typography sx={{overflowWrap:'anywhere'}}>Original Run {saved.sourceRunId}</Typography>

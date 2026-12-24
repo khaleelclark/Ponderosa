@@ -810,9 +810,10 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
     const {id,stepExecutionId}=request.params;
     const inspected=branches.inspectSavedResult(id,stepExecutionId);
     if(!inspected)return {available:false};
-    const {saved,reason}=inspected;
+    const {saved,reason,completionBlockedReason}=inspected;
     const {sourceRunId,text,outputHash}=saved;
-    return {available:true,sourceRunId,text,outputHash,reason,...(!saved.canComplete?{canComplete:false}: {})};
+    return {available:true,sourceRunId,text,outputHash,reason:completionBlockedReason??reason,
+      ...(completionBlockedReason?{canComplete:false}: {})};
   });
   app.post<{Params:{id:string;stepExecutionId:string};Body:unknown}>(savedResultPath,(request,reply)=>{
     try{

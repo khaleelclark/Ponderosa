@@ -65,7 +65,7 @@ import {activeAgentProductSql} from './product-scope-sql.js';
 
 type Row = Record<string, any>;
 type SavedBranchResult = {requestId:string;sourceRunId:string;reportId:string;outputSeq:number;text:string;
-  outputHash:string;finalResult:boolean;canComplete:boolean};
+  outputHash:string;finalResult:boolean};
 type SavedBranchOwner = {projectId:string;agentId:string;conversationId:string;requiresUserCommunication?:boolean};
 const MERGE_TARGET_STATES:readonly string[]=['queued','running','waiting','completed'];
 /** Durable diagnostic key for a Branch's final deletion step. */
@@ -4016,39 +4016,46 @@ export class BranchStore {
       persistentRequestId:step.target.kind==='persistent_agent'?saved.requestId:undefined});
   }
 
+  private savedResultStep(execution:BranchExecutionDto,stepExecutionId:string) {
+    const stepRow=this.row('SELECT step_id FROM branch_step_executions WHERE id=? AND execution_id=?',stepExecutionId,execution.id);
+    const step=this.definition(execution).steps.find(item=>item.id===stepRow?.step_id);
+    return step?.kind==='agent'?step:undefined;
+  }
+
+  private savedResultCompletionRefusal(execution:BranchExecutionDto,step:Extract<BranchStep,{kind:'agent'}>,text:string) {
+    if(step.requireUserCommunication)return 'This step requires a separate Communication to the operator.';
+    if(!this.validSavedStateWrites(execution,step,text))return 'The saved output does not satisfy the step’s declared state writes.';
+  }
+
   inspectSavedResult(executionId:string,stepExecutionId:string) {
     const saved=this.savedResultCandidate(executionId,stepExecutionId);
     if(!saved)return;
     const execution=this.execution(executionId)!;
-    const {step_id:stepId}=this.row('SELECT step_id FROM branch_step_executions WHERE id=?',stepExecutionId)!;
-    const step=this.definition(execution).steps.find(item=>item.id===stepId) as Extract<BranchStep,{kind:'agent'}>;
+    const step=this.savedResultStep(execution,stepExecutionId)!;
+    const completionBlockedReason=this.savedResultCompletionRefusal(execution,step,saved.text);
+    const candidate={saved,completionBlockedReason,review:undefined};
     const owner=this.savedResultOwner(executionId,stepExecutionId,step,saved.requestId);
-    if(!owner)return {saved,reason:'The original Agent, Chat or current attempt no longer matches the pinned step.'} as const;
+    if(!owner)return {...candidate,owner:undefined,reason:'The original Agent, Chat or current attempt no longer matches the pinned step.'} as const;
     const proof=this.savedResultProof(step,saved,owner);
-    if('reason' in proof)return {saved,owner,reason:proof.reason} as const;
-    if(!this.functionalReady(executionId))return {saved,owner,reason:'The execution is paused for an admission or checkpoint hold.'} as const;
+    if('reason' in proof)return {...candidate,owner,reason:proof.reason} as const;
+    if(!this.functionalReady(executionId))return {...candidate,owner,reason:'The execution is paused for an admission or checkpoint hold.'} as const;
     if(!this.row(`SELECT 1 FROM branch_attempts attempt JOIN branch_step_executions step ON step.id=attempt.step_execution_id
       JOIN branch_paths path ON path.id=step.path_id AND path.execution_id=step.execution_id
       WHERE attempt.request_id=? AND attempt.purpose='step' AND path.state IN ('active','waiting')
         AND NOT EXISTS(SELECT 1 FROM branch_gates gate WHERE gate.step_execution_id=step.id AND gate.state='waiting')`,saved.requestId))
-      return {saved,owner,reason:'The current path or step still requires separate intervention.'} as const;
-    const stateWritesValid=this.validSavedStateWrites(execution,step,saved.text);
-    const canComplete=saved.canComplete&&stateWritesValid;
-    const reason=!saved.canComplete?'The step requires a separate Communication to the operator.':
-      !stateWritesValid?'The saved output does not satisfy the step’s declared state writes.':
-      !saved.finalResult?'The saved text lacks an exact native final-result receipt.':
-      'The native final result passes automatic proof and is awaiting reconciliation.';
+      return {...candidate,owner,reason:'The current path or step still requires separate intervention.'} as const;
+    const canComplete=!completionBlockedReason;
+    const reason=completionBlockedReason??(!saved.finalResult?'The saved text lacks an exact native final-result receipt.':
+      'The native final result passes automatic proof and is awaiting reconciliation.');
     const requestVersion:number=this.row('SELECT version FROM coordination_requests WHERE id=?',saved.requestId)!.version;
-    return {saved,owner,reason,review:{executionRevision:execution.revision,versionId:execution.versionId,
+    return {...candidate,owner,reason,review:{executionRevision:execution.revision,versionId:execution.versionId,
       bindingRevisionId:execution.bindingRevisionId,requestVersion,sourceFence:proof.sourceFence,canComplete}} as const;
   }
 
   savedResultCandidate(executionId:string,stepExecutionId:string):SavedBranchResult|undefined {
     const execution=this.execution(executionId);
     if(!execution||!['queued','running','waiting'].includes(execution.state))return;
-    const stepRow=this.row('SELECT step_id FROM branch_step_executions WHERE id=? AND execution_id=?',stepExecutionId,executionId);
-    const step=this.definition(execution).steps.find(item=>item.id===stepRow?.step_id);
-    if(step?.kind!=='agent')return;
+    if(!this.savedResultStep(execution,stepExecutionId))return;
     // Both forms of evidence require one exclusive, acknowledged Request.
     const rows=this.rows(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
         source.agent_id AS agentId,source.fencing_token AS fence,source.lease_owner AS workerId,source.terminal_at AS terminalAt
@@ -4137,7 +4144,7 @@ export class BranchStore {
     const outputHash=createHash('sha256').update(text).digest('hex');
     if(native.length&&proof.outputHash!==outputHash)return;
     return {requestId,sourceRunId,reportId,outputSeq:proof.outputSeq,text,outputHash,
-      finalResult:native.length===1&&proof.nativeCustody===1,canComplete:!step.requireUserCommunication};
+      finalResult:native.length===1&&proof.nativeCustody===1};
   }
 
   private savedWorkLogResult(agentId:string,sourceRunId:string):Row|undefined {
@@ -4178,7 +4185,11 @@ export class BranchStore {
       const saved=this.savedResultCandidate(executionId,stepExecutionId);
       if(!saved||saved.sourceRunId!==input.sourceRunId)throw Error('This step no longer has a recoverable saved result.');
       if(saved.outputHash!==input.outputHash)throw Error('The saved result changed.');
-      if(input.disposition==='completed'&&!saved.canComplete)throw Error('This step requires user Communication. Review the saved text and record the step as blocked.');
+      if(input.disposition==='completed'){
+        const step=this.savedResultStep(execution,stepExecutionId)!;
+        const refusal=this.savedResultCompletionRefusal(execution,step,saved.text);
+        if(refusal)throw Error(refusal+' Review the saved text and record the step as blocked.');
+      }
       const result=this.coordination.recordReviewedBranchResult({requestId:saved.requestId,
         updateId:`branch-result-recovery:${payloadHash({executionId,stepExecutionId,key:input.commandKey})}`,
         kind:input.disposition,text:saved.text,sourceRunId:saved.sourceRunId,outputSeq:saved.outputSeq,outputHash:input.outputHash,now});

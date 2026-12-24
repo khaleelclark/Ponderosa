@@ -1148,13 +1148,16 @@ test('a scheduled Branch exposes the exact pending tool approval and future turn
 });
 
 for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart', 'submission_uncertain',
- 'progress_only', 'unwitnessed_final', 'required_communication', 'long_10001', 'long_14999', 'over_inline_limit', 'native_codex_final', 'native_codex_commentary_then_final', 'native_codex_wrong_turn']) {
- const temporaryResult = fault==='long_10001'?'x'.repeat(10001):fault==='long_14999'?'x'.repeat(14999):
+ 'progress_only', 'unwitnessed_final', 'required_communication', 'state_not_json', 'state_wrong_schema', 'state_valid', 'long_10001', 'long_14999', 'over_inline_limit', 'native_codex_final', 'native_codex_commentary_then_final', 'native_codex_wrong_turn']) {
+ const stateReview=fault.startsWith('state_');
+ const invalidState=stateReview&&fault!=='state_valid';
+ const temporaryResult = fault==='state_wrong_schema'?'{"board":100}':fault==='state_valid'?'{"board":["reviewed"]}':
+  fault==='long_10001'?'x'.repeat(10001):fault==='long_14999'?'x'.repeat(14999):
   fault==='over_inline_limit'?'x'.repeat(15000):'Lifecycle test complete.';
  const nativeCodex=fault.startsWith('native_codex');
  const wrongNativeTurn=fault==='native_codex_wrong_turn';
  const checkNativeCustody=fault==='native_codex_final';
- const needsReview=['submission_uncertain','progress_only','unwitnessed_final','required_communication','over_inline_limit'].includes(fault)||wrongNativeTurn;
+ const needsReview=stateReview||['submission_uncertain','progress_only','unwitnessed_final','required_communication','over_inline_limit'].includes(fault)||wrongNativeTurn;
  test(`temporary Branch result-only recovery (${fault})`, {timeout:40000}, async t => {
   let store, native, prior, allowRecovery = !checkNativeCustody && !['before_packet','after_packet_restart','submission_uncertain'].includes(fault);
   const turns = [];
@@ -1208,7 +1211,9 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
      managementPermissions:{allowAutomaticDescendantDeletion:false,allowAutomaticDescendantReorganization:false}}]};
    await post('/api/branches/deploy',{branchId:owner.id,chatId:'',expectedVersionId:'',idempotencyKey:randomUUID(),
     definition:{schema:'ponderosa.branch.v1',name:owner.name,trigger:{kind:'manual'},entry:'work',
+     ...(stateReview?{state:{board:{initial:[],reducer:'append'}}}:{}),
      templates:{worker},steps:[{id:'work',kind:'agent',target:{kind:'ephemeral_agent',templateRef:'worker'},
+      ...(stateReview?{stateWrites:['board']}:{}),
       ...(fault==='required_communication'?{requireUserCommunication:true}:{}),
       instructions:'Return the exact fixture response.'}],controls:[],edges:[],
      policy:{maxConcurrentExecutions:1,maxEphemeralAgents:1,failure:fault==='required_communication'
@@ -1361,17 +1366,39 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
      assert.equal(refusal.status,409);
      review={...review,disposition:'blocked'};
     }
-    await post(savedUrl,review);
-    await post(savedUrl,review);
+    if(invalidState){
+     const db=store.sqlite;
+     const requestId=db.prepare('SELECT request_id FROM branch_attempts WHERE step_execution_id=?').pluck().get(detail.steps[0].id);
+     const request=()=>db.prepare('SELECT state,version FROM coordination_requests WHERE id=?').get(requestId);
+     const before=request();
+     assert.equal(before.state,'open');
+     const refused=await f.api('POST',savedUrl,review);
+     assert.equal(refused.status,409);
+     assert.match(refused.body.error,/declared state writes/);
+     assert.equal(candidate.canComplete,false);
+     assert.match(candidate.reason,/declared state writes/);
+     assert.deepEqual(request(),before);
+     const unchanged=await read();
+     assert.equal(unchanged.execution.revision,detail.execution.revision);
+     assert.equal(unchanged.sealedResults.length,0);
+     assert.deepEqual(f.ok(await f.api('GET',savedUrl)),candidate);
+     assert.equal(db.prepare('SELECT 1 FROM branch_commands WHERE execution_id=? AND command_key=?').get(execution.id,review.commandKey),undefined);
+     review={...review,disposition:'blocked'};
+    }
+    if(fault==='state_valid')assert.notEqual(candidate.canComplete,false);
+    const recorded=await post(savedUrl,review);
+    if(stateReview)await f.reopen();
+    assert.deepEqual(await post(savedUrl,review),recorded);
    }
    const done = await until(async () => {
     const detail = await read();
-    return detail.execution.state === (fault==='required_communication'?'failed':'completed') && detail;
+    return detail.execution.state === (review?.disposition==='blocked'?'failed':'completed') && detail;
    }, 'temporary Branch completed');
    const preview=done.steps[0].result.output;
    if(fault.startsWith('long_'))assert.ok(preview.endsWith('…')&&temporaryResult.startsWith(preview.slice(0,-1)));
    else assert.equal(preview,temporaryResult);
    assert.equal(done.sealedResults.length,1);
+   if(stateReview)assert.deepEqual(done.sealedResults[0].result.stateUpdate?.updates,invalidState?undefined:{board:['reviewed']});
    const retired = await until(() => {
     const resource = store.sqlite.prepare('SELECT * FROM branch_resources WHERE execution_id=?').get(execution.id);
     return resource?.state === 'retired' && resource;
@@ -1419,7 +1446,7 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
    providerRunPlan:({input}) => {
    turns.push(input.prompt);
    assert.equal(turns.length,1,'an unscoped provider turn must never be used as repair');
-   return {output:false,...(['healthy','progress_only','unwitnessed_final'].includes(fault)?{}:{nativeFinalResult:temporaryResult}),run:async (s,_input,turn) => {
+   return {output:false,...(stateReview||['healthy','progress_only','unwitnessed_final'].includes(fault)?{}:{nativeFinalResult:temporaryResult}),run:async (s,_input,turn) => {
     if(fault==='healthy'){
      assert.equal((await s.tool('ponderosa_update_request',{text:temporaryResult})).success,true);
      return;
