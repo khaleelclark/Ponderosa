@@ -1175,12 +1175,12 @@ for (const operation of ['update', 'forget']) {
      if(earlierDelivery)
       assert.ok(!JSON.stringify(packet.sourceManifest).includes(earlierDelivery),'protected seed excludes the queued passive source');
      assert.equal((await invoke('get',{chunk_id:saved.chunk_id,source:'chat'})).found,false);
-     if(engine==='codex'){
+     if(engine==='codex'&&exposed){
       const index=(await native.requests()).filter(request=>request.toolResponse).length;
       await native.sendTool('ponderosa_history',{action:'search',query:'red ferry'},{keepTurnOpen:true,threadId:sessionOf(recall)});
-      const response=await until(async()=>(await native.requests()).filter(request=>request.toolResponse)[index]?.toolResponse,'filtered native history');
+      const response=await until(async()=>(await native.requests()).filter(request=>request.toolResponse)[index]?.toolResponse,'deliberate native history after refresh');
       assert.equal(response.result.success,true);
-      assert.equal(JSON.parse(response.result.contentItems[0].text).noMatch,true);
+      assert.ok(JSON.parse(response.result.contentItems[0].text).hits.some(hit=>hit.excerpt.text.includes(original)));
      }
      const cutoff=store.assistantMemoryHistoryFloor(agentId,agent.projectId);
      assert.ok(cutoff>0);
@@ -1375,3 +1375,157 @@ for (const operation of ['update', 'forget']) {
    });
   });
 }
+
+test('Assistant retains deliberate history across routine memory retirement', {timeout:120000}, async t => {
+ let store,native;
+ await withFixture(t,async f=>{
+  const prefix='/api/branches/engine';
+  const {agentId,chatId}=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+  const projectId=store.getAgent(agentId).projectId;
+  const archiveText='Ancient persimmon decision: use the covered route.';
+  store.setImportedHistory(agentId,'Owned private fixture archive',[
+   {role:'user',text:archiveText,createdAt:'2022-01-01T00:00:00.000Z'},
+  ]);
+  await until(()=>store.getImportedHistoryAvailability(agentId).status==='ready','private archive index ready');
+  const marker='JOSH127-LIVE-MEMCHECK-18-DONE';
+  const turns=async()=>(await native.requests()).filter(row=>row.method==='turn/start');
+  let index=0;
+  const nextTurn=async()=>{
+   const turn=await until(async()=>(await turns())[index],'next native Assistant turn',20000);
+   index++;
+   return {threadId:turn.params.threadId,turn};
+  };
+  const enqueue=async text=>f.ok(await f.api('POST',prefix+'/agents/'+agentId+'/messages',{text,idempotencyKey:randomUUID()}));
+  const send=async text=>{
+   const accepted=await enqueue(text);
+   return {...await nextTurn(),accepted};
+  };
+  const call=async(threadId,name,args,keepTurnOpen=true,allowDenied=false)=>{
+   const count=(await native.requests()).filter(row=>row.toolResponse).length;
+   await native.sendTool(name,args,{threadId,keepTurnOpen});
+   const response=await until(async()=>(await native.requests()).filter(row=>row.toolResponse)[count]?.toolResponse,'native tool receipt');
+   if(!response.result.success && allowDenied)return undefined;
+   assert.equal(response.result.success,true);
+   return JSON.parse(response.result.contentItems[0].text);
+  };
+  const reply=async(turn,text)=>{
+   await call(turn.threadId,'ponderosa_message',{text},false);
+   await f.settled(agentId,undefined,prefix);
+  };
+  const memory=async(turn,operation,args)=>(await call(turn.threadId,'ponderosa_local_memory_'+operation,args)).structuredContent.result;
+  const first=await send('Save the synthetic red ferry preference privately.');
+  const other=await memory(first,'save',{text:'Current independent synthetic preference: use the east gate.',destination:'chat',visibility:'private'});
+  const a=await memory(first,'save',{text:'Take the red ferry at noon from the bluff.',destination:'chat',visibility:'private'});
+  assert.equal((await memory(first,'get',{source:'chat',chunk_id:a.chunk_id})).found,true);
+  await reply(first,'Saved the requested preference.');
+  const update=await send('Change my synthetic ferry preference.');
+  const updated=await memory(update,'update',{chunk_id:a.chunk_id,destination:'chat',text:'Board the blue ferry at dinner from the downtown pier.'});
+  assert.equal(updated.updated_from_chunk_id,a.chunk_id);
+  await reply(update,'The preference was updated.');
+
+  // Populate the canonical boundary without hundreds of native turns.
+  const padCanonicalBoundary=untilOrdinal=>{
+   for(let ordinal=store.communicationHistoryBoundary(projectId).canonicalOrdinal;ordinal<untilOrdinal;ordinal++){
+   store.appendCommunicationEvent({schemaVersion:2,eventId:randomUUID(),projectId,conversationId:chatId,
+    sender:{kind:'user',userId:'local-operator'},intent:'user_dm',audience:{kind:'user_agent',userId:'local-operator',agentId},
+    text:'Independent bounded fixture record '+ordinal,createdAt:new Date().toISOString()});
+   }
+  };
+  padCanonicalBoundary(391);
+  const independent=await send('Record the result of a separate synthetic review.');
+  assert.notEqual(independent.threadId,update.threadId);
+  await reply(independent,marker);
+  const current=()=>store.sqlite.prepare('SELECT communication_event_id,canonical_ordinal FROM compaction_history_messages WHERE project_id=? AND text=?').get(projectId,marker);
+  const target=current();
+  const before=store.assistantMemoryHistoryFloor(agentId,projectId);
+  assert.equal(target.canonical_ordinal,393);
+  assert.ok(before>0&&target.canonical_ordinal>before);
+  const authority={agentId,currentConversationId:chatId,excludedCommunicationEventIds:new Set()};
+  const search=()=>store.searchCompactionHistory({...authority,query:marker}).response.hits
+   .some(hit=>hit.communicationEventId===target.communication_event_id);
+  const read=()=>store.readCompactionHistory({...authority,communicationEventId:target.communication_event_id,before:0,after:0}).response;
+  assert.equal(search(),true);
+  assert.equal(read().messages[0].text,marker);
+
+  const mapleFact='The maple reading room opens at four.';
+  const save=await send('Privately save this synthetic preference. '+mapleFact);
+  assert.equal((await memory(save,'get',{source:'chat',chunk_id:updated.chunk_id})).found,true);
+  assert.equal((await memory(save,'get',{source:'chat',chunk_id:other.chunk_id})).text,'Current independent synthetic preference: use the east gate.');
+  const b=await memory(save,'save',{text:mapleFact,destination:'chat',visibility:'private'});
+  assert.notEqual(a.chunk_id,b.chunk_id);
+  assert.equal((await memory(save,'get',{source:'chat',chunk_id:b.chunk_id})).found,true);
+  const exposedReply='The reading room with maple trim starts service at 4 p.m.';
+  await reply(save,exposedReply);
+  const derivedEventId=store.sqlite.prepare(
+   'SELECT communication_event_id FROM compaction_history_messages WHERE project_id=? AND text=?',
+  ).get(projectId,exposedReply).communication_event_id;
+  const forget=await send('Forget the separate maple-library preference.');
+  assert.equal((await memory(forget,'forget',{destination:'chat',chunk_id:b.chunk_id})).deleted,true);
+  await reply(forget,'The maple-library preference was forgotten.');
+  padCanonicalBoundary(404);
+  const fresh=await send('Continue with an unrelated question.');
+  assert.notEqual(fresh.threadId,forget.threadId);
+  const after=store.assistantMemoryHistoryFloor(agentId,projectId);
+  assert.deepEqual({before,after},{before:392,after:405});
+  assert.deepEqual(current(),target);
+  const inspect=async(turn,currentFerry,currentFerryText)=>{
+   const packet=JSON.stringify(turn.turn.params.input);
+   assert.equal(packet.includes(mapleFact),false);
+   assert.equal(packet.includes(exposedReply),false);
+   assert.equal(packet.includes(marker),false);
+   assert.equal(packet.includes(archiveText),false);
+   assert.equal((await memory(turn,'get',{source:'chat',chunk_id:b.chunk_id})).found,false);
+   assert.equal((await memory(turn,'get',{source:'chat',chunk_id:currentFerry})).text,currentFerryText);
+   assert.equal((await memory(turn,'get',{source:'chat',chunk_id:other.chunk_id})).text,'Current independent synthetic preference: use the east gate.');
+   const recall=await memory(turn,'search',{source:'chat',query:'Current ferry preference',top_k:5});
+   const activeMemory=JSON.stringify(recall);
+   assert.equal(activeMemory.includes(currentFerryText),true);
+   assert.equal(activeMemory.includes('Take the red ferry at noon from the bluff.'),false);
+   assert.equal(activeMemory.includes(mapleFact),false);
+   const history=(args)=>call(turn.threadId,'ponderosa_history',args,true,true);
+   const found=await history({action:'search',query:marker});
+   const exact=await history({action:'read',communicationEventId:target.communication_event_id,before:0,after:0});
+   const prior=await history({action:'read',communicationEventId:derivedEventId,before:0,after:0});
+   const imported=await history({source:'imported',action:'search',query:'Ancient persimmon decision'});
+   const archived=imported?.hits[0] && await history({source:'imported',action:'read',reference:imported.hits[0].reference,before:0,after:0});
+   return {
+    search:found?.hits.some(hit=>hit.communicationEventId===target.communication_event_id)===true,
+    exact:exact?.messages[0].text===marker,
+    historicalPreference:prior?.messages[0].text===exposedReply,
+    privateArchive:archived?.messages[0].text===archiveText,
+   };
+  };
+  const refreshed=await inspect(fresh,updated.chunk_id,'Board the blue ferry at dinner from the downtown pier.');
+  await reply(fresh,'The separate question is complete.');
+  const reviseAgain=await send('Update my synthetic ferry preference once more.');
+  const latestText='Board the green ferry in the morning from the north pier.';
+  const revised=await memory(reviseAgain,'update',{chunk_id:updated.chunk_id,destination:'chat',text:latestText});
+  assert.equal(revised.updated_from_chunk_id,updated.chunk_id);
+  await reply(reviseAgain,'The ferry preference was updated again.');
+  padCanonicalBoundary(409);
+  await f.reopen();
+  const restarted=await send('Check the current route and review its historical evidence.');
+  assert.notEqual(restarted.threadId,reviseAgain.threadId);
+  const thirdCutoff=store.assistantMemoryHistoryFloor(agentId,projectId);
+  assert.equal(thirdCutoff,410);
+  const reopened=await inspect(restarted,revised.chunk_id,latestText);
+  const importedBeforeReplacement=await call(restarted.threadId,'ponderosa_history',
+   {source:'imported',action:'search',query:'Ancient persimmon decision'},true,true);
+  if(importedBeforeReplacement?.hits.length){
+   store.setImportedHistory(agentId,'New private fixture archive',[
+    {role:'user',text:'New archive is not granted to the existing Run.',createdAt:'2023-01-01T00:00:00.000Z'},
+   ]);
+   assert.equal(await call(restarted.threadId,'ponderosa_history',
+    {source:'imported',action:'read',reference:importedBeforeReplacement.hits[0].reference},true,true),undefined);
+  }
+  await reply(restarted,'The current route uses the east gate.');
+  assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(restarted.accepted.deliveryId).n,1);
+  assert.equal(store.getAgent(agentId).conversationId,chatId);
+  t.diagnostic(JSON.stringify({before,ordinal:target.canonical_ordinal,after,thirdCutoff,refreshed,reopened}));
+  const expected={search:true,exact:true,historicalPreference:true,privateArchive:true};
+  assert.deepEqual({refreshed,reopened},{refreshed:expected,reopened:expected});
+ },{storeFactory:root=>store=new AgentStore(root),
+  nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,holdMemoryCompletion:true,holdHistoryCompletion:true,uniqueThreads:true})).adapter,
+  localMemoryForRoot:async root=>({chromaUrl:await ownedChroma(),collectionPrefix:'history_retirement_'+randomUUID().replaceAll('-',''),
+   modelDir:process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR,stateDirectory:path.join(root,'history-memory-policy'),provision:true})});
+});

@@ -921,7 +921,6 @@ export class AgentStore extends AgentEventSessionFacade {
       ...input,
       sqlite: this.client,
       agent,
-      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -937,7 +936,7 @@ export class AgentStore extends AgentEventSessionFacade {
   searchCompactionHistory(input: Omit<
     SearchCompactionHistoryInput,
     "sqlite" | "agent" | "getConversation" | "getAgent" | "getCommunicationEvent" |
-    "getLatestCommunicationRevision" | "observeMaterialization" | "boundary"
+    "getLatestCommunicationRevision" | "observeMaterialization" | "boundary" | "providerHistoryFloor"
   > & { agentId: string; boundary?: CompactionHistoryBoundary }) {
     const agent = this.getAgent(input.agentId);
     if (!agent) throw new Error("compaction-history agent is unavailable");
@@ -946,7 +945,6 @@ export class AgentStore extends AgentEventSessionFacade {
       boundary: input.boundary ?? this.communicationHistoryBoundary(agent.projectId),
       sqlite: this.client,
       agent,
-      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -960,7 +958,7 @@ export class AgentStore extends AgentEventSessionFacade {
   readCompactionHistory(input: Omit<
     ReadCompactionHistoryInput,
     "sqlite" | "agent" | "getConversation" | "getAgent" | "getCommunicationEvent" |
-    "getLatestCommunicationRevision" | "observeMaterialization" | "boundary"
+    "getLatestCommunicationRevision" | "observeMaterialization" | "boundary" | "providerHistoryFloor"
   > & { agentId: string; boundary?: CompactionHistoryBoundary }) {
     const agent = this.getAgent(input.agentId);
     if (!agent) throw new Error("compaction-history agent is unavailable");
@@ -969,7 +967,6 @@ export class AgentStore extends AgentEventSessionFacade {
       boundary: input.boundary ?? this.communicationHistoryBoundary(agent.projectId),
       sqlite: this.client,
       agent,
-      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>

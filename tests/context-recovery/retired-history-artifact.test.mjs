@@ -47,7 +47,8 @@ test('Assistant memory refresh keeps pinned generated files without supplying un
   await writeFile(path.join(cwd,filename),note);
   const artifact=(await tool(first,'ponderosa_import_file',{path:filename})).artifact;
   assert.ok(artifact?.id);
-  await reply(first,'The synthetic note is available.');
+  const earlierText='The original synthetic note is available.';
+  const earlier=await reply(first,earlierText);
   f.ok(await f.api('PATCH',prefix+'/projects/'+projectId+'/artifacts/'+artifact.id,{pinned:true}));
   assert.equal(store.getProjectContextArtifacts(projectId,100,chatId).some(item=>item.id===artifact.id),true);
 
@@ -132,13 +133,18 @@ test('Assistant memory refresh keeps pinned generated files without supplying un
   assert.equal(found.hits.some(hit=>hit.communicationEventId===historical.eventId),true);
   const exact=await tool(current,'ponderosa_history',{action:'read',communicationEventId:historical.eventId,before:0,after:0});
   assert.equal(exact.messages[0].text,historicalText);
+  const old=await tool(current,'ponderosa_history',{action:'search',query:earlierText});
+  const earlierHit=old.hits.find(item=>item.communicationEventId===earlier.eventId);
+  const older=earlierHit && await tool(current,'ponderosa_history',{
+   action:'read',communicationEventId:earlier.eventId,before:0,after:0,
+  });
   const file=exact.messages[0].referencedFiles.find(item=>item.artifactId===artifact.id);
   await reply(current,'The historical note was verified.');
   assert.deepEqual({
    passivePath:resolvesNote(passive.turn),replacementPath:replacementContainsFile,
-   historicalPath:Boolean(file?.localPath),
-  },{passivePath:false,replacementPath:false,historicalPath:false},'indirect paths cannot reopen the file');
-  assert.deepEqual(file,{artifactId:artifact.id,available:false});
+   historicalPath:Boolean(file?.localPath),earlierText:older?.messages[0].text,
+  },{passivePath:false,replacementPath:false,historicalPath:true,earlierText},'only deliberate exact history can reopen the file');
+  assert.equal(file.sha256,artifact.sha256);
  },{storeFactory:root=>store=new AgentStore(root),
   nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,holdMemoryCompletion:true,holdHistoryCompletion:true,uniqueThreads:true})).adapter,
   localMemoryForRoot:async root=>({chromaUrl:await ownedChroma(),collectionPrefix:'retired_artifact_'+randomUUID().replaceAll('-',''),

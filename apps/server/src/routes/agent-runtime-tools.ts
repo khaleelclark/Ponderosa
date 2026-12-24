@@ -265,7 +265,7 @@ export function registerAgentRuntimeToolRoutes(
     const requestedAction = request.body?.action;
     if (requestedSource === "imported") {
       const archiveVersion = capability.importedHistoryArchiveVersion;
-      if (!archiveVersion || store.assistantMemoryHistoryFloor(agent.id,agent.projectId)) {
+      if (!archiveVersion) {
         return reply.code(403).send({ error: "Imported history is not authorized by this Run’s archive grant." });
       }
       if (active.conversationId !== agent.conversationId || capability.conversationId !== agent.conversationId) {
@@ -435,8 +435,7 @@ export function registerAgentRuntimeToolRoutes(
         boundary: historyBoundary,
         readableArtifactReferences: (event: import("@ponderosa/core").CommunicationEvent,
           chunk: { text: string; start: number; end: number }) =>
-          historyArtifactReferences({ projectId: agent.projectId, agentId: agent.id, store, assets, event, chunk,
-            allowFileMaterialization: !store.assistantMemoryHistoryFloor(agent.id, agent.projectId) }),
+          historyArtifactReferences({ projectId: agent.projectId, agentId: agent.id, store, assets, event, chunk }),
         excludedCommunicationEventIds: new Set(
           capability.historyRetrievalExcludedCommunicationEventIds,
         ),

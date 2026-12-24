@@ -45,14 +45,10 @@ export function readableArtifactReferences(input: ReadableArtifactContext & { ar
  * in a retained message. The primary long-form document is never omitted. */
 export function historyArtifactReferences(input: ReadableArtifactContext & {
   event: CommunicationEvent;
-  allowFileMaterialization?: boolean;
   chunk: { text: string; start: number; end: number };
 }): Pick<HistoryMessageProvenanceDto, "referencedFiles" | "referencedFilesOmitted"> {
   const primaryId = input.event.document?.artifactId;
-  const referenceFor = (artifactId: string) => input.allowFileMaterialization === false
-    ? { artifactId, available: false as const }
-    : readableArtifactReferences({ ...input, artifactIds: [artifactId] })[0]!;
-  const referencedFiles = primaryId ? [referenceFor(primaryId)] : [];
+  const referencedFiles = primaryId ? readableArtifactReferences({ ...input, artifactIds: [primaryId] }) : [];
   const candidates = new Set([
     ...(input.event.artifactIds ?? []),
     ...artifactIdsIntersectingTextRange(input.chunk.text, input.chunk.start, input.chunk.end),
@@ -63,7 +59,7 @@ export function historyArtifactReferences(input: ReadableArtifactContext & {
   let bytes = 2, omitted = 0, remaining = candidates.size;
   for (const artifactId of candidates) {
     remaining -= 1;
-    const reference = referenceFor(artifactId);
+    const reference = readableArtifactReferences({ ...input, artifactIds: [artifactId] })[0]!;
     const size = Buffer.byteLength(JSON.stringify(reference), "utf8") + 1;
     // Validation may read/hash the entire blob. Once the bounded prefix is
     // full, do not resolve later files merely to discover they cannot fit.
