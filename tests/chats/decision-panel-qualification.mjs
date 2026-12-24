@@ -120,7 +120,12 @@ try{
     row.checks.push('Answered View Question opens both link forms from both fields and remains open');
     await originalQuestion.getByRole('button',{name:'Close Question',exact:true}).click();
     const short=f.ok(await f.tool(session,'ponderosa_decision',{idempotencyKey:randomUUID(),question:'Which design should I use?',mode:'text',blocking:false}));
-    await page.reload({waitUntil:'domcontentloaded'});
+    if(view==='chat'){
+     // Leave the resolved Decision deep link before measuring the short question alone.
+     const chatUrl=new URL(page.url());
+     chatUrl.searchParams.delete('message');
+     await page.goto(chatUrl.href,{waitUntil:'domcontentloaded'});
+    }else await page.reload({waitUntil:'domcontentloaded'});
     const shortQuestion=panel.locator(`details[id="decision:${short.id}"]`);
     await shortQuestion.getByRole('button',{name:'Answer',exact:true}).click();
     const shortAnswer=shortQuestion.getByRole('textbox',{name:'Your Answer',exact:true});
