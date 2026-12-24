@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import {randomUUID} from 'node:crypto';
 import type {ProviderNeverStartedReceipt,ProviderProcessExitReceipt,ProviderProcessRegistration} from '@ponderosa/core';
 import {payloadHash,stableJson} from './coordination-v3-canonical-json.js';
+import {persistentBranchResultOwner} from './branch-result-resident-owner.js';
 import {requireGenerationExitOpen} from './branch-generation-exit-fence.js';
 
 type Row={identity:string;input_json:string;receipt_json:string;receipt_sha256:string};
@@ -89,7 +90,7 @@ function readStartSettlement(db:Database.Database,ref:ReceiptRef,workerId:string
 }
 
 /** A terminal exact Run may precede the permanent generation-exit fence. */
-export function requireExactRunStartsDrained(db:Database.Database,scope:StartScope & {runId:string;runFence:number},
+export function requireExactRunStartsDrained(db:Database.Database,scope:StartScope & {runId:string;runFence:number;persistentRequestId?:string},
  completedSource:boolean):void {
  const refs=(kind:string)=>db.prepare(`SELECT identity,receipt_sha256 AS sha256 FROM host_lifecycle_commits WHERE kind=?
     AND (json_extract(receipt_json,'$.runId')=? OR json_extract(input_json,'$.runId')=?) LIMIT 4097`)
@@ -98,15 +99,24 @@ export function requireExactRunStartsDrained(db:Database.Database,scope:StartSco
  if(claims.length>4096||registrations.length>4096||completedSource&&!claims.length||
     !completedSource&&db.prepare("SELECT 1 FROM provider_process_authority WHERE run_id=?").get(scope.runId))
   throw Error('Exact Run start custody is unavailable');
+ const generation=db.prepare('SELECT execution_id AS executionId,step_execution_id AS stepExecutionId,generation FROM branch_resources WHERE chat_id=?')
+  .get(scope.conversationId);
+ if(scope.persistentRequestId!==undefined){
+  const owner=persistentBranchResultOwner(db,scope.persistentRequestId);
+  if(generation||!owner||owner.agentId!==scope.agentId||owner.projectId!==scope.projectId||owner.conversationId!==scope.conversationId||
+    !db.prepare(`SELECT 1 FROM scheduler_run_activations member
+      JOIN activation_sources source ON source.activation_id=member.activation_id AND source.source_kind='request'
+      WHERE member.run_id=? AND source.source_id=?`).get(scope.runId,scope.persistentRequestId))
+   throw Error('Provider start persistent resident differs');
+ }
  const covered=new Set<string>();
  for(const ref of claims){
   const claim=retained(db,'provider-start-admission',ref);
   if(claim.schema!==CONTRACT||claim.identity!==ref.identity||claim.runId!==scope.runId||claim.runFence!==scope.runFence||
     claim.workerId!==scope.workerId||claim.agentId!==scope.agentId||claim.projectId!==scope.projectId||claim.conversationId!==scope.conversationId)
    throw Error('Provider start claim scope differs');
-  const generation=db.prepare('SELECT execution_id AS executionId,step_execution_id AS stepExecutionId,generation FROM branch_resources WHERE chat_id=?')
-   .get(scope.conversationId);
-  if(!generation||stableJson(claim.generation)!==stableJson(generation))throw Error('Provider start generation differs');
+  if(scope.persistentRequestId!==undefined ? claim.generation!==null
+    : !generation||stableJson(claim.generation)!==stableJson(generation))throw Error('Provider start generation differs');
   for(const authorityId of readStartSettlement(db,ref,scope.workerId)){
    const registered=startRegistrationRefs(db,scope,authorityId);
    const row=db.prepare("SELECT receipt_sha256 AS sha256 FROM host_lifecycle_commits WHERE kind='provider-process-exit' AND identity=?")

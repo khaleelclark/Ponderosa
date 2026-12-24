@@ -1,4 +1,5 @@
 import {hasExactBranchRecoveryProof} from './branch-result-recovery-proof.js';
+import {persistentBranchResultOwner} from './branch-result-resident-owner.js';
 import { branchAdmissionHeld, branchAdmissionHoldsExecution } from "./branch-admission-hold.js";
 import {readBranchExpertCopy,reserveBranchExpertCopy,sealBranchExpertSnapshot,bindBranchExpertCopy,reserveBranchExpertChat,reserveBranchExpertImport,reviewBranchExpertAccess,reserveBranchExpertFinal,sealBranchExpertFinal,verifyBranchExpertFinal,renewBranchExpertSnapshot,renewBranchExpertFinal,resumeBranchExpertSnapshot,type BranchExpertCopyReceipt} from "./branch-expert-copy.js";
 import {fenceBranchFinalResourceExit,fenceBranchExpertCopyExit} from './branch-generation-exit-fence.js';
@@ -3956,8 +3957,14 @@ export class BranchStore {
     })();
   }
   private recoverExactResult(execution:BranchExecutionDto,attempt:Row,step:BranchStep,now:string):void {
-    if(step.kind!=='agent'||step.target.kind!=='ephemeral_agent'||step.requireUserCommunication||!this.functionalReady(execution.id))return;
-    const owner=this.row(`SELECT request.project_id AS projectId,request.recipient_agent_id AS agentId,
+    if(step.kind!=='agent'||step.requireUserCommunication||
+       (step.target.kind!=='persistent_agent'&&step.target.kind!=='ephemeral_agent')||!this.functionalReady(execution.id))return;
+    const persistentRequestId=step.target.kind==='persistent_agent'?attempt.request_id as string:undefined;
+    const saved=this.savedResultCandidate(execution.id,attempt.step_execution_id);
+    if(!saved?.finalResult||saved.requestId!==attempt.request_id)return;
+    const resident=persistentRequestId?persistentBranchResultOwner(this.sqlite,persistentRequestId):undefined;
+    if(persistentRequestId&&(resident?.executionId!==execution.id||resident.stepExecutionId!==attempt.step_execution_id))return;
+    const owner=persistentRequestId?resident:this.row(`SELECT request.project_id AS projectId,request.recipient_agent_id AS agentId,
       request.conversation_id AS conversationId FROM branch_resources resource
       JOIN coordination_requests request ON request.id=?
         AND request.recipient_agent_id=resource.root_agent_id AND request.conversation_id=resource.chat_id
@@ -3966,15 +3973,13 @@ export class BranchStore {
       WHERE resource.execution_id=? AND resource.step_execution_id=?
         AND resource.state='active' AND resource.retry_draining=0`,attempt.request_id,execution.id,attempt.step_execution_id);
     if(!owner)return;
-    const saved=this.savedResultCandidate(execution.id,attempt.step_execution_id);
-    if(!saved?.finalResult||saved.requestId!==attempt.request_id)return;
     if(step.stateWrites?.length){
       try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),
         this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,{failed:false,output:saved.text});}
       catch{return;}
     }
     const proof=hasExactBranchRecoveryProof(this.sqlite,{...saved,agentId:owner.agentId,projectId:owner.projectId,
-      conversationId:owner.conversationId});
+      conversationId:owner.conversationId,persistentRequestId});
     if(!proof)return;
     const outcome=this.coordination.recordExactBranchResult({...saved,...proof,now});
     if(outcome.state!=='completed')throw Error('Exact Branch Request result could not be recorded');

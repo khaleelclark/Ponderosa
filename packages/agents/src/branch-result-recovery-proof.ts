@@ -53,8 +53,10 @@ function exactTurn(db:Database.Database,run:Run,conversationId:string,submitted:
 
 export function hasExactBranchRecoveryProof(db:Database.Database,input:{
   sourceRunId:string; reportId:string; requestId:string; agentId:string; projectId:string; conversationId:string;
+  persistentRequestId?:string;
 }):{sourceFence:number}|undefined {
- const {sourceRunId,reportId,requestId,agentId,projectId,conversationId}=input;
+ const {sourceRunId,reportId,requestId,agentId,projectId,conversationId,persistentRequestId}=input;
+ if(persistentRequestId!==undefined&&persistentRequestId!==requestId)return;
  try{
   const originals=db.prepare(`SELECT run.*,member.*,run.id FROM scheduler_runs run
     JOIN scheduler_run_activations member ON member.run_id=run.id
@@ -103,7 +105,7 @@ export function hasExactBranchRecoveryProof(db:Database.Database,input:{
      db.prepare("SELECT 1 FROM provider_operation_outbox WHERE run_id=? AND state<>'completed'").get(run.id)||
      !exactTurn(db,run,conversationId,original))return;
    requireExactRunStartsDrained(db,{runId:run.id,runFence:run.fencing_token,workerId:run.lease_owner,
-     agentId,projectId,conversationId},original);
+     agentId,projectId,conversationId,persistentRequestId},original);
   }
   return {sourceFence:source.fencing_token};
  }catch{
