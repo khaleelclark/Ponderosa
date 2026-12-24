@@ -2022,7 +2022,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     readyAssignmentEngines:()=>[...engines.keys()].filter(assignmentProviderAvailable),
     assignmentWait:assistantAssignmentWait,
     hasBlockingDecision:(owner,runId)=>workspace.listDecisions({...owner,status:"pending"})
-      .some(decision=>decision.blocking&&decision.coordinationRunId===runId),
+      .some(decision=>decision.blocking&&(!runId||decision.coordinationRunId===runId)),
     reconcile:reconcileRuntimeCommunicationProjections,
     capabilities:agentMessageCapabilities,activeRuns,ownsRun:capabilityOwnsAuthoritativeRun,
     notify:()=>coordinationV3Scheduler.notify()});

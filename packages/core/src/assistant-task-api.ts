@@ -29,7 +29,7 @@ export const PONDEROSA_ASSISTANT_TASK_TOOL: RuntimeDynamicToolSpec = {
     additionalProperties: false,
     required: ['operation'],
     properties: {
-      operation: {type: 'string', enum: ['list', 'get', 'create', 'update', 'correct', 'watch', 'bindAssignment', 'reviewAssignment', 'confirmReview', 'checkpoint', 'notify', 'checked', 'host', 'retireWorker', 'reviewCorrection', 'reworkCorrection']},
+      operation: {type: 'string', enum: ['list', 'get', 'create', 'delegate', 'update', 'correct', 'watch', 'bindAssignment', 'reviewAssignment', 'confirmReview', 'checkpoint', 'notify', 'checked', 'host', 'retireWorker', 'reviewCorrection', 'reworkCorrection']},
       taskId: {type: 'string'},
       workspaceActionId: {type: 'string', description: 'Exact actionId returned by the workspace start_work operation for this assignment.'},
       assignmentRole: {type: 'string', enum: ['builder','reviewer','support']},
@@ -39,7 +39,7 @@ export const PONDEROSA_ASSISTANT_TASK_TOOL: RuntimeDynamicToolSpec = {
       reviewerAgentId: {type: 'string', description: 'Exact independent Assistant-owned reviewer for reviewCorrection.'},
       workerAgentId: {type: 'string', description: 'Exact idle Assistant-owned worker ID for retireWorker.'},
       revision: {type: 'integer', minimum: 0},
-      assignment: {type: 'object', description: 'communicationEventId, outcome, acceptanceCriteria, optional constraints and nextAction.'},
+      assignment: {type: 'object', description: 'For create or delegate: communicationEventId, outcome, acceptanceCriteria, optional constraints and nextAction. Delegate queues a worker for an eligible new assignment from the current foreground input.'},
       patch: {type: 'object', description: 'progress, waitingOn, nextAction, result, resultEvidence (exact current worker requestId and version, which saves the exact worker result when sent on its own), links, or state open/waiting/completed. Use null to clear waitingOn or nextAction. Links are exact branch_version (branchId, versionId) or artifact (projectId, id) references.'},
       watch: {type: 'object', description: 'target (kind request or decision with id, execution with id, branchId and versionId, or external with an authorized target id and either cadenceMs and nextCheckAt or recurrence {expression, timezone?} with a five-field cron expression. If timezone is omitted the saved operator zone is used). For an authorized Gmail arrival watch use kind gmail_arrival with the exact subscription id, mailboxId and query, and event arrival. Use terminal or attention for a native target and poll for scheduled external. A terminal Request target can include checkpoint {dueAt, policy: observe or retry_unstarted}. The retry policy requires follow_through and a replaceable managed Request. Set commitment to notify, follow_through or needs_user.'},
       host: {type: 'object', description: 'Use action grants to discover access. list uses target and optional relative path. read uses target and relative path for text. create uses target, relative path, text and a stable key to create a new file. ssh uses target, argv array and a stable key. receipt uses the original key to reconcile a prior attempt.'},

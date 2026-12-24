@@ -27,7 +27,7 @@ interface Context {
   activeRuns: ReadonlyMap<string, ActiveRun>;
   ownsRun(capability: AgentMessageCapability, run: ActiveRun | undefined): boolean;
   notify(): void;
-  hasBlockingDecision(owner: AssistantTaskOwner, runId: string): boolean;
+  hasBlockingDecision(owner: AssistantTaskOwner, runId?: string): boolean;
   availableCapacity(): boolean;
   hasPendingWorkerDecision(agentId: string): boolean;
   readyAssignmentEngines(): string[];
@@ -66,6 +66,26 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     JOIN activation_sources s ON s.activation_id=a.activation_id
     WHERE a.run_id=? AND s.source_kind='communication' AND s.source_id=?
     LIMIT 1`);
+
+  const foregroundAssignmentSource = store.sqlite.prepare(`
+    SELECT a.id, json_extract(c.payload_json,'$.assistantForegroundSelection') selection,
+      json_extract(a.payload_json,'$.assistantAcknowledgementTaskId') taskId
+    FROM scheduler_prompt_injections injection
+    JOIN json_each(injection.activation_ids_json) member
+    JOIN scheduler_run_activations attached ON attached.run_id=injection.run_id AND attached.activation_id=member.value
+    JOIN agent_activations a ON a.id=attached.activation_id AND a.kind='human_message' AND a.state='attached'
+    JOIN activation_sources source ON source.activation_id=a.id AND source.source_kind='communication'
+    JOIN runtime_communications c ON c.id=source.source_id AND c.project_id=a.project_id
+    WHERE injection.id=? AND a.agent_id=? AND a.project_id=? AND a.scope_key=?
+      AND json_extract(c.payload_json,'$.assistantAssignment')=a.agent_id
+      AND json_type(c.payload_json,'$.assistantForegroundSelection')='object'
+      AND json_extract(c.payload_json,'$.communication.eventId')=?
+      AND NOT EXISTS (SELECT 1 FROM activation_sources other
+        WHERE other.activation_id=a.id AND other.source_kind<>'communication')
+    LIMIT 1`);
+  const saveForegroundAssignment = store.sqlite.prepare(`UPDATE agent_activations
+    SET payload_json=json_set(payload_json,'$.assistantDisposition','assignment','$.assistantAcknowledgementTaskId',?),
+      updated_at=? WHERE id=? AND state='attached' AND json_extract(payload_json,'$.assistantDisposition') IS NULL`);
 
   const foregroundCorrectionSource = store.sqlite.prepare(`
     SELECT c.id FROM scheduler_prompt_injections injection
@@ -648,7 +668,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       }
       const body = validatedObject(request.body, 'Assistant task action');
       const {operation, taskId, steeringInjectionId} = body;
-      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], checkpoint: ['taskId', 'evidenceId'], notify: ['taskId', 'evidenceId', 'text'], checked: ['taskId', 'evidenceId'], host: ['taskId', 'host'], retireWorker: ['workerAgentId','taskId'],
+      const fields = {list: [], get: ['taskId'], create: ['assignment'], delegate: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], checkpoint: ['taskId', 'evidenceId'], notify: ['taskId', 'evidenceId', 'text'], checked: ['taskId', 'evidenceId'], host: ['taskId', 'host'], retireWorker: ['workerAgentId','taskId'],
         bindAssignment: ['taskId','revision','workspaceActionId','assignmentRole','temporary'],
         reviewAssignment: ['taskId','revision','reviewerAgentId'], confirmReview: ['taskId','revision','sourceEventId'],
         correct: ['taskId', 'revision', 'sourceEventId'], reviewCorrection: ['taskId', 'revision', 'reviewerAgentId'], reworkCorrection: ['taskId', 'revision', 'reviewRequestId']};
@@ -692,10 +712,10 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         }).immediate();
       }
       if (operation === 'list') return {tasks: tasks.list(current)};
-      if (operation === 'create') {
+      if (operation === 'create' || operation === 'delegate') {
         const assignment = validatedObject(body.assignment, 'Assignment');
         exactObjectFields(assignment, ['communicationEventId', 'outcome', 'acceptanceCriteria', 'constraints', 'nextAction'], 'Assignment');
-        return store.sqlite.transaction(() => {
+        const result = store.sqlite.transaction(() => {
           coordination.requireCurrentPromptInjection(runAuthorization, steeringInjectionId ?? null);
           const id = assignment.communicationEventId;
           const source = typeof id === 'string' && id.length <= 200
@@ -707,8 +727,41 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           if (communication && isCorrectionAnswer(current,communication)) {
             throw failure('A task choice answers the pending correction and cannot start a new assignment.',409);
           }
-          return {task: tasks.create(current, assignment as unknown as AssistantTaskCreate)};
+          const input = assignment as unknown as AssistantTaskCreate;
+          if (operation === 'create') return {task:tasks.create(current,input)};
+
+          const runtime = capability.assistantForegroundRuntime;
+          const prompt = coordination.latestAcknowledgedPromptInjection(runAuthorization.runId);
+          const bound = prompt && foregroundAssignmentSource.get(prompt.id,current.agentId,current.projectId,
+            'conversation:'+current.conversationId,id) as {id:string;selection:string;taskId:string|null}|undefined;
+          if (!bound || !runtime || communication?.sender.kind !== 'user' || communication.intent !== 'user_dm' ||
+              communication.conversationId !== current.conversationId || communication.audience.kind !== 'user_agent' ||
+              communication.audience.agentId !== current.agentId ||
+              assignmentCapabilities.some(capabilityId =>
+                policies.resolveForAgent(current.agentId,capability.runId).restrictedCapabilityIds.includes(capabilityId)) ||
+              context.hasBlockingDecision(current) || assistantForegroundControl(communication.text,tasks.intakeCandidates(current))) {
+            throw failure('Only an eligible new assignment in the current foreground input can be delegated.',403);
+          }
+          const selection = JSON.parse(bound.selection) as typeof runtime;
+          if (selection.engine !== runtime.engine || selection.model !== runtime.model ||
+              selection.effort !== runtime.effort || selection.speed !== runtime.speed) {
+            throw failure('The admitted runtime selection has changed. Keep this request in the foreground.',409);
+          }
+          const wait = context.assignmentWait(runtime.engine,current.agentId);
+          if (wait === 'access') throw failure('Assistant assignment access is restricted.',403);
+          const prior = tasks.taskForSource(current,id);
+          if (prior && bound.taskId !== prior) throw failure('This source already owns a Task.',409);
+          const task = tasks.create(current,input);
+          if (!prior && !saveForegroundAssignment.run(task.id,new Date().toISOString(),bound.id).changes) {
+            throw failure('The foreground source has already been settled.',409);
+          }
+          const requestId = parallelRequestId(task.id);
+          const delivery = coordination.getRequest(requestId) && coordination.requestDelivery(requestId);
+          return {task, ...(delivery ? {workerDelivery:delivery.deliveryState,requestState:delivery.requestState}
+            : {workerDelivery:'awaiting_dispatch', ...(wait ? {wait} : {})})};
         }).immediate();
+        if (operation === 'delegate') context.notify();
+        return result;
       }
       if (typeof taskId !== 'string' || taskId.length > 200) throw failure('An exact task ID is required.', 400);
       const task = tasks.get(current, taskId);

@@ -295,6 +295,8 @@ export interface PendingTurn {
 export interface AgentMessageCapability {
   /** Host route admission waits until the current native input is verified. */
   inputVerificationPending?: boolean;
+  /** Exact admitted runtime settings for the foreground Task handoff. */
+  assistantForegroundRuntime?: {engine:string; model?:string; effort?:string; speed?:string};
   agentId: string;
   conversationId?: string;
   runId: string;

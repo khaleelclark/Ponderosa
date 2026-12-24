@@ -415,7 +415,8 @@ export class AssistantTaskStore {
 
   composerAssignment(task: Pick<AssistantTask, "communicationEventId" | "agentId" | "projectId">):
     {engine: string; model?: string; effort?: string; speed?: string} | undefined {
-    const row = this.db.prepare(`SELECT COALESCE(json_extract(c.payload_json,'$.assistantIdleSelection'),json_extract(c.payload_json,'$.dispatch')) dispatch
+    const row = this.db.prepare(`SELECT COALESCE(json_extract(c.payload_json,'$.assistantIdleSelection'),
+        json_extract(c.payload_json,'$.assistantForegroundSelection'),json_extract(c.payload_json,'$.dispatch')) dispatch
       FROM runtime_communications c WHERE c.id=? AND c.project_id=?
       AND json_extract(c.payload_json,'$.assistantAssignment')=? AND ${committedComposerAssignment("c")}`)
       .get(`dispatch:${task.communicationEventId}:${task.agentId}`,task.projectId,task.agentId) as
@@ -428,7 +429,8 @@ export class AssistantTaskStore {
     const rows = this.db.prepare(`SELECT ${taskColumns} FROM assistant_tasks
       WHERE agent_id=? AND conversation_id=? AND project_id=? AND state IN ('open','waiting')
       AND (CASE WHEN communication_id LIKE 'assistant-assignment:%' THEN ? ELSE (
-        SELECT COALESCE(json_extract(c.payload_json,'$.assistantIdleSelection.engine'),json_extract(c.payload_json,'$.dispatch.engine')) FROM runtime_communications c
+        SELECT COALESCE(json_extract(c.payload_json,'$.assistantIdleSelection.engine'),
+          json_extract(c.payload_json,'$.assistantForegroundSelection.engine'),json_extract(c.payload_json,'$.dispatch.engine')) FROM runtime_communications c
         WHERE c.id='dispatch:'||assistant_tasks.communication_id||':'||assistant_tasks.agent_id
         AND c.project_id=assistant_tasks.project_id AND json_extract(c.payload_json,'$.assistantAssignment')=assistant_tasks.agent_id
         AND ${committedComposerAssignment("c")}

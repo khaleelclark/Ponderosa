@@ -847,6 +847,9 @@ export function registerAgentMessageRunRoute(
         coordinationV3.ownsRun(activeIntakeRun.id, activeIntakeRun.fencingToken, coordinationV3WorkerId)
         ? activeIntakeRun : undefined;
       const idleIntake = Boolean(intakeEligible && !activeIntakeRun && !messageAttachments.length);
+      const foregroundHandoff = !explicitTask && canSaveAssignment && !providerSlash &&
+        !engine.adapter.interpretAssistantIntake && text && !userDocument && !messageAttachments.length &&
+        Buffer.byteLength(text) <= assistantIntakeTextLimit && runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access";
       const separateTask = canSaveAssignment && explicitTask;
       const assignmentWait = separateTask ? runContext.assistantAssignmentWait(runtimeEngineId, agent.id) : undefined;
       if (explicitTask && assignmentWait === "access") {
@@ -903,7 +906,10 @@ export function registerAgentMessageRunRoute(
               communication: proposedCommunication,
               ...(requestFingerprint && !committedUserRuntime ? { requestFingerprint } : {}),
               ...(assistantDirectInput ? {assistantForegroundInput:true} : {}),
-              ...(intakeRun || idleIntake ? {assistantInterpretation:true, assistantAssignment:agent.id} : {}),
+              ...(intakeRun || idleIntake || foregroundHandoff ? {assistantInterpretation:true, assistantAssignment:agent.id} : {}),
+              ...(foregroundHandoff ? {assistantForegroundSelection:{
+                engine:runtimeEngineId, model:effectiveModel, effort:effectiveEffort, speed:effectiveSpeed,
+              }} : {}),
               ...(intakeRun ? {assistantIntakeRun:{id:intakeRun.id, fence:intakeRun.fencingToken}} : {}),
               ...(idleIntake ? {assistantIdleSelection:{
                 engine:runtimeEngineId, model:effectiveModel, effort:effectiveEffort, speed:effectiveSpeed,
@@ -1427,6 +1433,8 @@ export function registerAgentMessageRunRoute(
         v3FencingToken: trackedV3FencingToken!,
         mentionDepth: mentionDepth ?? 0,
         mentionTrail,
+        ...(!engine.adapter.interpretAssistantIntake && !memoryRefreshSession && !assertSettingsTransitionPolicy
+          ? {assistantForegroundRuntime:{engine:runtimeEngineId, model:effectiveModel, effort:effectiveEffort, speed:effectiveSpeed}} : {}),
         reachableArtifactIds: manifestArtifactIds,
         availableToolNames: availableRuntimeToolNames,
         historyRetrievalExcludedCommunicationEventIds: historyRetrievalFrozenExclusions,

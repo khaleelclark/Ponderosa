@@ -27,8 +27,10 @@ export function assistantAssignmentSource(store: Pick<AgentStore, "sqlite" | "ge
   if (communication?.conversationId !== agent.conversationId || communication?.sender.kind !== "user" ||
       communication.audience.kind !== "user_agent" || communication.audience.agentId !== agent.managerAgentId) return {authorized:false as const};
   type Selection = {engine: string; model?: string; effort?: string; speed?: string};
-  const {dispatch,assistantIdleSelection} = JSON.parse(row.payload) as {dispatch?:Selection; assistantIdleSelection?:Selection};
-  const runtime = assistantIdleSelection ?? dispatch;
+  const {dispatch,assistantIdleSelection,assistantForegroundSelection} = JSON.parse(row.payload) as {
+    dispatch?:Selection; assistantIdleSelection?:Selection; assistantForegroundSelection?:Selection;
+  };
+  const runtime = assistantIdleSelection ?? assistantForegroundSelection ?? dispatch;
   if (typeof runtime?.engine !== "string") return {authorized:false as const};
   return {authorized:true as const, communication, runtime};
 }

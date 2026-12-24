@@ -4,6 +4,7 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
 import {AgentStore, CoordinationV3Store} from '@ponderosa/agents';
+import {inertCodex} from '../shared/inert-codex.mjs';
 import {fixtureTestOptions, until, withFixture} from '../shared/fixture.mjs';
 
 const mounted = process.env.PONDEROSA_ASSISTANT_PRIORITY_MOUNTED === '1';
@@ -425,4 +426,131 @@ test('idle intake leaves isolated questions alone and releases a timed-out burst
       return '{"kind":"assignment"}';
     },
   });
+});
+
+test('ordinary Codex turns hand off exact new assignments and yield to the queued question',fixtureTestOptions,async t=>{
+  let store,native;
+  const baseline=process.env.PONDEROSA_TEST_NATIVE_HANDOFF_BASELINE==='1';
+  const texts=['Calculate the synthetic rail budget.','Calculate the synthetic lodging budget.','What is six times seven?'];
+  await withFixture(t,async f=>{
+    const {app:owner}=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    f.ok(await f.api('PUT',`/api/branches/output-apps/${owner.agentId}/schedule`,{
+      expectedVersionId:owner.versionId,expectedSettingsRevision:owner.settingsRevision,automatic:false,everyMs:600000,
+    }));
+    f.ok(await f.api('POST','/api/deployment/drain'));
+    const path=`${prefix}/agents/${owner.agentId}/messages`;
+    const receipts=[];
+    for (const [i,text] of texts.entries()) {
+      const receipt=f.ok(await f.api('POST',path,{text,idempotencyKey:'native-handoff-'+i}));
+      assert(receipt.queued && receipt.deliveryId && receipt.communicationEventId);
+      receipts.push(receipt);
+    }
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_runs WHERE agent_id=?').get(owner.agentId).n,0);
+    const starts=async()=> (await native.requests()).filter(entry=>entry.method==='turn/start');
+    const taskFor=source=>store.sqlite.prepare('SELECT id FROM assistant_tasks WHERE communication_id=?').get(source);
+    const tool=async(threadId,name,args)=>{
+      const replies=async()=> (await native.requests()).filter(entry=>entry.toolResponse);
+      const offset=(await replies()).length;
+      await native.sendTool(name,args,{threadId,keepTurnOpen:name!=='ponderosa_message'});
+      return await until(async()=> (await replies())[offset]?.toolResponse.result,'native tool receipt');
+    };
+    const delegate=(threadId,index)=>tool(threadId,'ponderosa_assistant_task',{operation:'delegate',
+      assignment:{communicationEventId:receipts[index].communicationEventId,outcome:texts[index],acceptanceCriteria:['Show the calculation.']}});
+    const resumed=performance.now();
+    f.ok(await f.api('POST','/api/deployment/resume'));
+    const first=await until(async()=> (await starts())[0],'first foreground Codex turn');
+    const thread=first.params.threadId;
+    const mainStarts=async()=> (await starts()).filter(entry=>entry.params.threadId===thread);
+    assert.match(JSON.stringify(first.params.input),/synthetic rail budget/);
+    if (baseline) {
+      const receipt=await delegate(thread,0);
+      assert.equal(receipt.success,false);
+      assert.equal(taskFor(receipts[0].communicationEventId),undefined);
+      assert.equal((await starts()).length,1);
+      t.diagnostic(JSON.stringify({baseline,startingMs:performance.now()-resumed,toolReceipt:receipt,workers:0}));
+      return;
+    }
+    const measurements=[];
+    assert.equal((await delegate(thread,1)).success,false,'cannot delegate a not-yet-admitted source');
+    for (const i of [0,1]) {
+      const turn=await until(async()=> (await mainStarts())[i],'exact assignment foreground turn');
+      assert(JSON.stringify(turn.params.input).includes(receipts[i].communicationEventId));
+      assert(JSON.stringify(turn.params.input).includes('Assistant rapid handoff source IDs'));
+      const started=performance.now();
+      const accepted=await delegate(thread,i);
+      assert(accepted.success,JSON.stringify(accepted));
+      const acceptedMs=performance.now()-resumed;
+      const task=taskFor(receipts[i].communicationEventId);
+      assert(task,'durable Task exists by response');
+      if(i===0) assert((await delegate(thread,i)).success,'same tool replay returns the existing Task');
+      const request=await until(()=>store.sqlite.prepare('SELECT recipient_agent_id agentId FROM coordination_requests WHERE id=?').get('assistant-assignment:'+task.id),'native Request');
+      const requestMs=performance.now()-resumed;
+      const worker=await until(async()=> (await starts()).find(entry=>entry.params.threadId!==thread && JSON.stringify(entry.params.input).includes(task.id)),'native worker provider turn');
+      const workerMs=performance.now()-resumed;
+      assert.notEqual(request.agentId,owner.agentId);
+      assert.equal(worker.params.model,turn.params.model);
+      assert.equal(worker.params.effort,turn.params.effort);
+      const ack=await tool(thread,'ponderosa_message',{text:'Saved the assignment for the worker.'+ (i===1?' It covers lodging.':' It covers rail.')});
+      assert(ack.success,JSON.stringify(ack));
+      measurements.push({taskId:task.id,workerId:request.agentId,foregroundObservedMs:started-resumed,
+        acceptedMs,requestMs,workerMs,foregroundReplyMs:performance.now()-resumed});
+    }
+    const question=await until(async()=> (await mainStarts())[2],'independent question foreground turn');
+    assert.match(JSON.stringify(question.params.input),/six times seven/);
+    assert.equal(new Set(measurements.map(item=>item.workerId)).size,2);
+    for(const item of measurements) assert(store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE agent_id=? AND status='running'").get(item.workerId));
+    const questionMs=performance.now()-resumed;
+    assert((await tool(thread,'ponderosa_message',{text:'The answer is 42.'})).success);
+    assert.equal(taskFor(receipts[2].communicationEventId),undefined);
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_intake_inputs').get().n,0);
+    const reply=(await f.detail(owner.agentId,prefix)).messages.filter(m=>m.text==='The answer is 42.');
+    assert.equal(reply.length,1);
+    const questionReplyMs=performance.now()-resumed;
+    const terminal=await until(()=>{
+      const rows=store.sqlite.prepare(`SELECT a.activation_id,r.terminal_at FROM scheduler_run_activations a
+        JOIN scheduler_runs r ON r.id=a.run_id WHERE r.status='completed'
+        AND a.activation_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(receipts.map(r=>r.deliveryId)));
+      return rows.length===3 && rows;
+    },'three exact terminal foreground Runs');
+    t.diagnostic(JSON.stringify({measurements,questionMs,questionReplyMs,terminal}));
+  },{storeFactory:directory=>store=new AgentStore(directory),
+    nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+});
+
+test('a saturated native Codex handoff keeps its exact Task through restart',fixtureTestOptions,async t=>{
+  let store,native;
+  await withFixture(t,async f=>{
+    const {app:owner}=f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    f.ok(await f.api('PUT',`/api/branches/output-apps/${owner.agentId}/schedule`,{
+      expectedVersionId:owner.versionId,expectedSettingsRevision:owner.settingsRevision,automatic:false,everyMs:600000,
+    }));
+    const input={text:'Calculate the synthetic invoice total.',idempotencyKey:'native-restart-handoff'};
+    const path=`${prefix}/agents/${owner.agentId}/messages`;
+    const receipt=f.ok(await f.api('POST',path,input));
+    const turn=await until(async()=> (await native.requests()).find(entry=>entry.method==='turn/start'),'sole foreground turn');
+    const threadId=turn.params.threadId;
+    await native.sendTool('ponderosa_assistant_task',{operation:'delegate',assignment:{
+      communicationEventId:receipt.communicationEventId,outcome:input.text,acceptanceCriteria:['Show the sum.'],
+    }},{threadId,keepTurnOpen:true});
+    const readReplies=async()=> (await native.requests()).filter(entry=>entry.toolResponse).map(entry=>entry.toolResponse.result);
+    const delegated=await until(async()=> (await readReplies())[0],'capacity-held handoff');
+    assert(delegated.success,JSON.stringify(delegated));
+    const accepted=JSON.parse(delegated.contentItems[0].text);
+    assert.equal(accepted.workerDelivery,'awaiting_dispatch');
+    assert.equal(accepted.wait,'capacity');
+    const requestId='assistant-assignment:'+accepted.task.id;
+    const request=()=>store.sqlite.prepare('SELECT id,communication_event_id FROM coordination_requests WHERE id=?').get(requestId);
+    assert.equal(request(),undefined);
+    await native.sendTool('ponderosa_message',{text:'The task is saved and awaits a worker.'},{threadId,keepTurnOpen:true});
+    assert((await until(async()=> (await readReplies())[1],'durable foreground acknowledgement')).success);
+    assert.equal(request(),undefined,'sole foreground lease remains occupied');
+    await f.reopen();
+    const recovered=await until(request,'original Task dispatches after reopen');
+    assert.equal(recovered.communication_event_id,receipt.communicationEventId);
+    assert.equal(f.ok(await f.api('POST',path,input)).communicationEventId,receipt.communicationEventId);
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_tasks WHERE communication_id=?').get(receipt.communicationEventId).n,1);
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM coordination_requests WHERE id=?').get(requestId).n,1);
+    t.diagnostic(JSON.stringify({taskId:accepted.task.id,requestId,source:receipt.communicationEventId,capacity:1}));
+  },{schedulerMaxConcurrentRuns:1,storeFactory:directory=>store=new AgentStore(directory),
+    nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
 });
