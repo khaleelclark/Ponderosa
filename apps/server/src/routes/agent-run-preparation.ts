@@ -386,7 +386,9 @@ export async function prepareAgentRun(
       return [artifact];
     });
   };
-  const contextArtifacts = independentWorkflowRefresh ? [] : store.getProjectContextArtifacts(project.id, 100, agent.conversationId).filter((artifact) =>
+  // Pinning supplies access and storage custody. It carries no proof that the
+  // file is independent of an Assistant memory retirement.
+  const contextArtifacts = independentWorkflowRefresh || historyFloor ? [] : store.getProjectContextArtifacts(project.id, 100, agent.conversationId).filter((artifact) =>
     artifact.kind === "generated_file" && store.agentCanReadProjectArtifact(project.id, artifact.id, agent.id)
       && Boolean(assets.authoritativeGeneratedArtifact(project.id, artifact)));
   const manifestActivationIds = coordinationV3.activationIdsForInjection(v3InjectionId!, runId);
