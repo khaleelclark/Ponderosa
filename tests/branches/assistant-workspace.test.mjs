@@ -1788,3 +1788,182 @@ test('busy Assistant routes exact next-Run settings Send to foreground with no a
     assistantIntakeOracle: async () => { proposals++; return '{"kind":"assignment"}'; },
   });
 });
+
+test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correction to the exact builder',options,t=>{
+ let store, assistantId, confirmationPlan;
+ return withFixture(t,async f=>{
+  const app=await assistant(f), route='/api/branches/assistant/tasks';
+  assistantId=app.agentId;
+  const headers={'x-ponderosa-assistant':app.agentId};
+  const request=id=>new CoordinationV3Store(store.sqlite).getRequest(id);
+  const complete=(agent,text)=>f.plans.set(agent,[{output:false,run:async session=>
+   f.ok(await f.tool(session,'ponderosa_update_request',{text}))}]);
+  const rows=[];
+  for(const name of ['AMBER','INDIGO']){
+   const chat=await f.createChat(name);
+   let worker=name==='AMBER'?undefined:await f.createIdleAgent(chat,name+' builder');
+   const reviewer=await f.createIdleAgent(chat,name+' reviewer');
+   if (worker) f.plans.set(worker.id,[{hold:true}]);
+   const input=f.ok(await f.api('POST','/api/branches/engine/agents/'+app.agentId+'/messages',{text:'Build '+name,idempotencyKey:randomUUID()}));
+   await run(f,store,app,async session=>{
+    const call=body=>f.tool(session,'ponderosa_assistant_task',body);
+    const {task}=f.ok(await call({operation:'create',assignment:{
+     communicationEventId:input.communicationEventId,outcome:'Build '+name,acceptanceCriteria:['Check the exact total'],
+    }}));
+    const start=agent=>f.tool(session,'ponderosa_workspace_start_work',{chatId:chat.id,
+     ...(agent ? {agentId:agent.id} : {title:name+' builder',engine:'codex'}),
+     text:'Build or review '+name,idempotencyKey:randomUUID()});
+    const primary=f.ok(await start(worker)), review=f.ok(await start(reviewer));
+    worker ??= store.getAgent(primary.agentId);
+    assert.notEqual(primary.projectId,app.projectId);
+    assert.equal(request(primary.requestId).requesterAgentId,undefined);
+    for(const req of [primary,review])f.ok(await call({operation:'watch',taskId:task.id,watch:{
+     target:{kind:'request',id:req.requestId},event:'terminal',commitment:'follow_through',
+    }}));
+    const get=()=>call({operation:'get',taskId:task.id}).then(f.ok).then(x=>x.task);
+    const bind=async (req,assignmentRole)=>call({operation:'bindAssignment',taskId:task.id,
+     revision:(await get()).revision,workspaceActionId:req.actionId,assignmentRole,
+     ...(name==='AMBER' && req===primary && assignmentRole==='builder'?{temporary:true}:{})});
+    assert.equal((await bind({actionId:randomUUID()},'builder')).status,409);
+    const bound=f.ok(await bind(primary,'builder')).task;
+    assert.equal(bound.assignments[0].requestId,primary.requestId);
+    assert.equal(bound.assignments[0].destinationProjectId,chat.projectId);
+    assert.equal((await bind(review,'builder')).status,409);
+    f.ok(await bind(review,'reviewer'));
+    assert.equal((await bind(primary,'reviewer')).status,409);
+    rows.push({taskId:task.id,worker,reviewer,chat,primary,review});
+   });
+  }
+  const load=()=>f.api('GET',route,undefined,headers).then(f.ok).then(result=>result.tasks);
+  const [amber,indigo]=rows;
+  for(const row of rows) {
+   await until(()=>request(row.review.requestId)?.state==='completed','original cross-chat reviewer completion');
+   await f.settled(row.reviewer.id);
+  }
+  await f.settled(amber.worker.id);
+  await until(()=>f.turns.some(turn=>turn.agentId===indigo.worker.id),'active INDIGO builder');
+  const indigoSession=f.sessions.get(indigo.worker.id);
+  const before=await load();
+  complete(indigo.worker.id,'INDIGO revised total 19303, addition applied once.');
+  const input={text:'For INDIGO only, add 11 once',idempotencyKey:'indigo-add-11-once',revision:before.find(item=>item.id===indigo.taskId).revision};
+  const endpoint=route+'/'+indigo.taskId+'/feedback';
+  const capabilityPath='/api/conversations/'+amber.chat.id+'/capabilities';
+  const amberRevision=before.find(item=>item.id===amber.taskId).revision;
+  await restrict(f,capabilityPath,[CAPABILITY_IDS.workspaceStartWork]);
+  assert.equal((await f.api('POST',route+'/'+amber.taskId+'/feedback',{
+   text:'Apply an unauthorized AMBER correction',idempotencyKey:'restricted-amber',revision:amberRevision,
+  },headers)).status,403,'revoked workspace work capability');
+  assert.equal((await load()).find(item=>item.id===amber.taskId).revision,amberRevision);
+  await restrict(f,capabilityPath,[]);
+  const updated=f.ok(await f.api('POST',endpoint,input,headers)).task;
+  const receipt=updated.corrections.at(-1);
+  assert.ok(receipt.requestId,receipt.reason);
+  assert.equal(request(receipt.requestId).recipientAgentId,indigo.worker.id);
+  assert.equal(request(receipt.requestId).conversationId,indigo.chat.id);
+  assert.equal(request(receipt.requestId).payload.assistantTaskRevision,receipt.revision);
+  assert.equal(f.ok(await f.api('POST',endpoint,input,headers)).task.corrections.length,1);
+  assert.equal((await load()).find(item=>item.id===amber.taskId).revision,before.find(item=>item.id===amber.taskId).revision);
+  assert.match(receipt.status,/queued_for_handoff/);
+  assert.equal(f.steers.some(event=>event.agentId===indigo.worker.id),false);
+  f.ok(await f.tool(indigoSession,'ponderosa_update_request',{requestId:indigo.primary.requestId,text:'INDIGO original total 19292.'}));
+  indigoSession.finish();
+  const builderVersion=await until(()=>{
+   const current=request(receipt.requestId);
+   return current?.state==='completed'&&current.version;
+  },'exact INDIGO corrected result');
+  const call=(session,body)=>f.tool(session,'ponderosa_assistant_task',body);
+  const get=(session,row)=>call(session,{operation:'get',taskId:row.taskId}).then(f.ok);
+  const patch=async(session,row,data)=>{
+   const {task}=await get(session,row);
+   return call(session,{operation:'update',taskId:task.id,revision:task.revision,patch:data});
+  };
+  let initialReview,correctedReview;
+  complete(amber.reviewer.id,JSON.stringify({accepted:true}));
+  complete(indigo.reviewer.id,JSON.stringify({accepted:false,reason:'Retain the original total in the evidence.'}));
+  await run(f,store,app,async session=>{
+   assert.equal((await patch(session,indigo,{resultEvidence:{requestId:receipt.requestId,version:builderVersion}})).status,409,
+    'corrected output is not final before the independent review');
+   const {task}=await get(session,indigo);
+   assert.equal((await call(session,{operation:'reviewCorrection',taskId:task.id,revision:task.revision,reviewerAgentId:indigo.worker.id})).status,409);
+   correctedReview=f.ok(await call(session,{operation:'reviewCorrection',taskId:task.id,revision:task.revision,reviewerAgentId:indigo.reviewer.id})).receipt.reviewRequestId;
+   const original=(await get(session,amber)).task;
+   initialReview=f.ok(await call(session,{operation:'reviewAssignment',taskId:original.id,revision:original.revision,
+    reviewerAgentId:amber.reviewer.id})).task.assignments.at(-1).requestId;
+  });
+  assert.equal(request(initialReview).payload.reviewedRequestId,amber.primary.requestId);
+  assert.equal(request(correctedReview).payload.reviewedRequestId,receipt.requestId);
+  assert.equal(request(correctedReview).payload.reviewedRequestVersion,builderVersion);
+  await until(()=>request(initialReview)?.state==='completed'&&request(correctedReview)?.state==='completed','both native reviews');
+  await f.settled(indigo.reviewer.id);
+  complete(indigo.worker.id,'INDIGO 19292 + 11 = 19303, verified once.');
+  let rework,finalReview;
+  await run(f,store,app,async session=>{
+   const {task}=await get(session,indigo);
+   assert.equal(task.corrections.at(-1).reviewState,'changes_required');
+   assert.equal((await patch(session,indigo,{state:'completed'})).status,409);
+   rework=f.ok(await call(session,{operation:'reworkCorrection',taskId:task.id,revision:task.revision,reviewRequestId:correctedReview})).receipt.requestId;
+  });
+  const reworked=await until(()=>request(rework)?.state==='completed'&&request(rework),'rework output for exact instruction');
+  assert.equal(reworked.recipientAgentId,indigo.worker.id);
+  assert.equal(reworked.payload.assistantTaskRevision,receipt.revision);
+  complete(indigo.reviewer.id,JSON.stringify({accepted:true}));
+  await run(f,store,app,async session=>{
+   const {task}=await get(session,indigo);
+   finalReview=f.ok(await call(session,{operation:'reviewCorrection',taskId:task.id,revision:task.revision,reviewerAgentId:indigo.reviewer.id})).receipt.reviewRequestId;
+  });
+  await until(()=>request(finalReview)?.state==='completed','accepted exact corrected result');
+  await f.reopen();
+  assert.equal(f.ok(await f.api('POST',endpoint,input,headers)).task.corrections.length,1,'source replay after restart');
+  let confirmation,confirmed=false,confirmationError;
+  confirmationPlan={output:false,run:async session=>{
+   try {
+    await until(()=>confirmation,'durable foreground confirmation receipt');
+    for(const row of rows){
+     const {task}=await get(session,row);
+     const result=f.ok(await call(session,{operation:'confirmReview',taskId:task.id,revision:task.revision,
+      sourceEventId:confirmation.communicationEventId})).task;
+     assert.equal(result.reviewConfirmation.sourceEventId,confirmation.communicationEventId);
+     assert.equal(result.reviewConfirmation.instructionRevision,task.instructionRevision);
+    }
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Review confirmation recorded.'}));
+   } catch(error){confirmationError=error;}
+   finally{confirmed=true;}
+  }};
+  confirmation=f.ok(await f.api('POST','/api/branches/engine/agents/'+app.agentId+'/messages',{
+   text:'I confirm review for AMBER and INDIGO.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>confirmed,'exact shared human confirmation');
+  if(confirmationError)throw confirmationError;
+  const verified=[];
+  await run(f,store,app,async session=>{
+   for(const [row,workerRequest,reviewRequest] of [[amber,amber.primary.requestId,initialReview],[indigo,rework,finalReview]]){
+    const result=f.ok(await patch(session,row,{resultEvidence:{requestId:workerRequest,version:request(workerRequest).version}})).task;
+    const ver=result.resultVerification;
+    assert.equal(ver.instructionRevision,row===amber?1:receipt.revision);
+    assert.deepEqual(ver.sources,[workerRequest,reviewRequest].map(id=>`request:${id}:${request(id).version}`).sort());
+    const progress=f.ok(await patch(session,row,{progress:'Both original and review receipts checked.'})).task;
+    assert.deepEqual(progress.resultVerification,ver,'progress does not change the instruction receipt');
+    assert.equal((await patch(session,row,{state:'completed'})).status,409,'publication still gates closure');
+    verified.push({row,workerRequest,ver});
+   }
+  });
+  await run(f,store,app,async session=>{
+   for(const {row,workerRequest,ver} of verified){
+    const {task}=await get(session,row);
+    const evidence=task.evidence.find(item=>item.referenceId===workerRequest&&item.state==='completed');
+    assert.ok(evidence,'native worker watch evidence');
+    const notification=f.ok(await call(session,{operation:'notify',taskId:task.id,evidenceId:evidence.id,text:task.result}));
+    assert.equal((await get(session,row)).deliveries[0].communicationEventId,notification.communicationEventId);
+    assert.deepEqual((await get(session,row)).task.resultVerification,ver);
+    assert.equal(f.ok(await patch(session,row,{state:'completed'})).task.state,'completed');
+   }
+   assert.equal((await call(session,{operation:'retireWorker',taskId:indigo.taskId,workerAgentId:indigo.worker.id})).status,404);
+   const retired=f.ok(await call(session,{operation:'retireWorker',taskId:amber.taskId,workerAgentId:amber.worker.id}));
+   assert.equal(retired.workerAgentId,amber.worker.id);
+   assert.equal(request(amber.primary.requestId).state,'completed','retirement retains native result history');
+  });
+ },{storeFactory:directory=>store=new AgentStore(directory),
+  providerRunPlan:({agentId,input})=>agentId===assistantId
+   ? confirmationPlan&&input.prompt.includes('I confirm review for AMBER and INDIGO.')?confirmationPlan:{output:false,run:async()=>{}}
+   : undefined});
+});

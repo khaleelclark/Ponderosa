@@ -39,6 +39,18 @@ export interface AssistantCorrectionReceipt {
   reviewState?: "pending" | "accepted" | "changes_required";
 }
 
+export interface AssistantTaskAssignment {
+  requestId: string;
+  workspaceActionId: string;
+  destinationProjectId: string;
+  destinationChatId: string;
+  workerAgentId: string;
+  role: "builder" | "reviewer" | "support";
+  instructionRevision: number;
+  supersedesRequestId?: string;
+  temporary?: true;
+}
+
 export interface AssistantTaskPatch {
   outcome?: string;
   acceptanceCriteria?: string[];
@@ -80,7 +92,10 @@ export interface AssistantTask extends AssistantTaskCreate, AssistantTaskOwner {
   result?: string;
   resultRevision?: number;
   resultEvidence?: {requestId: string; version: number};
-  resultVerification?: {revision: number; sources: string[]; receiptId?: string};
+  resultVerification?: {revision: number; sources: string[]; receiptId?: string; instructionRevision?: number};
+  instructionRevision?: number;
+  reviewConfirmation?: {sourceEventId:string; instructionRevision:number};
+  assignments?: AssistantTaskAssignment[];
   feedbackEventIds: string[];
   corrections?: AssistantCorrectionReceipt[];
   links: AssistantTaskLink[];

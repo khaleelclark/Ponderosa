@@ -3,7 +3,7 @@ import type { CommunicationEvent } from "@ponderosa/core";
 import { createHash, randomUUID } from "node:crypto";
 import {
   BRANCH_FINISHED_STATES, TERMINAL_REQUEST_STATES,
-  type AssistantCorrectionReceipt, type AssistantTask, type AssistantTaskLink, type AssistantTaskCreate, type AssistantTaskOwner, type AssistantTaskPatch,
+  type AssistantCorrectionReceipt, type AssistantTaskAssignment, type AssistantTask, type AssistantTaskLink, type AssistantTaskCreate, type AssistantTaskOwner, type AssistantTaskPatch,
   type AssistantTaskState, type AssistantTaskWatch, type AssistantTaskWatchEvidence,
   type AssistantTaskWatchInput, type AssistantTaskWatchTarget, type CoordinationRequestState,
 } from "@ponderosa/core";
@@ -21,7 +21,7 @@ type TaskRow = AssistantTaskOwner & {
   createdAt: string; updatedAt: string;
 };
 type Correction = Omit<AssistantCorrectionReceipt, "status" | "resultVersion" | "reviewState">;
-type Details = Omit<AssistantTaskCreate, "communicationEventId"> & Pick<AssistantTask, "progress" | "waitingOn" | "result" | "resultRevision" | "resultEvidence" | "resultVerification" | "feedbackEventIds" | "links"> & {
+type Details = Omit<AssistantTaskCreate, "communicationEventId"> & Pick<AssistantTask, "progress" | "waitingOn" | "result" | "resultRevision" | "resultEvidence" | "resultVerification" | "assignments" | "instructionRevision" | "reviewConfirmation" | "feedbackEventIds" | "links"> & {
   corrections?: Correction[];
   legacyResultReceipt?: {revision: number; lineage: string};
 };
@@ -46,6 +46,7 @@ type Access = {
   canFollowTask?: WakeOwner;
   canReadBranch?(owner: AssistantTaskOwner, branchId: string): boolean;
   canReadExecution?(owner: AssistantTaskOwner, target: Extract<NativeTarget, {kind:"execution"}>): boolean;
+  canManageDelegation?(owner: AssistantTaskOwner, target: AssistantTaskOwner): boolean;
   canReadDelegation?(owner: AssistantTaskOwner, target: { projectId: string; conversationId: string; agentId: string }): boolean;
   nextExternalCron?(recurrence: {expression:string;timezone:string}, after: string): string | undefined;
   canCheckExternal?(owner: AssistantTaskOwner, target: Extract<AssistantTaskWatchTarget, {kind:"external"}>): boolean;
@@ -196,19 +197,154 @@ export class AssistantTaskStore {
       item.referenceId === evidence.referenceId) ? key : undefined;
   }
 
+  private workspaceOrigin(owner: AssistantTaskOwner, requestId: string, target: AssistantTaskOwner): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM workspace_agent_actions a
+      JOIN coordination_requests r ON r.id=a.id AND r.requester_agent_id IS NULL
+        AND r.communication_event_id=a.id
+      WHERE a.id=? AND a.source_agent_id=? AND a.operation='start_work'
+        AND json_extract(a.result_json,'$.actionId')=a.id
+        AND json_extract(a.result_json,'$.sourceAgentId')=a.source_agent_id
+        AND json_extract(a.result_json,'$.sourceRunId')=a.source_run_id
+        AND json_extract(a.result_json,'$.requestId')=r.id
+        AND json_extract(a.result_json,'$.chatId')=r.conversation_id AND r.conversation_id=?
+        AND json_extract(a.result_json,'$.projectId')=r.project_id AND r.project_id=?
+        AND json_extract(a.result_json,'$.agentId')=r.recipient_agent_id AND r.recipient_agent_id=?
+        AND json_extract(r.payload_json,'$.workspaceOrigin.actionId')=a.id
+        AND json_extract(r.payload_json,'$.workspaceOrigin.agentId')=a.source_agent_id
+        AND json_extract(r.payload_json,'$.workspaceOrigin.runId')=a.source_run_id`)
+      .get(requestId,owner.agentId,target.conversationId,target.projectId,target.agentId));
+  }
+
+  private assignmentIsCurrent(owner: AssistantTaskOwner, binding: AssistantTaskAssignment, write = false): boolean {
+    const request = this.coordination.getRequest(binding.requestId);
+    const target = {projectId:binding.destinationProjectId,conversationId:binding.destinationChatId,agentId:binding.workerAgentId};
+    return Boolean(this.access.canFollowTask?.(owner) !== false && request && !request.requesterAgentId && request.recipientAgentId === binding.workerAgentId &&
+      request.projectId === binding.destinationProjectId && request.conversationId === binding.destinationChatId &&
+      this.workspaceOrigin(owner,binding.workspaceActionId,target) &&
+      this.access.canReadDelegation?.(owner,target) &&
+      (!write || this.access.canManageDelegation?.(owner,target)));
+  }
+
+  /** Called at native provider admission and again at the submission fence. */
+  workspaceFollowupRunCurrent(agentId: string, runId: string): boolean {
+    const sources = this.db.prepare(`SELECT r.id, json_extract(r.payload_json,'$.assistantTaskId') taskId,
+      t.project_id projectId,t.conversation_id conversationId,t.agent_id agentId
+      FROM scheduler_run_activations attached
+      JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='request'
+      JOIN coordination_requests r ON r.id=source.source_id AND r.recipient_agent_id=?
+      LEFT JOIN assistant_tasks t ON t.id=json_extract(r.payload_json,'$.assistantTaskId')
+      WHERE attached.run_id=? AND r.requester_agent_id IS NULL
+        AND json_type(r.payload_json,'$.assistantWorkspacePredecessor')='text'`)
+      .all(agentId,runId) as Array<AssistantTaskOwner & {id:string;taskId:string}>;
+    return sources.every(({id,taskId,...owner}) => {
+      if (!owner.agentId || !this.ownerIsCurrent(owner)) return false;
+      const task = this.get(owner,taskId);
+      const binding = task?.assignments?.find(item=>item.requestId === id);
+      if (!task || !active(task.state) || !binding || binding.instructionRevision !== task.instructionRevision ||
+          !this.assignmentIsCurrent(owner,binding,true)) return false;
+      if (binding.role === "builder") return this.latestBuilder(task)?.requestId === id;
+      return binding.role === "reviewer" && (task.corrections?.at(-1)
+        ? task.corrections.at(-1)?.reviewRequestId === id
+        : !task.assignments?.some(item=>item.supersedesRequestId === id));
+    });
+  }
+
+  private latestBuilder(task: AssistantTask): AssistantTaskAssignment | undefined {
+    return task.assignments?.filter(item => item.role === "builder").at(-1);
+  }
+
+  bindAssignment(owner: AssistantTaskOwner, taskId: string, revision: number, workspaceActionId: string,
+    role: AssistantTaskAssignment["role"], temporary = false, now = new Date().toISOString()): AssistantTask {
+    return this.db.transaction(() => {
+      const task = this.get(owner,taskId);
+      const request = this.coordination.getRequest(workspaceActionId);
+      if (!task || !active(task.state) || !request?.conversationId || request.recipientAgentId === owner.agentId ||
+          !["builder","reviewer","support"].includes(role)) throw Error("An exact workspace work receipt is required");
+      const current = task.assignments?.find(item=>item.requestId === request.id);
+      const binding: AssistantTaskAssignment = {requestId:request.id,workspaceActionId,role,
+        destinationProjectId:request.projectId,destinationChatId:request.conversationId,workerAgentId:request.recipientAgentId,
+        instructionRevision:task.instructionRevision ?? task.corrections?.at(-1)?.revision ?? 1,
+        ...(temporary ? {temporary:true} : {})};
+      if (!this.assignmentIsCurrent(owner,binding,true) || (temporary && !this.createdForWorkspaceAction(owner,binding))) {
+        throw Error("An authorized exact workspace work receipt is required");
+      }
+      if (current) {
+        if (current.role !== role || Boolean(current.temporary) !== temporary) throw Error("Assignment binding conflicts");
+        return task;
+      }
+      if (task.revision !== revision) throw Error("The task changed. Load the current revision.");
+      if ((role === "builder" && (this.latestBuilder(task) || this.coordination.getRequest("assistant-assignment:"+taskId))) ||
+          (role === "reviewer" && this.latestBuilder(task)?.workerAgentId === binding.workerAgentId) ||
+          (role === "builder" && task.assignments?.some(item=>item.role === "reviewer" && item.workerAgentId === binding.workerAgentId))) {
+        throw Error("Choose one exact primary builder and an independent reviewer");
+      }
+      if (this.db.prepare(`SELECT 1 FROM assistant_tasks t,json_each(t.details_json,'$.assignments') a
+        WHERE t.id<>? AND json_extract(a.value,'$.workspaceActionId')=? LIMIT 1`).get(taskId,workspaceActionId)) {
+        throw Error("Workspace work receipt already belongs to another task");
+      }
+      const details: Details = JSON.parse(this.row(owner,taskId)!.details);
+      details.assignments = [...(details.assignments ?? []),binding];
+      if (role === "builder") details.instructionRevision = binding.instructionRevision;
+      if (role !== "support") delete details.resultVerification;
+      this.db.prepare("UPDATE assistant_tasks SET details_json=?,revision=revision+1,updated_at=? WHERE id=?")
+        .run(stableJson(details),now,taskId);
+      this.watch(owner,taskId,{target:{kind:"request",id:request.id},event:"terminal",commitment:"follow_through"},now);
+      const unapplied = details.corrections?.at(-1);
+      if (role === "builder" && unapplied && !unapplied.requestId) {
+        const source = this.correctionSource(owner,unapplied.sourceId);
+        if (!source || source.sender.kind !== "user" || !source.text) throw Error("The saved operator correction is unavailable");
+        this.bindWorkspaceCorrection(this.row(owner,taskId)!,details,binding,unapplied,source,now);
+      }
+      return this.get(owner,taskId)!;
+    }).immediate();
+  }
+
+  private createdForWorkspaceAction(owner: AssistantTaskOwner, binding: AssistantTaskAssignment): boolean {
+    const agent = this.store.getAgent(binding.workerAgentId);
+    return Boolean(agent?.spawnedByAgentId === owner.agentId && this.db.prepare(`SELECT 1 FROM workspace_agent_actions a
+      JOIN agent_creation_operations c ON c.idempotency_key=a.id AND c.actor_scope='agent:' || a.source_agent_id || ':workspace'
+        AND c.kind='managed' AND c.status='completed' AND c.project_id=? AND c.payload_hash=a.payload_hash
+      JOIN agent_creation_operation_members member ON member.operation_id=c.id AND member.agent_id=?
+      WHERE a.id=? AND a.source_agent_id=? AND a.source_run_id=?`)
+      .get(binding.destinationProjectId,binding.workerAgentId,binding.workspaceActionId,owner.agentId,agent.spawnedByExecutionId));
+  }
+
   private completedResultSources(task: AssistantTask): string[] {
     const correction = task.corrections?.at(-1);
+    const builder = this.latestBuilder(task);
+    if (builder && (!this.assignmentIsCurrent(task,builder) ||
+        (correction && correction.requestId !== builder.requestId))) return [];
     const keys = task.watches.flatMap(watch => {
       if (watch.event !== "terminal") return [];
       const {target} = watch;
       if (target.kind !== "request" && target.kind !== "execution") return [];
+      if (builder && (target.kind !== "request" || target.id !== builder.requestId)) return [];
       if (target.kind === "request" && ((correction && correction.requestId !== target.id) ||
           this.coordination.getRequest(target.id)?.recoverySuccessorRequestId)) return [];
       const result = this.observe(task, watch)?.find(item => item.state === "completed");
       if (!result) return [];
       return [target.kind === "request" ? result.key : `execution:${target.id}:${target.versionId}:completed`];
     });
+    if (builder && task.assignments?.some(item=>item.role === "reviewer")) {
+      const review = task.assignments.filter(item=>item.role === "reviewer" &&
+        (correction ? item.requestId === correction.reviewRequestId :
+          item.supersedesRequestId && item.instructionRevision === builder.instructionRevision)).at(-1);
+      const version = review && this.exactWorkspaceReview(task,builder,review);
+      if (!review || version === undefined) return [];
+      keys.push(`request:${review.requestId}:${version}`);
+    }
     return [...new Set(keys)].sort();
+  }
+
+  private exactWorkspaceReview(task: AssistantTask, builder: AssistantTaskAssignment, review: AssistantTaskAssignment): number | undefined {
+    const request = this.coordination.getRequest(review.requestId);
+    const worker = this.coordination.getRequest(builder.requestId);
+    const evidence = request?.payload as {assistantTaskId?:string; reviewedRequestId?:string; reviewedRequestVersion?:number} | undefined;
+    if (request?.state === "completed" && worker?.state === "completed" && this.assignmentIsCurrent(task,review) &&
+        review.role === "reviewer" && review.workerAgentId !== builder.workerAgentId &&
+        review.instructionRevision === builder.instructionRevision && evidence?.assistantTaskId === task.id &&
+        evidence.reviewedRequestId === worker.id && evidence.reviewedRequestVersion === worker.version &&
+        this.reviewState(review.requestId) === "accepted") return request.version;
   }
 
   private resultLineage(details: Details, sources: string[]): string {
@@ -225,7 +361,11 @@ export class AssistantTaskStore {
   verifiedResultKey(task: AssistantTask, source?: string): string | undefined {
     const saved = task.resultVerification;
     const correction = task.corrections?.at(-1);
-    if (!task.result || !saved?.sources.length || task.state === "paused" || task.state === "cancelled" ||
+    const builder = this.latestBuilder(task);
+    if ((builder && (!task.resultEvidence || task.resultEvidence.requestId !== builder.requestId ||
+          !saved?.sources.includes(`request:${builder.requestId}:${task.resultEvidence.version}`))) ||
+        task.instructionRevision !== saved?.instructionRevision ||
+        !task.result || !saved?.sources.length || task.state === "paused" || task.state === "cancelled" ||
         (correction && (task.resultRevision !== correction.revision || task.resultEvidence?.requestId !== correction.requestId ||
           task.resultEvidence?.version !== correction.resultVersion ||
           (correction.reviewRequired && correction.reviewState !== "accepted"))) ||
@@ -389,7 +529,8 @@ export class AssistantTaskStore {
       } else if (suppliedEvidence) {
         const task = this.project(row);
         const key = `request:${suppliedEvidence.requestId}:${suppliedEvidence.version}`;
-        const worker = this.completedResultSources(task).includes(key) &&
+        const worker = (!this.latestBuilder(task) || this.latestBuilder(task)?.requestId === suppliedEvidence.requestId) &&
+          this.completedResultSources(task).includes(key) &&
           this.workerResult(suppliedEvidence.requestId, suppliedEvidence.version);
         if (!worker || (patch.result !== undefined && details.result !== worker.text.trim())) {
           throw Error("Assistant task result must match the exact current watched worker evidence");
@@ -405,7 +546,15 @@ export class AssistantTaskStore {
       }
       this.rememberLegacyResultReceipt(details);
       const criteriaChanged = patch.outcome !== undefined || patch.acceptanceCriteria !== undefined || patch.constraints !== undefined;
-      if (criteriaChanged) delete details.resultVerification;
+      if (criteriaChanged) {
+        if (details.assignments?.some(item=>item.role === "builder")) {
+          throw Error("Use the exact operator correction to change workspace task instructions");
+        }
+        delete details.resultVerification;
+      }
+      if (state === "completed" && details.assignments?.some(item=>item.role === "builder") && !this.verifiedResultKey(this.project(row))) {
+        throw Error("Completion requires the current verified workspace assignment");
+      }
       if (patch.result !== undefined || suppliedEvidence !== undefined) {
         const sources = this.completedResultSources(this.project(row));
         if (!sources.length) delete details.resultVerification;
@@ -416,10 +565,15 @@ export class AssistantTaskStore {
           const lineage = this.resultLineage(details,sources);
           const receiptId = details.legacyResultReceipt?.lineage === lineage
             ? String(details.legacyResultReceipt.revision) : lineage;
-          details.resultVerification = {revision:row.revision,sources,receiptId};
+          details.resultVerification = {revision:row.revision,sources,receiptId,
+            ...(details.instructionRevision === undefined ? {} : {instructionRevision:details.instructionRevision})};
         }
       }
       if (state === "completed" && !details.result) throw Error("Assistant task completion requires a result");
+      if (state === "completed" && details.assignments?.some(item=>item.role === "builder")) {
+        delete details.nextAction;
+        delete details.waitingOn;
+      }
       this.db.prepare("UPDATE assistant_tasks SET state=?,details_json=?,revision=revision+1,updated_at=? WHERE id=?")
         .run(state,stableJson(details),now,row.id);
       if (!active(state) && row.activationId) {
@@ -437,6 +591,20 @@ export class AssistantTaskStore {
     }).immediate();
   }
 
+
+  private queueWorkspaceFollowup(owner: AssistantTaskOwner, taskId: string, original: AssistantTaskAssignment,
+    requestId: string, instructionRevision: number, payload: Record<string, unknown>, now: string): AssistantTaskAssignment {
+    if (!this.assignmentIsCurrent(owner,original,true)) {
+      throw Object.assign(Error("The exact workspace assignment is unavailable or restricted"),{statusCode:403});
+    }
+    this.coordination.coordinate({projectId:original.destinationProjectId,conversationId:original.destinationChatId,
+      actorScope:`assistant-workspace-task:${owner.agentId}`,idempotencyKey:requestId,
+      requests:[{requestId,recipientAgentId:original.workerAgentId,lifetime:{kind:"indefinite"},assistantTaskQueue:true,
+        payload:{...payload,assistantTaskId:taskId,assistantTaskRevision:instructionRevision,
+          assistantWorkspacePredecessor:original.requestId}}],
+    },now);
+    return {...original,requestId,instructionRevision,supersedesRequestId:original.requestId};
+  }
 
   private workerResult(requestId: string, version: number): {text:string} | undefined {
     return this.db.prepare(`SELECT json_extract(u.payload_json,'$.text') text FROM coordination_request_updates u
@@ -456,7 +624,7 @@ export class AssistantTaskStore {
   }
 
   reviewCorrection(owner: AssistantTaskOwner, taskId: string, expectedRevision: number, reviewerAgentId: string,
-    authorization: RunAuthorizationV3, now = new Date().toISOString()): AssistantCorrectionReceipt {
+    authorization: RunAuthorizationV3, now = new Date().toISOString(), injectionId: string | null = null): AssistantCorrectionReceipt {
     return this.db.transaction(() => {
       const task = this.get(owner,taskId);
       const correction = task?.corrections?.at(-1);
@@ -466,9 +634,11 @@ export class AssistantTaskStore {
       const result = this.workerResult(correction.requestId,correction.resultVersion);
       const worker = this.coordination.getRequest(correction.requestId);
       const reviewer = this.store.getAgent(reviewerAgentId);
+      const taskReviewer = task.assignments?.filter(binding=>binding.role === "reviewer" && binding.workerAgentId === reviewerAgentId).at(-1);
       if (!result || !worker || !reviewer || reviewer.id === worker.recipientAgentId ||
-          reviewer.projectId !== owner.projectId || reviewer.conversationId !== owner.conversationId ||
-          reviewer.managerAgentId !== owner.agentId) throw Error("An independent Assistant-owned reviewer is required");
+          (this.latestBuilder(task) ? !taskReviewer || !this.assignmentIsCurrent(owner,taskReviewer,true)
+            : reviewer.projectId !== owner.projectId || reviewer.conversationId !== owner.conversationId ||
+              reviewer.managerAgentId !== owner.agentId)) throw Error("An exact independent reviewer is required");
       if (correction.reviewRequestId) {
         if (this.coordination.getRequest(correction.reviewRequestId)?.recipientAgentId !== reviewerAgentId) {
           throw Error("This revision already has an exact reviewer");
@@ -482,17 +652,25 @@ export class AssistantTaskStore {
       const requestId = "assistant-correction-review:" + createHash("sha256").update(worker.id).digest("hex");
       const source = this.correctionSource(owner,correction.sourceId);
       if (!source) throw Error("Exact operator correction is unavailable");
-      this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
-        requesterAgentId:owner.agentId,actorScope:"agent:" + owner.agentId,runAuthorization:authorization,idempotencyKey:requestId,
-        requests:[{requestId,recipientAgentId:reviewerAgentId,assistantTaskQueue:true,lifetime:{kind:"indefinite"},payload:{
+      const payload = {
           assistantTaskId:taskId,assistantTaskRevision:correction.revision,
           reviewedRequestId:worker.id,reviewedRequestVersion:worker.version,
           text:`Review the exact result for task ${taskId}, revision ${correction.revision}. Verify the operator correction, applicable original criteria and evidence independently. Return JSON with accepted true only for a verified result. Otherwise return accepted false and the correction needed.\n\nCriteria: ${JSON.stringify(task.acceptanceCriteria)}\nExact operator correction: ${source.text}\nWorker result: ${result.text}`,
-        }}],
-      },now);
+      };
+      let reviewBinding: AssistantTaskAssignment | undefined;
+      if (taskReviewer) {
+        this.coordination.requireCurrentPromptInjection(authorization,injectionId);
+        reviewBinding = this.queueWorkspaceFollowup(owner,taskId,taskReviewer,requestId,correction.revision,payload,now);
+      } else {
+        this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
+          requesterAgentId:owner.agentId,actorScope:"agent:" + owner.agentId,runAuthorization:authorization,idempotencyKey:requestId,
+          requests:[{requestId,recipientAgentId:reviewerAgentId,assistantTaskQueue:true,lifetime:{kind:"indefinite"},payload}],
+        },now);
+      }
       const row = this.row(owner,taskId)!;
       const details: Details = JSON.parse(row.details);
       this.rememberLegacyResultReceipt(details);
+      if (reviewBinding) details.assignments!.push(reviewBinding);
       details.corrections!.at(-1)!.reviewRequestId = requestId;
       details.corrections!.at(-1)!.reviewRequired = true;
       delete details.resultEvidence;
@@ -501,6 +679,109 @@ export class AssistantTaskStore {
       this.watch(owner,taskId,{target:{kind:"request",id:requestId},event:"terminal",commitment:"follow_through"},now);
       return this.get(owner,taskId)!.corrections!.at(-1)!;
     }).immediate();
+  }
+
+  private workspaceCorrection(task: AssistantTask, builder: AssistantTaskAssignment, correction: Correction,
+    source: CommunicationEvent, now: string): AssistantTaskAssignment {
+    const requestId = "assistant-correction:" + source.eventId;
+    const binding = this.queueWorkspaceFollowup(task,task.id,builder,requestId,correction.revision,{
+      assistantCorrectionSource:source.eventId,
+      text:`Apply this exact operator correction to task ${task.id}, revision ${correction.revision}. Retain earlier work as evidence.
+
+Objective: ${task.outcome}
+Criteria: ${JSON.stringify(task.acceptanceCriteria)}
+Correction: ${source.text}`,
+    },now);
+    correction.requestId = requestId;
+    delete correction.reason;
+    return binding;
+  }
+
+  private bindWorkspaceCorrection(row: TaskRow, details: Details, builder: AssistantTaskAssignment,
+    correction: Correction, source: CommunicationEvent, now: string): void {
+    const binding = this.workspaceCorrection(this.project(row),builder,correction,source,now);
+    details.assignments!.push(binding);
+    details.instructionRevision = correction.revision;
+    if (details.assignments!.some(item=>item.role === "reviewer")) correction.reviewRequired = true;
+    delete details.resultEvidence;
+    this.db.prepare("UPDATE assistant_tasks SET details_json=? WHERE id=?").run(stableJson(details),row.id);
+    this.watch(row,row.id,{target:{kind:"request",id:binding.requestId},event:"terminal",commitment:"follow_through"},now);
+  }
+
+  reviewAssignment(owner: AssistantTaskOwner, taskId: string, revision: number, reviewerAgentId: string,
+    authorization: RunAuthorizationV3, injectionId: string | null, now = new Date().toISOString()): AssistantTask {
+    return this.db.transaction(() => {
+      this.coordination.requireCurrentPromptInjection(authorization,injectionId);
+      const task = this.get(owner,taskId);
+      const builder = task && this.latestBuilder(task);
+      const review = task?.assignments?.filter(item=>item.role === "reviewer" && item.workerAgentId === reviewerAgentId).at(-1);
+      const worker = builder && this.coordination.getRequest(builder.requestId);
+      const reviewer = this.store.getAgent(reviewerAgentId);
+      const result = worker && this.workerResult(worker.id,worker.version);
+      if (!task || !active(task.state) || task.revision !== revision || task.corrections?.length ||
+          !builder || !this.assignmentIsCurrent(owner,builder) || !review || !reviewer ||
+          !worker || !result || reviewerAgentId === builder.workerAgentId) {
+        throw Error("An exact uncorrected worker result and independent bound reviewer are required");
+      }
+      const requestId = "assistant-assignment-review:" + createHash("sha256").update(stableJson([worker.id,worker.version])).digest("hex");
+      if (review.requestId === requestId && this.assignmentIsCurrent(owner,review,true)) return task;
+      if (task.assignments!.some(item=>item.requestId === requestId) || !assistantWorkerAvailable(this.db,reviewer) ||
+          this.workspace.listDecisions?.({agentId:reviewer.id,status:"pending"}).length) {
+        throw Error("The exact independent reviewer is already assigned or has outstanding work");
+      }
+      const binding = this.queueWorkspaceFollowup(owner,taskId,review,requestId,builder.instructionRevision,{
+        reviewedRequestId:worker.id,reviewedRequestVersion:worker.version,
+        text:`Independently review task ${taskId}, instruction revision ${builder.instructionRevision}. Return JSON with accepted true only for a verified result. Otherwise return accepted false and the correction needed.
+
+Criteria: ${JSON.stringify(task.acceptanceCriteria)}
+Exact worker result: ${result.text}`,
+      },now);
+      const details: Details = JSON.parse(this.row(owner,taskId)!.details);
+      details.assignments!.push(binding);
+      delete details.resultVerification;
+      this.db.prepare("UPDATE assistant_tasks SET details_json=?,revision=revision+1,updated_at=? WHERE id=?")
+        .run(stableJson(details),now,taskId);
+      this.watch(owner,taskId,{target:{kind:"request",id:requestId},event:"terminal",commitment:"follow_through"},now);
+      return this.get(owner,taskId)!;
+    }).immediate();
+  }
+
+  confirmReview(owner: AssistantTaskOwner, taskId: string, revision: number, sourceEventId: string,
+    now = new Date().toISOString()): AssistantTask {
+    return this.db.transaction(() => {
+      this.requireHumanSource(owner,sourceEventId);
+      const task = this.get(owner,taskId);
+      const builder = task && this.latestBuilder(task);
+      if (!task || !active(task.state) || !builder || !this.assignmentIsCurrent(owner,builder,true)) {
+        throw Error("An active bound workspace task is required");
+      }
+      const instructionRevision = builder.instructionRevision;
+      if (task.reviewConfirmation?.sourceEventId === sourceEventId && task.reviewConfirmation.instructionRevision === instructionRevision) return task;
+      if (task.revision !== revision) throw Error("The task changed. Load the current revision.");
+      const details: Details = JSON.parse(this.row(owner,taskId)!.details);
+      details.reviewConfirmation = {sourceEventId,instructionRevision};
+      this.db.prepare("UPDATE assistant_tasks SET details_json=?,revision=revision+1,updated_at=? WHERE id=?")
+        .run(stableJson(details),now,taskId);
+      return this.get(owner,taskId)!;
+    }).immediate();
+  }
+
+  workspaceWorkerRetirement(owner: AssistantTaskOwner, taskId: string, workerAgentId: string): boolean {
+    const task = this.get(owner,taskId);
+    const bindings = task?.assignments?.filter(item=>item.workerAgentId === workerAgentId);
+    if (!task || task.state !== "completed" || !this.verifiedResultKey(task) || !bindings?.length ||
+        !bindings.every(item=>item.temporary && !this.store.getConversation(item.destinationChatId)?.branchId && this.assignmentIsCurrent(owner,item,true) && this.createdForWorkspaceAction(owner,item))) return false;
+    const ids = JSON.stringify(bindings.map(item=>item.requestId));
+    // A temporary Agent which later took any unrelated Request is shared.
+    return !this.db.prepare(`SELECT 1 FROM coordination_requests
+      WHERE (recipient_agent_id=? OR requester_agent_id=?) AND id NOT IN (SELECT value FROM json_each(?))
+      UNION ALL SELECT 1 FROM assistant_tasks t,json_each(t.details_json,'$.assignments') a
+      WHERE t.id<>? AND json_extract(a.value,'$.workerAgentId')=?
+      UNION ALL SELECT 1 FROM agent_activations a
+      WHERE a.agent_id=? AND NOT EXISTS (
+        SELECT 1 FROM activation_sources s WHERE s.activation_id=a.id AND s.source_kind='request'
+          AND s.source_id IN (SELECT value FROM json_each(?)))
+      LIMIT 1`).get(workerAgentId,workerAgentId,ids,taskId,workerAgentId,workerAgentId,ids);
   }
 
   private hasOtherWorkerTask(agentId: string, taskId: string): boolean {
@@ -527,7 +808,7 @@ export class AssistantTaskStore {
   }
 
   reworkCorrection(owner: AssistantTaskOwner, taskId: string, revision: number, reviewRequestId: string,
-    authorization: RunAuthorizationV3, now = new Date().toISOString()): AssistantCorrectionReceipt {
+    authorization: RunAuthorizationV3, now = new Date().toISOString(), injectionId: string | null = null): AssistantCorrectionReceipt {
     return this.db.transaction(() => {
       const task = this.get(owner,taskId);
       const correction = task?.corrections?.at(-1);
@@ -540,16 +821,29 @@ export class AssistantTaskStore {
       if (!task || !active(task.state) || task.revision !== revision || !correction ||
           correction.reviewRequestId !== reviewRequestId || correction.reviewState !== "changes_required" ||
           !worker || !result || !source) throw Error("An exact reviewer result requiring changes is needed");
-      this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
-        requesterAgentId:owner.agentId,actorScope:"agent:" + owner.agentId,runAuthorization:authorization,idempotencyKey:requestId,
-        requests:[{requestId,recipientAgentId:worker.recipientAgentId,lifetime:{kind:"indefinite"},
-          ...(this.hasOtherWorkerTask(worker.recipientAgentId,taskId) ? {assistantTaskQueue:true as const} : {}),payload:{
+      const payload = {
           assistantTaskId:taskId,assistantTaskRevision:correction.revision,
           assistantCorrectionSource:source.eventId,reviewRequestId,reviewVersion:review!.version,
           text:`Address the independent review of task ${taskId}, revision ${correction.revision}. Return the changed result and fresh verification on this Request.\n\nOperator correction: ${source.text}\nReviewer result: ${result.text}`,
-        }}],
-      },now);
+      };
+      const builder = this.latestBuilder(task);
+      let workBinding: AssistantTaskAssignment | undefined;
+      if (builder) {
+        const originalReview = task.assignments?.find(item=>item.requestId === reviewRequestId && item.role === "reviewer");
+        if (!originalReview || !this.assignmentIsCurrent(owner,originalReview)) {
+          throw Error("The exact independent review is unavailable or restricted");
+        }
+        this.coordination.requireCurrentPromptInjection(authorization,injectionId);
+        workBinding = this.queueWorkspaceFollowup(owner,taskId,builder,requestId,correction.revision,payload,now);
+      } else {
+        this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
+          requesterAgentId:owner.agentId,actorScope:"agent:" + owner.agentId,runAuthorization:authorization,idempotencyKey:requestId,
+          requests:[{requestId,recipientAgentId:worker.recipientAgentId,lifetime:{kind:"indefinite"},
+            ...(this.hasOtherWorkerTask(worker.recipientAgentId,taskId) ? {assistantTaskQueue:true as const} : {}),payload}],
+        },now);
+      }
       const details: Details = JSON.parse(this.row(owner,taskId)!.details);
+      if (workBinding) details.assignments!.push(workBinding);
       const saved = details.corrections!.at(-1)!;
       saved.requestId = requestId;
       delete saved.reviewRequestId;
@@ -627,8 +921,10 @@ export class AssistantTaskStore {
       const parallel = previous.communicationEventId.startsWith("assistant-assignment:") || this.composerAssignment(previous);
       const watched = previous.watches.flatMap(({target}) => {
         const request = target.kind === "request" && this.coordination.getRequest(target.id);
-        return request && request.requesterAgentId === owner.agentId && request.projectId === owner.projectId &&
-          request.conversationId === owner.conversationId && request.recipientAgentId !== owner.agentId ? [request] : [];
+        const binding = request ? request.payload as {assistantTaskId?:string} | undefined : undefined;
+        return request && binding?.assistantTaskId === taskId && request.requesterAgentId === owner.agentId &&
+          request.projectId === owner.projectId && request.conversationId === owner.conversationId &&
+          request.recipientAgentId !== owner.agentId ? [request] : [];
       });
       const candidate = original ?? (watched.length === 1 ? watched[0] : undefined);
       const worker = candidate?.requesterAgentId === owner.agentId && candidate.projectId === owner.projectId &&
@@ -636,8 +932,13 @@ export class AssistantTaskStore {
       const revision = previous.revision + 1;
       const correction: Correction = {sourceId:source.eventId, previousRevision:expectedRevision, revision,
         ...(resolution ? {resolution} : {}),
-        ...(previous.corrections?.at(-1)?.reviewRequired ? {reviewRequired:true} : {})};
-      if (worker) {
+        ...(previous.corrections?.at(-1)?.reviewRequired || previous.assignments?.some(item=>item.role === "reviewer")
+          ? {reviewRequired:true} : {})};
+      const bound = this.latestBuilder(previous);
+      let workBinding: AssistantTaskAssignment | undefined;
+      if (bound) {
+        workBinding = this.workspaceCorrection(previous,bound,correction,source,now);
+      } else if (worker) {
         const requestId = "assistant-correction:" + source.eventId;
         this.coordination.coordinate({projectId:owner.projectId,conversationId:owner.conversationId,
           requesterAgentId:owner.agentId,actorScope:"user:local-operator",idempotencyKey:requestId,
@@ -657,13 +958,19 @@ export class AssistantTaskStore {
       if (details.feedbackEventIds.length >= 100) throw Error("Assistant task feedback limit reached");
       if (!details.feedbackEventIds.includes(source.eventId)) details.feedbackEventIds.push(source.eventId);
       details.corrections = [...(details.corrections ?? []), correction];
+      if (workBinding) {
+        details.assignments!.push(workBinding);
+        details.instructionRevision = revision;
+        delete details.reviewConfirmation;
+        delete details.resultEvidence;
+      }
       delete details.resultVerification;
       details.nextAction = "Review the operator feedback for this task.";
       if (details.result && details.resultRevision === undefined) details.resultRevision = previous.revision;
       this.db.prepare(`UPDATE assistant_tasks SET state='open',details_json=?,revision=?,updated_at=? WHERE id=?`)
         .run(stableJson(details),revision,now,taskId);
-      if (worker) this.watch(owner,taskId,{target:{kind:"request",id:correction.requestId!},event:"terminal",commitment:"follow_through"},now);
-      if (!worker && !parallel) this.wakeForFeedback(owner,taskId,now);
+      if (worker || workBinding) this.watch(owner,taskId,{target:{kind:"request",id:correction.requestId!},event:"terminal",commitment:"follow_through"},now);
+      if (!worker && !workBinding && !parallel) this.wakeForFeedback(owner,taskId,now);
       return this.get(owner,taskId)!;
     }).immediate();
   }
@@ -689,7 +996,7 @@ export class AssistantTaskStore {
       if (!task || !active(task.state) || this.access.canFollowTask?.(task) === false) throw Error("Assistant task is not actionable");
       if (requested.target?.kind === "gmail_arrival" && !this.access.gmailArrival) throw Error(missingGmailSource);
       const input = watchInput(requested);
-      const observation = this.observe(owner,input);
+      const observation = this.observe(task,input);
       if (input.target.kind === "external" && input.target.recurrence) {
         const next = this.access.nextExternalCron?.(input.target.recurrence, now);
         if (!next) throw Error("External recurrence has no future occurrence");
@@ -794,7 +1101,7 @@ export class AssistantTaskStore {
       const target = input?.target;
       if (!task || !watch || !active(task.state) || authorization.agentId !== owner.agentId || this.access.canFollowTask?.(owner) === false ||
           !input || target?.kind !== "request" || !target.checkpoint || target.checkpoint.dueAt > now ||
-          this.observe(owner,input) === undefined) throw Error("Exact active Run checkpoint evidence is required");
+          this.observe(task,input) === undefined) throw Error("Exact active Run checkpoint evidence is required");
       this.db.prepare("UPDATE assistant_task_watches SET last_checked_at=COALESCE(last_checked_at,?) WHERE id=?").run(now,watch.id);
       const request = this.coordination.getRequest(target.id)!;
       const delivery = this.coordination.requestDelivery(request.id)!;
@@ -1030,7 +1337,7 @@ export class AssistantTaskStore {
     return !coalesce;
   }
 
-  private observe(owner: AssistantTaskOwner, input: AssistantTaskWatchInput): Observation[] | undefined {
+  private observe(owner: AssistantTaskOwner & {id:string}, input: AssistantTaskWatchInput): Observation[] | undefined {
     const target = input.target;
     if (target.kind === "gmail_arrival") return this.gmailSubscription(owner,target,new Date().toISOString()) ? [] : undefined;
     if (target.kind === "external") return this.access.canCheckExternal?.(owner,target) ? [] : undefined;
@@ -1042,11 +1349,11 @@ export class AssistantTaskStore {
       const own = row.requester === owner.agentId && row.conversationId === owner.conversationId && row.projectId === owner.projectId;
       if (!own) {
         // Cross-workspace delegation belongs to the Assistant only through its committed host relay receipt.
-        const action = this.db.prepare(`SELECT 1 FROM workspace_agent_actions WHERE id=? AND source_agent_id=? AND operation='start_work'
-          AND json_extract(result_json,'$.requestId')=? AND json_extract(result_json,'$.chatId')=?
-          AND json_extract(result_json,'$.projectId')=? AND json_extract(result_json,'$.agentId')=?`)
-          .get(target.id,owner.agentId,target.id,row.conversationId,row.projectId,row.agentId);
-        if (!action || !this.access.canReadDelegation?.(owner,row)) return;
+        const boundOrigin = this.db.prepare(`SELECT a.value binding FROM assistant_tasks t,json_each(t.details_json,'$.assignments') a
+          WHERE t.id=? AND json_extract(a.value,'$.requestId')=? LIMIT 1`)
+          .get(owner.id,target.id) as {binding:string}|undefined;
+        if (boundOrigin ? !this.assignmentIsCurrent(owner,JSON.parse(boundOrigin.binding))
+          : !this.workspaceOrigin(owner,target.id,row) || !this.access.canReadDelegation?.(owner,row)) return;
       }
       if (target.checkpoint && this.access.canReadDelegation?.(owner,row) === false) return;
       if (target.checkpoint?.policy === "retry_unstarted" && row.state === "expired") return [];

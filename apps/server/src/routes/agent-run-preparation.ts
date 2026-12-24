@@ -645,7 +645,16 @@ export async function prepareAgentRun(
     ? assistantAssignmentSource(store, agent, runId) : undefined;
   if (assignment && !assignment.authorized) throw new Error("Assistant task source is no longer authorized for this worker.");
   const delegatedAssignment = assignment?.communication;
-  const assertAssistantAssignmentCurrent = delegatedAssignment || freshSpecialist ? () => {
+  const crossChatTaskStore = internalV3Dispatch && manifestActivationPayloads.some(({kind}) => kind === "coordination_request")
+    ? runContext.assistantTaskStore() : undefined;
+  const assertWorkspaceFollowupCurrent = crossChatTaskStore ? () => {
+    if (!crossChatTaskStore.workspaceFollowupRunCurrent(agent.id,runId)) {
+      throw new Error("The exact workspace task assignment is no longer current or authorized.");
+    }
+  } : undefined;
+  assertWorkspaceFollowupCurrent?.();
+  const assertAssistantAssignmentCurrent = delegatedAssignment || freshSpecialist || assertWorkspaceFollowupCurrent ? () => {
+    assertWorkspaceFollowupCurrent?.();
     const currentAgent = store.getAgent(agent.id);
     const current = delegatedAssignment && currentAgent && assistantAssignmentSource(store, currentAgent, runId);
     if (!currentAgent || (freshSpecialist && !freshAssistantSpecialistAssignment(store,currentAgent,runId)) ||

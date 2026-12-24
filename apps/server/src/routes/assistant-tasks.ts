@@ -89,6 +89,15 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           AND reply.project_id=a.project_id AND reply.scope_key=a.scope_key AND reply.state='satisfied'
       )`);
 
+  const foregroundReviewSource = store.sqlite.prepare(`
+    SELECT 1 FROM scheduler_prompt_injections injection
+    JOIN json_each(injection.activation_ids_json) member
+    JOIN scheduler_run_activations attached ON attached.run_id=injection.run_id AND attached.activation_id=member.value
+    JOIN agent_activations a ON a.id=attached.activation_id AND a.kind='human_message'
+    JOIN activation_sources source ON source.activation_id=a.id AND source.source_kind='communication'
+    WHERE injection.id=? AND a.agent_id=? AND a.project_id=? AND a.scope_key=? AND source.source_id=?
+    LIMIT 1`);
+
   const activeTaskTitles = store.sqlite.prepare(`
     SELECT id, json_extract(details_json,'$.outcome') outcome FROM assistant_tasks
     WHERE agent_id=? AND project_id=? AND conversation_id=? AND state IN ('open','waiting')`);
@@ -338,7 +347,9 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
 
   function currentCompletionWatches(task: AssistantTask) {
     const correction = task.corrections?.at(-1);
-    return task.watches.filter(({target,event,commitment}) => event === 'terminal' && commitment === 'follow_through' &&
+    const builder = task.assignments?.filter(item=>item.role === 'builder').at(-1);
+    return task.watches.filter(({target,event,commitment}) =>
+      (!builder || (target.kind === 'request' && target.id === builder.requestId)) && event === 'terminal' && commitment === 'follow_through' &&
       (target.kind === 'execution' || (target.kind === 'request' &&
         (!correction || target.id === correction.requestId) && !coordination.getRequest(target.id)?.recoverySuccessorRequestId)));
   }
@@ -363,11 +374,16 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         (action.operation === 'ssh' ? 'SSH' : 'File creation') + ' · ' + action.target + ' · ' + action.state.replaceAll('_', ' '));
     }
     const parallel = task.communicationEventId.startsWith('assistant-assignment:') || Boolean(tasks.composerAssignment(task));
-    const assignment = parallel ? coordination.requestDelivery(parallelRequestId(id)) : undefined;
+    const bound = task.assignments?.filter(item=>item.role === 'builder').at(-1);
+    const visibleBinding = bound && task.watches.some(({target})=>target.kind === 'request' && target.id === bound.requestId)
+      ? bound : undefined;
+    const assignment = visibleBinding ? coordination.requestDelivery(visibleBinding.requestId)
+      : parallel ? coordination.requestDelivery(parallelRequestId(id)) : undefined;
     const delivery = assignment?.deliveryState;
     const worker = assignment && store.getAgent(assignment.recipientAgentId);
-    const workerAgentId = worker && worker.conversationId === task.conversationId && worker.projectId === task.projectId
-      ? worker.id : undefined;
+    const workerProject = visibleBinding?.destinationProjectId ?? task.projectId;
+    const workerChat = visibleBinding?.destinationChatId ?? task.conversationId;
+    const workerAgentId = worker && worker.conversationId === workerChat && worker.projectId === workerProject ? worker.id : undefined;
     const workerRequestIds = assignment ? [assignment.requestId, ...task.watches.flatMap(({target}) =>
       target.kind === 'request' && coordination.getRequest(target.id)?.recipientAgentId === workerAgentId ? [target.id] : [])] : [];
     const workerRunIds = workerAgentId ? (store.sqlite.prepare(`SELECT DISTINCT input.execution_id id
@@ -377,7 +393,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         (source.source_kind='request' AND source.source_id IN (SELECT value FROM json_each(?))) OR
         (source.source_kind='request_update' AND source.source_id IN (
           SELECT id FROM coordination_request_updates WHERE request_id IN (SELECT value FROM json_each(?)))))
-      ORDER BY input.created_at DESC LIMIT 30`).all(workerAgentId,task.projectId,
+      ORDER BY input.created_at DESC LIMIT 30`).all(workerAgentId,workerProject,
         JSON.stringify(workerRequestIds),JSON.stringify(workerRequestIds)) as Array<{id:string}>).map(row => row.id) : undefined;
     const dispatch = state === 'open' && parallel &&
       (!delivery || ['queued_for_next_run', 'queued_behind_active_run', 'attached_to_run'].includes(delivery))
@@ -427,10 +443,13 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const finalWatch = (final?.payload as {assistantWatch?: {watchId?: string}} | undefined)?.assistantWatch;
     const resultReady = !finalId && liveEvidence.some(evidence => evidence.state === 'completed' &&
       completionWatches.some(watch => watch.id === evidence.watchId));
+    const pendingReview = task.assignments?.some(item=>item.role === 'reviewer' && item.supersedesRequestId &&
+      item.instructionRevision === task.instructionRevision && task.watches.some(({target})=>target.id === item.requestId) &&
+      !TERMINAL_REQUEST_STATES.has(coordination.getRequest(item.requestId)?.state ?? 'open'));
     const phase: AssistantTaskSummary['phase'] = state === 'completed' ? 'delivered'
       : state === 'paused' || state === 'cancelled' ? undefined
       : needsDecision ? 'decision'
-      : correction?.reviewState === 'pending' ? 'review'
+      : correction?.reviewState === 'pending' || pendingReview ? 'review'
       : resultReady ? 'result_ready'
       : working || workflowRunning || dispatch === 'working' ? 'running'
       : wait === 'capacity' || (dispatch === 'queued' && !context.availableCapacity()) ? 'capacity'
@@ -629,7 +648,9 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       }
       const body = validatedObject(request.body, 'Assistant task action');
       const {operation, taskId, steeringInjectionId} = body;
-      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], checkpoint: ['taskId', 'evidenceId'], notify: ['taskId', 'evidenceId', 'text'], checked: ['taskId', 'evidenceId'], host: ['taskId', 'host'], retireWorker: ['workerAgentId'],
+      const fields = {list: [], get: ['taskId'], create: ['assignment'], update: ['taskId', 'revision', 'patch'], watch: ['taskId', 'watch'], checkpoint: ['taskId', 'evidenceId'], notify: ['taskId', 'evidenceId', 'text'], checked: ['taskId', 'evidenceId'], host: ['taskId', 'host'], retireWorker: ['workerAgentId','taskId'],
+        bindAssignment: ['taskId','revision','workspaceActionId','assignmentRole','temporary'],
+        reviewAssignment: ['taskId','revision','reviewerAgentId'], confirmReview: ['taskId','revision','sourceEventId'],
         correct: ['taskId', 'revision', 'sourceEventId'], reviewCorrection: ['taskId', 'revision', 'reviewerAgentId'], reworkCorrection: ['taskId', 'revision', 'reviewRequestId']};
       if (typeof operation !== 'string' || !Object.hasOwn(fields, operation)) throw failure('Unknown task action.', 400);
       exactObjectFields(body, ['operation', 'steeringInjectionId', ...fields[operation as keyof typeof fields]], 'Assistant task action');
@@ -645,12 +666,16 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         }
         return store.sqlite.transaction(() => {
           coordination.requireCurrentPromptInjection(runAuthorization,steeringInjectionId ?? null);
-          const worker = store.listAgentSubtree(current.agentId).slice(1).find(agent=>agent.id===workerId);
-          if (!worker || worker.conversationId!==current.conversationId || worker.projectId!==current.projectId) {
+          const workspaceTask = typeof taskId === 'string' ? taskId : undefined;
+          const worker = workspaceTask ? store.getAgent(workerId) : store.listAgentSubtree(current.agentId).slice(1).find(agent=>agent.id===workerId);
+          if (!worker || (workspaceTask
+              ? policies.resolveForAgent(current.agentId,capability.runId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceManage) ||
+                !tasks.workspaceWorkerRetirement(current,workspaceTask,worker.id)
+              : worker.conversationId!==current.conversationId || worker.projectId!==current.projectId)) {
             throw failure('An exact Assistant-owned worker is required.',404);
           }
-          const prior = store.sqlite.prepare('SELECT retired_at retiredAt FROM assistant_worker_retirements WHERE agent_id=?')
-            .get(workerId) as {retiredAt:string} | undefined;
+          const prior = store.sqlite.prepare('SELECT retired_at retiredAt FROM assistant_worker_retirements WHERE agent_id=? AND owner_agent_id=?')
+            .get(workerId,current.agentId) as {retiredAt:string} | undefined;
           if (prior) return {workerAgentId:workerId,...prior,replayed:true};
           const reserved = store.sqlite.prepare(`SELECT 1 FROM agents worker
             JOIN assistant_tasks task ON worker.creation_idempotency_key='assistant-assignment:' || task.id
@@ -662,7 +687,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
             throw failure('Finish or stop the worker’s outstanding work and reassign its children before retiring it.',409);
           }
           const retiredAt = new Date().toISOString();
-          store.sqlite.prepare('INSERT INTO assistant_worker_retirements VALUES (?,?,?,?)').run(workerId,current.projectId,current.agentId,retiredAt);
+          store.sqlite.prepare('INSERT INTO assistant_worker_retirements VALUES (?,?,?,?)').run(workerId,worker.projectId,current.agentId,retiredAt);
           return {workerAgentId:workerId,retiredAt,replayed:false};
         }).immediate();
       }
@@ -688,6 +713,20 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
       if (typeof taskId !== 'string' || taskId.length > 200) throw failure('An exact task ID is required.', 400);
       const task = tasks.get(current, taskId);
       if (!task) throw failure('Assistant task unavailable.', 404);
+      if (operation === 'bindAssignment') {
+        const {workspaceActionId,assignmentRole,revision,temporary} = body;
+        if (typeof workspaceActionId !== 'string' || workspaceActionId.length > 200 || typeof revision !== 'number' ||
+            (assignmentRole !== 'builder' && assignmentRole !== 'reviewer' && assignmentRole !== 'support') ||
+            (temporary !== undefined && typeof temporary !== 'boolean')) {
+          throw failure('An exact workspace work receipt, revision and role are required.',400);
+        }
+        if (policies.resolveForAgent(current.agentId,capability.runId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceStartWork)) {
+          throw failure('Workspace work binding is unavailable for this Run.',403);
+        }
+        const bound = tasks.bindAssignment(current,taskId,revision,workspaceActionId,assignmentRole,temporary);
+        context.notify();
+        return {task:bound};
+      }
       if (operation === 'correct') {
         const {sourceEventId,revision} = body;
         if (typeof sourceEventId !== 'string' || !sourceEventId || sourceEventId.length > 200 ||
@@ -734,12 +773,52 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         context.notify();
         return receipt;
       }
+      if (operation === 'confirmReview') {
+        const {sourceEventId,revision} = body;
+        const prompt = coordination.latestAcknowledgedPromptInjection(runAuthorization.runId);
+        const source = typeof sourceEventId === 'string' ? store.getCommunicationEvent(current.projectId,sourceEventId) : undefined;
+        const text = source?.text.trim() ?? '';
+        const builder = task.assignments?.filter(item=>item.role === 'builder').at(-1);
+        const title = builder && store.getConversation(builder.destinationChatId)?.title;
+        const phrase = (value: string) => ' '+value.toLowerCase().split(/[^\p{L}\p{N}-]+/u).filter(Boolean).join(' ')+' ';
+        const otherLabels = new Set((activeTaskTitles.all(current.agentId,current.projectId,current.conversationId) as
+          Array<{id:string;outcome:string}>).flatMap(other=>{
+          if (other.id === taskId) return [];
+          const sibling = tasks.get(current,other.id);
+          const siblingBuilder = sibling?.assignments?.filter(item=>item.role === 'builder').at(-1);
+          const siblingTitle = siblingBuilder && store.getConversation(siblingBuilder.destinationChatId)?.title;
+          return [other.outcome.split('\n',1)[0],siblingTitle].flatMap(label=>label?.trim() ? [phrase(label)] : []);
+        }));
+        const labels = [task.outcome.split('\n',1)[0],title].flatMap(label=>label?.trim() ? [phrase(label)] : [])
+          .filter(label=>!otherLabels.has(label));
+        const runtimeSource = source && coordination.runtimeCommunicationForEvent(source.eventId,current.agentId);
+        if (!source || typeof revision !== 'number' || !prompt || !runtimeSource ||
+            source.sender.kind !== 'user' || source.intent !== 'user_dm' ||
+            source.audience.kind !== 'user_agent' || source.audience.agentId !== current.agentId ||
+            source.conversationId !== current.conversationId || source.document || source.attachments?.length ||
+            !foregroundReviewSource.get(prompt.id,current.agentId,current.projectId,
+              'conversation:'+current.conversationId,runtimeSource.id) ||
+            !/^(?:I confirm|confirmed|I approve|yes,? confirm)\b[^?]*\breview\b/iu.test(text) ||
+            ![phrase(task.id),...labels].some(label=>phrase(text).includes(label))) {
+          throw failure('Use the exact current operator message explicitly confirming this task’s review.',409);
+        }
+        return {task:tasks.confirmReview(current,taskId,revision,source.eventId)};
+      }
+      if (operation === 'reviewAssignment') {
+        if (typeof body.reviewerAgentId !== 'string' || body.revision !== task.revision ||
+            policies.resolveForAgent(current.agentId,capability.runId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceStartWork)) {
+          throw failure('Exact task revision and reviewer authority required.',409);
+        }
+        const reviewed = tasks.reviewAssignment(current,taskId,task.revision,body.reviewerAgentId,runAuthorization,steeringInjectionId ?? null);
+        context.notify();
+        return {task:reviewed};
+      }
       if (operation === 'reviewCorrection') {
         if (typeof body.reviewerAgentId !== 'string' || body.revision !== task.revision ||
             assignmentCapabilities.some(id => policies.resolveForAgent(current.agentId,capability.runId).restrictedCapabilityIds.includes(id))) {
           throw failure('Exact correction revision and reviewer authority required.',409);
         }
-        const receipt = tasks.reviewCorrection(current,taskId,task.revision,body.reviewerAgentId,runAuthorization);
+        const receipt = tasks.reviewCorrection(current,taskId,task.revision,body.reviewerAgentId,runAuthorization,undefined,steeringInjectionId ?? null);
         context.notify();
         return {receipt};
       }
@@ -748,7 +827,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
             assignmentCapabilities.some(id => policies.resolveForAgent(current.agentId,capability.runId).restrictedCapabilityIds.includes(id))) {
           throw failure('Exact correction revision and reviewer result are required.',409);
         }
-        const receipt = tasks.reworkCorrection(current,taskId,task.revision,body.reviewRequestId,runAuthorization);
+        const receipt = tasks.reworkCorrection(current,taskId,task.revision,body.reviewRequestId,runAuthorization,undefined,steeringInjectionId ?? null);
         context.notify();
         return {receipt};
       }
@@ -762,8 +841,12 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
               AND kind IN ('completed','blocked','failed') ORDER BY resulting_version DESC LIMIT 1`)
             .get(row.id, row.recipientAgentId) as {text?: string; version: number} | undefined;
           const binding = row.payload as {assistantTaskId?: string; assistantTaskRevision?: number} | null;
-          return [{requestId:row.id, state:row.state,
-            ...(binding?.assistantTaskId === task.id ? {taskRevision:binding.assistantTaskRevision} : {}), ...(result?.text && result.version === row.version ? {text:result.text, version:result.version} : {})}];
+          const workspace = task.assignments?.find(item=>item.requestId === row.id);
+          const href = workLink(row.recipientAgentId,`request:${row.id}`);
+          return [{requestId:row.id, state:row.state, ...(href ? {href} : {}),
+            ...(workspace ? {taskRevision:workspace.instructionRevision,role:workspace.role}
+              : binding?.assistantTaskId === task.id ? {taskRevision:binding.assistantTaskRevision} : {}),
+            ...(result?.text && result.version === row.version ? {text:result.text, version:result.version} : {})}];
         });
         const sourceKey = tasks.verifiedResultKey(task);
         const delivery = sourceKey ? finalDelivery(task,sourceKey) : undefined;
@@ -935,7 +1018,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         const unsettled = watched.some(({target}) => target.kind === 'execution'
           ? !BRANCH_FINISHED_STATES.some(state => state === executionState(target))
           : target.kind === 'request' && !TERMINAL_REQUEST_STATES.has(coordination.getRequest(target.id)?.state ?? 'open'));
-        if (watched.length) {
+        if (watched.length || task.assignments?.some(item=>item.role === 'builder')) {
           const verified = tasks.verifiedResultKey(task);
           const delivery = verified ? finalDelivery(task,verified) : undefined;
           if (unsettled || !completed.length || !delivery) {

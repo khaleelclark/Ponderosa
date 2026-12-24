@@ -1905,6 +1905,12 @@ app.server.on("upgrade", linkPreviewUpgrade);
     gmailArrival: opts.assistantGmailArrival ?? gmailArrival,
     isAssistant,
     canFollowTask: owner => assistantWorkspaceRead(owner.agentId),
+    canManageDelegation: (owner,target) => {
+      const capability = CAPABILITY_IDS.workspaceStartWork;
+      return !assistantCheckPolicies.resolveForAgent(owner.agentId).restrictedCapabilityIds.includes(capability) &&
+        !assistantCheckPolicies.resolveForChat(target.conversationId).restrictedCapabilityIds.includes(capability) &&
+        !assistantCheckPolicies.resolveForAgent(target.agentId).restrictedCapabilityIds.includes(capability);
+    },
     canReadDelegation: (_owner,target) => {
       const agent = store.getAgent(target.agentId);
       const chat = store.getConversation(target.conversationId);
