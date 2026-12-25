@@ -1330,10 +1330,11 @@ export class CodexAppServerSession implements RuntimeSession {
       // Codex turn/steer maps typed NotSubmitted reasons to Invalid Request.
       if (rpcError?.code !== -32600) throw error;
       const refusal = object(object(object(rpcError.data)?.codexErrorInfo)?.activeTurnNotSteerable);
-      if (refusal?.turnKind === "review" || refusal?.turnKind === "compact") {
+      if ((refusal?.turnKind === "review" && rpcError.message === "cannot steer a review turn") ||
+          (refusal?.turnKind === "compact" && rpcError.message === "cannot steer a compact turn")) {
         return { status: "not_steerable", deliveryEvidence: "rejected", reason: rpcError?.message };
       }
-      if (rpcError?.message === "no active turn to steer") {
+      if (rpcError.message === "no active turn to steer" && rpcError.data == null) {
         if (this.activeTurnId === turnId) this.activeTurnId = undefined;
         return { status: "turn_ended", deliveryEvidence: "rejected", reason: rpcError?.message };
       }

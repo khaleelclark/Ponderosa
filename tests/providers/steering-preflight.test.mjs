@@ -242,3 +242,63 @@ for (const refusal of [
     } finally { f.dispose(); }
   });
 }
+
+for (const echo of ['committed', 'host refused', 'wrong input']) {
+  test(`Claude same-chunk callback crosses only a committed steering echo: ${echo}`, async () => {
+    const frames = [];
+    const observed = [];
+    let callbacks = 0;
+    let retired = false;
+    const runtime = claude(ClaudeStreamSession.prototype.writeInputFrame);
+    Object.assign(runtime, {
+      child: {
+        stdin: { write: (line, done) => { frames.push(JSON.parse(line)); done(); } },
+        stdout: { async *[Symbol.asyncIterator]() { yield Buffer.from(observed.map(frame => JSON.stringify(frame)).join('\n') + '\n'); } },
+      },
+      isAlive: () => true,
+      activeInputId: 'opening',
+      attestedInputId: 'opening',
+      taskStop: { observe: () => false, close() {} },
+      controls: { observe: () => false },
+      fileHistory: { observe: () => false },
+      taskLifetime: { stopHook: () => undefined, observe: () => [], project: event => [event] },
+      modelGuard: () => undefined,
+      contextObservations: { submit() {}, observe() {} },
+      handleNativeRequest: frame => {
+        if (frame.type !== 'control_request') return false;
+        callbacks++;
+        return true;
+      },
+      close: async () => { retired = runtime.closed = true; runtime.steeringInput?.expire(); },
+      stderrTail: { text: () => '' },
+    });
+    const result = runtime.steer({
+      ...input(() => {}),
+      expectedOpeningTurnId: 'opening',
+      onVerifiedInput: () => {
+        assert.equal(runtime.activeSteeringTurn(), 'opening');
+        if (echo === 'host refused') throw Error('fenced host receipt');
+      },
+    }).then(row => row.status, () => 'unconfirmed');
+    assert.equal(runtime.activeSteeringTurn(), undefined);
+    observed.push({ ...frames[0], uuid: echo === 'wrong input' ? 'foreign-input' : frames[0].uuid,
+      isReplay: true, parent_tool_use_id: null });
+    observed.push({ type: 'control_request', request: { subtype: 'can_use_tool' } });
+    for await (const _event of runtime.eventStream()) {}
+    assert.equal(await result, echo === 'committed' ? 'accepted' : 'unconfirmed');
+    assert.equal(callbacks, echo === 'committed' ? 1 : 0);
+    assert.equal(retired, echo !== 'committed');
+  });
+}
+
+test('Codex holds a no-active lookalike with unexpected error data', async () => {
+  const f = await codex();
+  try {
+    f.session.rpc.request = async () => {
+      const message = 'no active turn to steer';
+      throw Object.assign(Error(message), { rpcError: { code: -32600, message, data: { unrelated: true } } });
+    };
+    await assert.rejects(f.session.steer(input(() => {})), /no active turn/);
+    assert.equal(f.session.activeTurnId, 'turn');
+  } finally { f.dispose(); }
+});

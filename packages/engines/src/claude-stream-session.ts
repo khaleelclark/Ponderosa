@@ -92,6 +92,7 @@ export class ClaudeStreamSession implements RuntimeSession {
   private sessionInitialization?: unknown;
   private verifiedInput?: { id:string; echoed:boolean; ready:boolean; allowed:boolean; resolve:()=>void; reject:(error:Error)=>void; release:()=>void; released:Promise<void>; timer:ReturnType<typeof setTimeout> };
   private steeringInput?: { id: string; confirm: () => void; expire: () => void };
+  private unconfirmedSteering = false;
   private modelChangedSinceOpen = false;
   private sessionInitializationReady!: () => void;
   private sessionInitializationWait = new Promise<void>(resolve => { this.sessionInitializationReady = resolve; });
@@ -490,7 +491,7 @@ export class ClaudeStreamSession implements RuntimeSession {
   }
 
   activeSteeringTurn(): string | undefined {
-    return this.active && this.isAlive() && !this.verifiedInput && !this.liveControlActive &&
+    return this.active && this.isAlive() && !this.unconfirmedSteering && !this.verifiedInput && !this.liveControlActive &&
       !this.controls.uncertain && !this.historyActive && !this.fileHistory.uncertain && !this.nativeCommand &&
       this.attestedInputId === this.activeInputId ? this.activeInputId : undefined;
   }
@@ -501,7 +502,7 @@ export class ClaudeStreamSession implements RuntimeSession {
     if (this.liveControlActive || this.controls.uncertain) throw new Error("Claude native control is active or uncertain");
     if (input.model && input.model !== this.selectedModel) throw new Error("Change model at a turn boundary");
     if (input.effort && input.effort !== this.opts.effort) throw new Error("Claude effort change requires reopening the retained session");
-    if (this.closed || this.historyActive || this.fileHistory.uncertain || this.nativeCommand || !this.active || this.steeringInput) return { status: "not_active", deliveryEvidence: "not_written" };
+    if (this.closed || this.historyActive || this.fileHistory.uncertain || this.nativeCommand || !this.active || this.steeringInput || this.unconfirmedSteering) return { status: "not_active", deliveryEvidence: "not_written" };
     const turnId = input.clientMessageId ?? randomUUID();
     const frame = this.inputFrame(input.prompt, turnId, input.inputFiles);
     if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
@@ -520,16 +521,22 @@ export class ClaudeStreamSession implements RuntimeSession {
     const pending = this.steeringInput = {
       id: turnId,
       confirm: () => {
+        // Only the synchronous exact-echo check may see the opening before the host commits.
+        this.unconfirmedSteering = false;
         try {
           input.assertCurrent?.();
           input.onVerifiedInput?.();
           confirm();
-        } catch (error) { rejectReceipt(error); }
+        } catch (error) {
+          this.unconfirmedSteering = true;
+          rejectReceipt(error);
+        }
       },
       expire,
     };
     void this.writeInputFrame(frame, true, () => {
       input.beforeSubmit?.();
+      this.unconfirmedSteering = true;
       this.contextObservations.submit(turnId);
       this.finalAttestationSuppressed = true;
     }).catch(rejectReceipt);
@@ -725,9 +732,18 @@ export class ClaudeStreamSession implements RuntimeSession {
     const map = claudeStreamEventMapper();
     try {
       for await (const raw of this.mediaReplayFraming().parse(stdout as AsyncIterable<Buffer>)) {
+        const frame=raw && typeof raw==='object'?raw as {type?:unknown;request?:{subtype?:unknown}}:undefined;
+        if (this.unconfirmedSteering &&
+            (frame?.type === "control_request" || frame?.type === "assistant" || frame?.type === "stream_event")) {
+          // Until the host commits the echo, these frames cannot be attributed to the original opening.
+          const closing = this.close();
+          void closing.catch(() => undefined);
+          yield { type: "error", message: "Claude produced work before steering delivery was confirmed" };
+          await closing;
+          return;
+        }
         if (this.taskStop.observe(raw)) continue;
         if (this.controls.observe(raw)) continue;
-        const frame=raw && typeof raw==='object'?raw as {type?:unknown;request?:{subtype?:unknown}}:undefined;
         const pending=this.verifiedInput;
         if(pending && (frame?.type==='assistant'||frame?.type==='result'||frame?.type==='stream_event'||
            frame?.type==='control_request' && (frame.request?.subtype==='can_use_tool'||frame.request?.subtype==='hook_callback'))){
@@ -790,8 +806,9 @@ export class ClaudeStreamSession implements RuntimeSession {
         const projected = substitution ? [substitution] : map(raw, { cwd: this.opts.cwd }).flatMap(event =>
           this.taskLifetime.project(event, raw, this.attestedInputId));
         for (const event of [...lifetimeEvents, ...projected]) {
+          const terminal = event.type === "turn_done" || event.type === "error";
           if(event.type==='error'){this.terminalEvent=event;if(!this.initialized){this.initializationFailure=new Error(event.message);this.initializationReady();}}
-          if (event.type === "turn_done" || event.type === "error") {
+          if (terminal) {
             this.steeringInput?.expire();
             this.active = false;
             this.activeInputId = undefined;
@@ -799,7 +816,9 @@ export class ClaudeStreamSession implements RuntimeSession {
             this.cancelApprovals();
             this.contextObservations.endTurn();
           }
-          if (event.type === "error" && (event.code === "quota_exhausted" || event === substitution || this.taskLifetime.ownsRun)) {
+          if (event.type === "turn_done" && this.finalAttestationSuppressed) delete event.nativeFinalResult;
+          if ((terminal && this.unconfirmedSteering) ||
+              (event.type === "error" && (event.code === "quota_exhausted" || event === substitution || this.taskLifetime.ownsRun))) {
             // A terminal failure cannot leave accepted native work running
             // after its managed Run loses authority. Quota failures likewise
             // drain the provider's own retry watchdog before host recovery.
@@ -812,7 +831,6 @@ export class ClaudeStreamSession implements RuntimeSession {
             await closing;
             return;
           }
-          if (event.type === "turn_done" && this.finalAttestationSuppressed) delete event.nativeFinalResult;
           yield event;
         }
       }
