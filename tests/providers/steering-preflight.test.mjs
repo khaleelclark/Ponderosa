@@ -137,6 +137,38 @@ test('Codex refuses an account update after read and before steering writes', as
   } finally { f.dispose(); }
 });
 
+for (const transition of ['host fence revoked', 'native opening replaced']) {
+  test(`Claude blocks a post-marker steering write: ${transition}`, async () => {
+    const writes = [];
+    const runtime = claude(ClaudeStreamSession.prototype.writeInputFrame);
+    runtime.child = { stdin: { write: (line, done) => { writes.push(JSON.parse(line)); done(); } } };
+    runtime.isAlive = () => true;
+    runtime.activeInputId = runtime.attestedInputId = 'opening';
+    let markers = 0;
+    let revoked = false;
+    const result = runtime.steer({
+      ...input(() => {
+        if (revoked) throw new SteeringAuthorityChangedError('revoked after marker');
+      }),
+      expectedOpeningTurnId: 'opening',
+      beforeSubmit: () => {
+        markers++;
+        if (transition === 'host fence revoked') revoked = true;
+        else runtime.activeInputId = runtime.attestedInputId = 'successor';
+      },
+      onVerifiedInput: () => assert.fail('No input receipt may commit'),
+    });
+    const observed = result.catch(error => error);
+    // Let a refused write settle. Expire any unexpected write without waiting for a real echo.
+    await new Promise(resolve => setImmediate(resolve));
+    runtime.steeringInput?.expire();
+    const outcome = await observed;
+    assert.equal(markers, 1);
+    assert.equal(writes.length, 0);
+    assert.match(outcome.message, /revoked after marker|acknowledged opening ended/);
+  });
+}
+
 for (const echo of ['matching', 'wrong input', 'wrong session', 'missing']) {
   test(`Claude steering requires the exact provider echo, including ${echo}`, async () => {
     const frames = [];
@@ -145,10 +177,15 @@ for (const echo of ['matching', 'wrong input', 'wrong session', 'missing']) {
     runtime.isAlive = () => true;
     runtime.activeInputId = runtime.attestedInputId = 'opening';
     let commits = 0;
+    let markers = 0;
     const result = runtime.steer({
-      ...input(() => {}), expectedOpeningTurnId: 'opening', onVerifiedInput: () => { commits++; },
+      ...input(() => assert.equal(runtime.activeSteeringTurn(), 'opening')),
+      expectedOpeningTurnId: 'opening',
+      beforeSubmit: () => { markers++; },
+      onVerifiedInput: () => { commits++; },
     });
     const settled = result.then(row => row.status, () => 'unconfirmed');
+    assert.equal(markers, 1);
     assert.equal(frames.length, 1);
     assert.equal(commits, 0, 'A local stdin callback is insufficient');
     if (echo !== 'missing') {

@@ -508,6 +508,7 @@ export class ClaudeStreamSession implements RuntimeSession {
     if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
     if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
       return { status: "not_active", deliveryEvidence: "not_written", reason: "The acknowledged opening is no longer active" };
+    const openingInputId = this.activeInputId;
     let confirm!: () => void;
     let rejectReceipt!: (error: unknown) => void;
     const receipt = new Promise<void>((resolve, reject) => {
@@ -536,6 +537,11 @@ export class ClaudeStreamSession implements RuntimeSession {
     };
     void this.writeInputFrame(frame, true, () => {
       input.beforeSubmit?.();
+      // The marker may already be durable, so propagate a failed recheck as uncertain.
+      input.assertCurrent?.();
+      if (this.closed || !this.active || this.activeInputId !== openingInputId ||
+          (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId))
+        throw new Error("The acknowledged opening ended before steering submission");
       this.unconfirmedSteering = true;
       this.contextObservations.submit(turnId);
       this.finalAttestationSuppressed = true;
