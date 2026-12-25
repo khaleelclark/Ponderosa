@@ -9,7 +9,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-int supervise_qualification_process(int argc, char **argv, int (*prepare)(void));
+int supervise_qualification_process(int argc, char **argv, int (*prepare)(void),
+    int timeout_ms, int *drained, int *timed_out);
+
+#ifndef PONDEROSA_PLAYWRIGHT_DEADLINE_MS
+#define PONDEROSA_PLAYWRIGHT_DEADLINE_MS 60000
+#endif
 
 static char profile[PATH_MAX];
 static const char *name;
@@ -58,13 +63,24 @@ static int remove_profile(void) {
 }
 
 int main(int argc, char **argv) {
-    int status = supervise_qualification_process(argc, argv, prepare_profile);
-    if (status == 125) {
+    int drained, timed_out;
+    int status = supervise_qualification_process(argc, argv, prepare_profile,
+        PONDEROSA_PLAYWRIGHT_DEADLINE_MS, &drained, &timed_out);
+    if (!drained) {
         fputs("Agent Playwright could not verify process teardown. Any temporary state was retained.\n", stderr);
+        status = 125;
     } else if (owned && remove_profile()) {
         fputs("Agent Playwright could not remove its temporary directory.\n", stderr);
         status = 125;
     }
     if (parent_fd >= 0) close(parent_fd);
+    if (timed_out && status == 124) {
+        fputs("Agent Playwright reached its task deadline and verified process teardown.\n", stderr);
+    }
+    // Reserve shell signal statuses for the loss of this supervisor itself.
+    if (status >= 128) {
+        fprintf(stderr, "Agent Playwright worker exited with status %d. Process teardown was verified.\n", status);
+        return 126;
+    }
     return status;
 }

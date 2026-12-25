@@ -31,4 +31,8 @@ wait "$supervisor" || {
   # A trapped wait may return its signal rather than the supervisor's exit.
   if [ "$status" -eq 0 ]; then status=$wait_status; fi
 }
+if [ "$status" -ge 128 ]; then
+  printf 'Agent Playwright supervisor %s was lost. Process custody is unresolved. Temporary state was retained.\n' "$supervisor" >&2
+  exit 125
+fi
 exit "$status"

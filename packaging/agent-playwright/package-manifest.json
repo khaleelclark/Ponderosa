@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "treeAlgorithm": "sha256-json-lines-v1",
+  "core": {
+    "version": "1.63.0",
+    "path": "node_modules/playwright-core",
+    "treeSha256": "bbca2b0cef1ae93e7d38ad45a64d6fadabb09f2db7dda7769a0d45d709f3a9cf"
+  },
+  "chromium": {
+    "revision": "1243",
+    "platform": "linux-x64",
+    "path": "browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64",
+    "executableSha256": "ded93a9c9a53a1ae040f08124badcca95c938e9d5015ff340c3b5538c41bf39e",
+    "treeSha256": "a9fde82d360b8877e07dc97771d76d7bbc86988661d50912976f670f7c382720"
+  }
+}

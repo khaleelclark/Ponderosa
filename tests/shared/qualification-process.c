@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/prctl.h>
@@ -20,7 +21,16 @@ static int fail(const char *operation) {
     return 125; // The caller must retain fixture state and stop the shard.
 }
 
-int supervise_qualification_process(int argc, char **argv, int (*prepare)(void)) {
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int supervise_qualification_process(int argc, char **argv, int (*prepare)(void),
+    int timeout_ms, int *drained, int *timed_out) {
+    *drained = 0;
+    *timed_out = 0;
     struct sigaction handler = {.sa_handler = request_stop};
     sigemptyset(&handler.sa_mask);
     if (argc < 3) return 125;
@@ -34,9 +44,14 @@ int supervise_qualification_process(int argc, char **argv, int (*prepare)(void))
     if (access(children_path, R_OK)) return fail("direct child inventory");
     // Optional caller-owned resources are created after parent-death supervision is armed.
     if (prepare) {
-        if (prepare()) return 1;
-        if (stop_requested) return 128 + SIGTERM;
+        int preparation_failed = prepare();
+        if (preparation_failed || stop_requested) {
+            *drained = 1; // No worker was spawned.
+            return preparation_failed ? 1 : 128 + SIGTERM;
+        }
     }
+    int64_t start = timeout_ms ? monotonic_ms() : 0;
+    if (start < 0) return fail("task deadline clock");
     pid_t root = fork();
     if (root < 0) return fail("fork test");
     if (root == 0) {
@@ -55,10 +70,18 @@ int supervise_qualification_process(int argc, char **argv, int (*prepare)(void))
             root_finished = 1;
             result = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         }
-        if (pid < 0 && errno == ECHILD) return result;
+        if (pid < 0 && errno == ECHILD) {
+            *drained = 1;
+            return *timed_out ? 124 : result;
+        }
         if (pid < 0 && errno != EINTR) return fail("wait for owned children");
 
-        if (stop_requested || root_finished) {
+        if (timeout_ms && !root_finished && !stop_requested && !*timed_out) {
+            int64_t now_ms = monotonic_ms();
+            if (now_ms < 0) return fail("task deadline clock");
+            if (now_ms - start >= timeout_ms) *timed_out = 1;
+        }
+        if (stop_requested || root_finished || *timed_out) {
             if (clock_gettime(CLOCK_MONOTONIC, &now)) return fail("cleanup clock");
             if (!cleaning) {
                 cleanup_started = now;
@@ -91,6 +114,7 @@ int supervise_qualification_process(int argc, char **argv, int (*prepare)(void))
 
 #ifndef PONDEROSA_QUALIFICATION_EMBEDDED
 int main(int argc, char **argv) {
-    return supervise_qualification_process(argc, argv, NULL);
+    int drained, timed_out;
+    return supervise_qualification_process(argc, argv, NULL, 0, &drained, &timed_out);
 }
 #endif

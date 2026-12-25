@@ -6,10 +6,6 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 const browsers = fileURLToPath(new URL('./browsers/', import.meta.url));
 process.env.PLAYWRIGHT_BROWSERS_PATH = browsers;
 
-const deadline = setTimeout(() => {
-  console.error('Agent Playwright reached its task deadline.');
-  process.exit(124);
-}, 60_000);
 let browser;
 let stage = 'availability';
 try {
@@ -45,6 +41,4 @@ try {
     if (!process.exitCode) console.error('Agent Playwright could not close its browser.');
     process.exitCode = 1;
   }
-  // A task can return while its own timers or children still keep Node alive.
-  deadline.unref();
 }

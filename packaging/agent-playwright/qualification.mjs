@@ -83,7 +83,7 @@ try {
   const results = await Promise.all([run('crash-worker', 'crash'), run('cancel-worker', 'hold')]);
   console.log(JSON.stringify({ parallel: results, posts: postBodies.length }));
   for (const item of results) {
-    assert.equal(item.code, 137);
+    assert.equal(item.code, 126);
     assert.ok(item.ready && item.screenshot);
   }
   assert.equal(postBodies.length, 2);
