@@ -1,7 +1,7 @@
 import { assistantEditorialRequest, assistantWorkLink, previouslyProjectedRequestResult, recordAssistantResult, reportedAssistantResult } from "../assistant-result-delivery.js";
 import {createHash,randomUUID} from 'node:crypto';
 import {CapabilityPolicyStore,stableJson,type AgentStore,type AssistantTaskStore,type CoordinationV3Store,type WorkspaceStore} from '@ponderosa/agents';
-import {CAPABILITY_IDS,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,PONDEROSA_WORKSPACE_MANAGE_TOOL,PONDEROSA_WORKSPACE_TOOLS,canonicalizeProviderText,normalizeAgentRole,ownedChatPath,projectAgentPath,type ConversationDto,type AgentDto,type AgentHealthProjectionDto,type CommunicationEvent} from '@ponderosa/core';
+import {CAPABILITY_IDS,PONDEROSA_ASSISTANT_TASK_TOOL,PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,PONDEROSA_WORKSPACE_MANAGE_TOOL,PONDEROSA_WORKSPACE_TOOLS,canonicalizeProviderText,normalizeAgentRole,ownedChatPath,projectAgentPath,type ConversationDto,type AgentDto,type AgentHealthProjectionDto,type AssistantTaskAssignment,type CommunicationEvent} from '@ponderosa/core';
 import type {FastifyInstance} from 'fastify';
 import type {ActiveRun,AgentMessageCapability} from '../app-contracts.js';
 import type {ChatCreator} from './projects.js';
@@ -81,7 +81,7 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
    const sourceAllows=()=>{live();const ids=policies.resolveForAgent(cap.agentId,cap.runId).restrictedCapabilityIds;
     const id=operation==='create_chat'?CAPABILITY_IDS.workspaceCreateChat:operation==='start_work'?CAPABILITY_IDS.workspaceStartWork:CAPABILITY_IDS.workspaceRead;
     if(denied(ids,id))throw failure('Human workspace access settings restrict this action');return ids;};sourceAllows();
-   const fence=()=>{sourceAllows();coordinationV3.requireCurrentPromptInjection(authorization,typeof body.steeringInjectionId==='string'?body.steeringInjectionId:null);};
+   const fence=()=>{const ids=sourceAllows();coordinationV3.requireCurrentPromptInjection(authorization,typeof body.steeringInjectionId==='string'?body.steeringInjectionId:null);return ids;};
    if(operation==='delete_chats'){
     if(!author.conversationId||cap.conversationId!==author.conversationId)throw failure('Chat deletion requires the Assistant conversation');
     exactObjectFields(body,['operation','chatIds','idempotencyKey','decisionId','steeringInjectionId'],'Chat deletion');
@@ -181,6 +181,18 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
     if(delivery.published)await context.reconcile({projectId:author.projectId,communicationEventId:delivery.communicationId});
     return delivery;
    }
+   const assignment=operation==='start_work'&&body.taskAssignment!==undefined ? (() => {
+    const selection=validatedObject(body.taskAssignment,'Task assignment');
+    exactObjectFields(selection,['taskId','revision','role'],'Task assignment');
+    const {role,revision}=selection;
+    if((role!=='builder'&&role!=='reviewer'&&role!=='support')||typeof revision!=='number'||!Number.isSafeInteger(revision)||revision<0)
+     throw failure('Choose an exact Task revision and assignment role',400);
+    if(!author.conversationId||cap.conversationId!==author.conversationId||
+       !cap.availableToolNames.includes(PONDEROSA_ASSISTANT_TASK_TOOL.name)||sourceAllows().includes(CAPABILITY_IDS.workspaceRead))
+     throw failure('Task assignment requires current Assistant Task access');
+    return {taskId:required(selection,'taskId'),revision,role:role as AssistantTaskAssignment['role'],
+     owner:{agentId:author.id,projectId:author.projectId,conversationId:author.conversationId}};
+   })() : undefined;
    const idempotencyKey=required(body,'idempotencyKey',128),payloadHash=hash({...body,steeringInjectionId:undefined});
    const id=`workspace:${hash([author.id,operation,idempotencyKey])}`;
    const replay=store.sqlite.prepare('SELECT payload_hash hash,result_json result FROM workspace_agent_actions WHERE id=?').get(id) as {hash:string;result:string}|undefined;
@@ -194,7 +206,13 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
      ...(result.requestId ? {requestHref:assistantWorkLink(chat,result.agentId,'request:'+result.requestId)} : {}),
     } : {})};
    };
+   const checkTaskReceipt=(instructionRevision:number|undefined)=>{
+    if(!assignment)return;
+    if(fence().includes(CAPABILITY_IDS.workspaceRead))throw failure('Task assignment access changed');
+    context.tasks.requireWorkspaceAssignmentReplay(assignment.owner,assignment.taskId,id,assignment.role,instructionRevision);
+   };
    if(replay){
+    if(assignment)fence();
     if(replay.hash!==payloadHash)throw failure('Workspace action idempotency conflict',409);
     const result=JSON.parse(replay.result);
     if(!result.pending){
@@ -205,6 +223,13 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
      }
      if(operation==='create_chat'&&(policies.resolveForProduct('interactive').restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceCreateChat)||!activeChatResourceOwner(store,'chat',result.chat.id)))throw failure('Created Chat is unavailable or restricted');
      if(operation==='start_work'&&(!chatAllowed(result.chatId,CAPABILITY_IDS.workspaceStartWork)||!activeChatResourceOwner(store,'agent',result.agentId)||policies.resolveForAgent(result.agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceStartWork)))throw failure('Destination work is unavailable or restricted');
+     if(assignment){
+      checkTaskReceipt(result.taskAssignment?.instructionRevision);
+      // The first response can be lost before the committed relay is projected.
+      await context.reconcile({projectId:result.projectId,communicationEventId:id});
+      context.notify();
+      checkTaskReceipt(result.taskAssignment?.instructionRevision);
+     }
      return {...withLinks(result),replayed:true};
     }
    }
@@ -220,7 +245,7 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
     const result={chat,actionId:id,sourceAgentId:accepted.sourceAgentId,sourceRunId:accepted.sourceRunId};
     store.sqlite.prepare('UPDATE workspace_agent_actions SET result_json=? WHERE id=?').run(JSON.stringify(result),id);return withLinks(result);
    }
-   exactObjectFields(body,['operation','chatId','agentId','title','engine','role','text','idempotencyKey','steeringInjectionId'],'work request');
+   exactObjectFields(body,['operation','chatId','agentId','title','engine','role','text','idempotencyKey','steeringInjectionId','taskAssignment'],'work request');
    const chatId=required(body,'chatId'),chat=store.getConversation(chatId);if(!chat||!chatAllowed(chatId,CAPABILITY_IDS.workspaceStartWork))throw failure('Human destination settings restrict work in this Chat');
    const text=required(body,'text',16000),existing=body.agentId===undefined?undefined:store.getAgent(required(body,'agentId'));
    if(body.agentId!==undefined&&(!existing||existing.conversationId!==chatId||!activeChatResourceOwner(store,'agent',existing.id)||policies.resolveForAgent(existing.id).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceStartWork)))throw failure('Destination Agent is unavailable or restricted');
@@ -235,22 +260,61 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
     role=normalizeAgentRole(canonicalizeProviderText(required(body,'role',32000),coordinationV3.steeringInjectionIds(cap.runId)));
    }
    if(!context.providerEnabled(engine))throw failure('Selected provider is unavailable',409);
+   let reservation = assignment&&replay ? JSON.parse(replay.result) : undefined;
+   const prepare=(agent?:AgentDto)=>{
+    if(!assignment)return;
+    if(!chatAllowed(chatId,CAPABILITY_IDS.workspaceRead))throw failure('Destination assignment is unavailable or restricted');
+    if(assignment.role==='builder'&&store.sqlite.prepare(`SELECT 1 FROM workspace_agent_actions
+      WHERE source_agent_id=? AND operation='start_work' AND id<>?
+        AND json_extract(result_json,'$.pending')=1 AND json_extract(result_json,'$.taskAssignment.taskId')=?
+        AND json_extract(result_json,'$.taskAssignment.role')='builder' LIMIT 1`).get(author.id,id,assignment.taskId))
+     throw failure('The primary builder is being provisioned. Reuse the original workspace key.',409);
+    return {taskId:assignment.taskId,role:assignment.role,instructionRevision:context.tasks.prepareWorkspaceAssignment(
+     assignment.owner,assignment.taskId,assignment.revision,assignment.role,
+     agent?{agentId:agent.id,projectId:chat.projectId,conversationId:chatId}:undefined)};
+   };
+   const createWorker=(onCreated?:(agentId:string)=>void)=>{
+    const creation=store.beginAgentCreationOperation({projectId:chat.projectId,actorScope:`agent:${author.id}:workspace`,kind:'managed',idempotencyKey:id,payloadHash});
+    return store.createAgent(chat.projectId,{title,engine,conversationId:chatId,...(role?{role}:{})},
+     {agentId:author.id,executionId:cap.runId,idempotencyKey,prompt:text},undefined,undefined,agentId=>{
+      store.addAgentCreationOperationMember(creation.operation.id,agentId,0);
+      store.updateAgentCreationOperation(creation.operation.id,{status:'completed',result:{agentId}});
+      onCreated?.(agentId);
+     });
+   };
+   // Agent creation publishes files after its catalog commit. The pending receipt owns the idle Agent until dispatch.
+   if(assignment&&!existing&&!reservation){
+    const taskAssignment=prepare();
+    fence();
+    createWorker(agentId=>{reservation=receipt({pending:true,agentId,chatId,projectId:chat.projectId,taskAssignment});});
+   }
    const result=store.sqlite.transaction(()=>{
     fence();
-    let agent=existing;
-    if(!agent){
-     const creation=store.beginAgentCreationOperation({projectId:chat.projectId,actorScope:`agent:${author.id}:workspace`,kind:'managed',idempotencyKey:id,payloadHash});
-     agent=store.createAgent(chat.projectId,{title,engine,conversationId:chatId,...(role?{role}:{})},{agentId:author.id,executionId:cap.runId,idempotencyKey,prompt:text});
-     store.addAgentCreationOperationMember(creation.operation.id,agent.id,0);
-     store.updateAgentCreationOperation(creation.operation.id,{status:'completed',result:{agentId:agent.id}});
-    }
+    const reserved=reservation&&store.getAgent(reservation.agentId);
+    if(reservation&&(!reserved||reserved.conversationId!==chatId||reserved.projectId!==chat.projectId||
+       reserved.spawnedByAgentId!==author.id||reserved.spawnedByExecutionId!==reservation.sourceRunId||
+       !activeChatResourceOwner(store,'agent',reserved.id)))
+     throw failure('The reserved workspace worker is unavailable. Inspect the original workspace receipt.',409);
+    const taskAssignment=prepare(existing??reserved);
+    if(reservation&&stableJson(reservation.taskAssignment)!==stableJson(taskAssignment))
+     throw failure('The reserved Task assignment changed.',409);
+    const agent=existing??reserved??createWorker();
+    const workspaceOrigin={agentId:author.id,runId:reservation?.sourceRunId??cap.runId,actionId:id};
     // A host relay is system-authored in the destination, with immutable source provenance.
     const event:CommunicationEvent={eventId:id,schemaVersion:2,projectId:chat.projectId,conversationId:chatId,sender:{kind:'system',component:'workspace-relay'},intent:'collaboration',audience:{kind:'agents',agentIds:[agent.id]},text,createdAt:new Date().toISOString()};
-    coordinationV3.recordRuntimeCommunication({id,projectId:chat.projectId,sender:event.sender,intent:event.intent,audience:event.audience,payload:{communication:event,workspaceOrigin:{agentId:author.id,runId:cap.runId,actionId:id}},scopeKey:`conversation:${chatId}`});
-    const work=coordinationV3.coordinate({projectId:chat.projectId,conversationId:chatId,actorScope:`workspace:${id}`,idempotencyKey:id,requests:[{requestId:id,recipientAgentId:agent.id,communicationEventId:id,lifetime:{kind:'indefinite'},payload:{text,workspaceOrigin:{agentId:author.id,runId:cap.runId,actionId:id}}}]});
-    return receipt({agentId:agent.id,chatId,projectId:chat.projectId,communicationId:id,requestId:work.requestIds[0]});
-   })();
-   await context.reconcile({projectId:chat.projectId,communicationEventId:id});context.notify();return withLinks(result);
+    coordinationV3.recordRuntimeCommunication({id,projectId:chat.projectId,sender:event.sender,intent:event.intent,audience:event.audience,payload:{communication:event,workspaceOrigin},scopeKey:`conversation:${chatId}`});
+    const work=coordinationV3.coordinate({projectId:chat.projectId,conversationId:chatId,actorScope:`workspace:${id}`,idempotencyKey:id,requests:[{requestId:id,recipientAgentId:agent.id,communicationEventId:id,lifetime:{kind:'indefinite'},payload:{text,workspaceOrigin}}]});
+    const opened={agentId:agent.id,chatId,projectId:chat.projectId,communicationId:id,requestId:work.requestIds[0],
+     ...(taskAssignment?{taskAssignment}:{})};
+    const committed=reservation ? {...opened,actionId:id,sourceAgentId:author.id,sourceRunId:workspaceOrigin.runId} : receipt(opened);
+    if(reservation)store.sqlite.prepare('UPDATE workspace_agent_actions SET result_json=? WHERE id=?').run(JSON.stringify(committed),id);
+    if(assignment)context.tasks.bindAssignment(assignment.owner,assignment.taskId,assignment.revision,id,assignment.role,!existing);
+    return committed;
+   }).immediate();
+   await context.reconcile({projectId:chat.projectId,communicationEventId:id});
+   context.notify();
+   if(assignment)checkTaskReceipt(result.taskAssignment?.instructionRevision);
+   return withLinks(result);
   }catch(error){return reply.code((error as {statusCode?:number}).statusCode??409).send({error:(error as Error).message,...(error instanceof Error&&'chatId' in error&&typeof error.chatId==='string'?{chatId:error.chatId,code:'memory_provision_pending'}:{})});}
  });
 }

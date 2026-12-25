@@ -1789,7 +1789,13 @@ test('busy Assistant routes exact next-Run settings Send to foreground with no a
   });
 });
 
-test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correction to the exact builder',options,t=>{
+for(const ordinaryCorrection of [false,true])
+test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correction to the exact builder (${ordinaryCorrection?'ordinary clarification':'explicit feedback'})`,options,t=>{
+ const amberAmount=ordinaryCorrection?'6924.40':'48008';
+ const indigoBefore=ordinaryCorrection?'11100.40':'19292';
+ const indigoAmount=ordinaryCorrection?'11110.40':'19303';
+ const addition=ordinaryCorrection?10:11;
+ const clarification='Which worksheet should change?';
  let store, assistantId, confirmationPlan, creationPlan, reportPlan;
  const webDist=process.env.PONDEROSA_TEST_AMBER_INDIGO_WEB_DIST;
  return withFixture(t,async f=>{
@@ -1814,10 +1820,14 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
      const {task}=f.ok(await call({operation:'create',assignment:{
       communicationEventId:input.communicationEventId,outcome:'Build '+name,acceptanceCriteria:['Check the exact total'],
      }}));
-     const start=agent=>f.tool(session,'ponderosa_workspace_start_work',{chatId:chat.id,
+     const start=(agent,taskAssignment)=>f.tool(session,'ponderosa_workspace_start_work',{chatId:chat.id,
       ...(agent ? {agentId:agent.id} : {title:name+' builder',engine:'codex'}),
+      ...(taskAssignment?{taskAssignment}:{}),
       text:(agent?.id===reviewer.id?'Review ':'Build ')+name,idempotencyKey:randomUUID()});
-     const primary=f.ok(await start(worker)), review=f.ok(await start(reviewer));
+     const primary=f.ok(await start(worker,name==='AMBER'?{taskId:task.id,revision:task.revision,role:'builder'}:undefined));
+     const review=f.ok(await start(reviewer,name==='INDIGO'?{taskId:task.id,revision:task.revision,role:'reviewer'}:undefined));
+     if(name==='AMBER')assert.equal(primary.taskAssignment.instructionRevision,1);
+     else assert.equal(review.taskAssignment.role,'reviewer');
      worker ??= store.getAgent(primary.agentId);
      assert.notEqual(primary.projectId,app.projectId);
      assert.equal(request(primary.requestId).requesterAgentId,undefined);
@@ -1830,8 +1840,9 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
       ...(name==='AMBER' && req===primary && assignmentRole==='builder'?{temporary:true}:{})});
      assert.equal((await bind({actionId:randomUUID()},'builder')).status,409);
      const bound=f.ok(await bind(primary,'builder')).task;
-     assert.equal(bound.assignments[0].requestId,primary.requestId);
-     assert.equal(bound.assignments[0].destinationProjectId,chat.projectId);
+     const builder=bound.assignments.find(item=>item.role==='builder');
+     assert.equal(builder.requestId,primary.requestId);
+     assert.equal(builder.destinationProjectId,chat.projectId);
      assert.equal((await bind(review,'builder')).status,409);
      if(name==='INDIGO')f.ok(await bind(review,'reviewer'));
      assert.equal((await bind(primary,'reviewer')).status,409);
@@ -1854,7 +1865,7 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   await until(()=>f.turns.some(turn=>turn.agentId===indigo.worker.id),'active INDIGO builder');
   const indigoSession=f.sessions.get(indigo.worker.id);
   const before=await load();
-  complete(indigo.worker.id,'INDIGO revised total 19303, addition applied once.');
+  complete(indigo.worker.id,`INDIGO revised total ${indigoAmount}, addition applied once.`);
   const input={text:'For INDIGO only, add 11 once',idempotencyKey:'indigo-add-11-once',revision:before.find(item=>item.id===indigo.taskId).revision};
   const endpoint=route+'/'+indigo.taskId+'/feedback';
   const capabilityPath='/api/conversations/'+amber.chat.id+'/capabilities';
@@ -1865,17 +1876,37 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   },headers)).status,403,'revoked workspace work capability');
   assert.equal((await load()).find(item=>item.id===amber.taskId).revision,amberRevision);
   await restrict(f,capabilityPath,[]);
-  const updated=f.ok(await f.api('POST',endpoint,input,headers)).task;
+  const updated=ordinaryCorrection?await (async()=>{
+   let sourceId;
+   await humanReply('Add ten to that one.',async(session,input)=>{
+    sourceId=input.communicationEventId;
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:clarification,
+     assistantCorrectionSourceEventId:sourceId,
+     assistantCorrectionChoices:rows.map((row,index)=>({taskId:row.taskId,
+      revision:before.find(item=>item.id===row.taskId).revision,label:index?'INDIGO':'AMBER'}))}));
+   });
+   return humanReply('INDIGO',async(session,input)=>{
+    const command={operation:'correct',taskId:indigo.taskId,
+     revision:before.find(item=>item.id===indigo.taskId).revision,sourceEventId:sourceId};
+    const applied=f.ok(await f.tool(session,'ponderosa_assistant_task',command));
+    assert.equal(applied.correction.resolution.answerId,input.communicationEventId);
+    const replay=f.ok(await f.tool(session,'ponderosa_assistant_task',command));
+    assert.equal(replay.replayed,true);
+    assert.equal(replay.correction.requestId,applied.correction.requestId);
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'INDIGO correction recorded.'}));
+    return applied.task;
+   });
+  })():f.ok(await f.api('POST',endpoint,input,headers)).task;
   const receipt=updated.corrections.at(-1);
   assert.ok(receipt.requestId,receipt.reason);
   assert.equal(request(receipt.requestId).recipientAgentId,indigo.worker.id);
   assert.equal(request(receipt.requestId).conversationId,indigo.chat.id);
   assert.equal(request(receipt.requestId).payload.assistantTaskRevision,receipt.revision);
-  assert.equal(f.ok(await f.api('POST',endpoint,input,headers)).task.corrections.length,1);
+  if(!ordinaryCorrection)assert.equal(f.ok(await f.api('POST',endpoint,input,headers)).task.corrections.length,1);
   assert.equal((await load()).find(item=>item.id===amber.taskId).revision,before.find(item=>item.id===amber.taskId).revision);
   assert.match(receipt.status,/queued_for_handoff/);
   assert.equal(f.steers.some(event=>event.agentId===indigo.worker.id),false);
-  f.ok(await f.tool(indigoSession,'ponderosa_update_request',{requestId:indigo.primary.requestId,text:'INDIGO original total 19292.'}));
+  f.ok(await f.tool(indigoSession,'ponderosa_update_request',{requestId:indigo.primary.requestId,text:`INDIGO original total ${indigoBefore}.`}));
   indigoSession.finish();
   const builderVersion=await until(()=>{
    const current=request(receipt.requestId);
@@ -1913,7 +1944,7 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   assert.equal(request(correctedReview).payload.reviewedRequestVersion,builderVersion);
   await until(()=>request(correctedReview)?.state==='completed','native correction review');
   await f.settled(indigo.reviewer.id);
-  complete(indigo.worker.id,'INDIGO 19292 + 11 = 19303, verified once.');
+  complete(indigo.worker.id,`INDIGO ${indigoBefore} + ${addition} = ${indigoAmount}, verified once.`);
   let rework,finalReview;
   await run(f,store,app,async session=>{
    const {task}=await get(session,indigo);
@@ -1931,7 +1962,8 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   });
   await until(()=>request(finalReview)?.state==='completed','accepted exact corrected result');
   await f.reopen();
-  assert.equal(f.ok(await f.api('POST',endpoint,input,headers)).task.corrections.length,1,'source replay after restart');
+  if(ordinaryCorrection)assert.equal((await load()).find(item=>item.id===indigo.taskId).corrections.length,1);
+  else assert.equal(f.ok(await f.api('POST',endpoint,input,headers)).task.corrections.length,1,'source replay after restart');
   let confirmation,confirmed=false,confirmationError;
   confirmationPlan={output:false,run:async session=>{
    try {
@@ -1995,7 +2027,8 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
     verified.push({row,workerRequest,ver,taskResultRef});
    }
   });
-  const reportText='AMBER and INDIGO totals are independently verified.';
+  const reportText=ordinaryCorrection?'AMBER and INDIGO totals are independently verified. Combined total $18,034.80.':
+   'AMBER and INDIGO totals are independently verified.';
   const taskResults=verified.map(({taskResultRef})=>taskResultRef);
   let sentReport;
   async function humanReply(text,callback){
@@ -2095,8 +2128,18 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   const detail=await f.detail(app.agentId,'/api/branches/engine');
   const report=detail.messages.filter(item=>item.text.startsWith(reportText));
   assert.equal(report.length,1);
-  assert.match(report[0].text,/48008/);
-  assert.match(report[0].text,/19303/);
+  assert.ok(report[0].text.includes(amberAmount));
+  assert.ok(report[0].text.includes(indigoAmount));
+  if(ordinaryCorrection){
+   const questions=store.sqlite.prepare(`SELECT id,json_extract(payload_json,'$.assistantCorrectionChoices') choices
+    FROM runtime_communications WHERE project_id=? AND json_extract(payload_json,'$.assistantCorrectionSourceEventId')=?`)
+    .all(app.projectId,receipt.sourceId);
+   assert.equal(questions.length,1);
+   assert.equal(questions[0].id,receipt.resolution.questionId);
+   assert.deepEqual(JSON.parse(questions[0].choices).map(choice=>choice.taskId),rows.map(row=>row.taskId));
+   t.diagnostic(JSON.stringify({clarifications:questions.length,corrections:1,selected:'INDIGO',amberAmount,indigoAmount,
+    combinedTotal:'18034.80',reports:report.length}));
+  }
   for(const {row} of verified)assert.ok(report[0].text.includes('#assistant-task='+row.taskId));
   assert.equal(detail.messages.filter(item=>item.text==='Recap: AMBER and INDIGO are complete.').length,1);
   assert.equal(detail.messages.filter(item=>item.text==='I am preparing the combined report.').length,1);
@@ -2122,7 +2165,7 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   providerRunPlan:({agentId,input})=>{
    if(agentId!==assistantId){
     if(input.prompt.includes('Build AMBER')) return {output:false,run:async session=>
-     assert.equal((await session.tool('ponderosa_update_request',{text:'AMBER verified total 48008.'})).success,true)};
+     assert.equal((await session.tool('ponderosa_update_request',{text:`AMBER verified total ${amberAmount}.`})).success,true)};
     return;
    }
    if(creationPlan&&input.prompt.includes(creationPlan.text)){
@@ -2138,4 +2181,143 @@ test('Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    if(confirmationPlan&&input.prompt.includes('I confirm review for AMBER and INDIGO.'))return confirmationPlan;
    return {output:false,run:async()=>{}};
   }});
+});
+
+test('ordinary Send attaches cross-Chat work and its watch before dispatch, then replays the receipt after restart',options,t=>{
+ let store;
+ return withFixture(t,async f=>{
+  const app=await assistant(f);
+  const chat=await f.createChat('Worksheet destination');
+  const worker=await f.createIdleAgent(chat,'Worksheet worker');
+  const sameName=await f.createIdleAgent(chat,'Worksheet worker');
+  f.plans.set(worker.id,[{output:false,run:async session=>
+   f.ok(await f.tool(session,'ponderosa_update_request',{text:'Worksheet verified'}))}]);
+  let input,finished=false,error,receipt,args,taskId;
+  const requests=()=>store.sqlite.prepare('SELECT id FROM coordination_requests WHERE recipient_agent_id IN (?,?)').all(worker.id,sameName.id);
+  const watches=()=>store.sqlite.prepare('SELECT id FROM assistant_task_watches WHERE task_id=?').all(taskId);
+  f.plans.set(app.agentId,[{output:false,run:async session=>{
+   try{
+    await until(()=>input,'durable ordinary Send');
+    const task=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'create',assignment:{
+     communicationEventId:input.communicationEventId,outcome:'Verify this worksheet',acceptanceCriteria:['Return exact total'],
+    }})).task;
+    taskId=task.id;
+    args={chatId:chat.id,agentId:worker.id,text:'Verify this worksheet',idempotencyKey:'exact-worksheet',
+     taskAssignment:{taskId,revision:task.revision,role:'builder'}};
+    const start=body=>f.tool(session,'ponderosa_workspace_start_work',body);
+    const db=store.sqlite;
+    db.exec(`CREATE TEMP TRIGGER fixture_rollback_watch BEFORE INSERT ON assistant_task_watches
+     BEGIN SELECT RAISE(ABORT,'fixture lost work attachment'); END`);
+    try{
+     const refused=await start(args);
+     assert.equal(refused.status,409);
+     assert.match(refused.body.error,/fixture lost work attachment/);
+     assert.equal(requests().length,0);
+     assert.equal(db.prepare("SELECT count(*) n FROM workspace_agent_actions WHERE idempotency_key='exact-worksheet'").get().n,0);
+    }finally{db.exec('DROP TRIGGER fixture_rollback_watch');}
+    receipt=f.ok(await start(args));
+    assert.equal(receipt.taskAssignment.taskId,taskId);
+    assert.equal(receipt.taskAssignment.instructionRevision,1);
+    assert.equal(receipt.requestId,receipt.actionId);
+    assert.equal(receipt.agentId,worker.id);
+    assert.equal(watches().length,1);
+    const bound=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'get',taskId})).task;
+    assert.equal(bound.assignments[0].requestId,receipt.requestId);
+    assert.equal(bound.watches[0].target.id,receipt.requestId);
+    const stale=await start({...args,idempotencyKey:'stale-same-name',agentId:sameName.id});
+    assert.equal(stale.status,409);
+    assert.match(stale.body.error,/task changed/i);
+    const other=await start({...args,idempotencyKey:'duplicate-same-name',agentId:sameName.id,
+     taskAssignment:{...args.taskAssignment,revision:bound.revision}});
+    assert.equal(other.status,409);
+    assert.match(other.body.error,/primary builder/);
+    assert.equal(requests().length,1);
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Worksheet assigned.'}));
+   }catch(e){error=e;}finally{finished=true;}
+  }}]);
+  input=f.ok(await f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+   text:'Verify this worksheet in the destination Chat.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>finished,'ordinary Send assignment finished');
+  if(error)throw error;
+  await until(()=>new CoordinationV3Store(store.sqlite).getRequest(receipt.requestId)?.state==='completed','original child finished');
+  await f.reopen();
+  const path='/api/conversations/'+chat.id+'/capabilities';
+  await restrict(f,path,[CAPABILITY_IDS.workspaceStartWork]);
+  await run(f,store,app,async session=>{
+   const denied=await f.tool(session,'ponderosa_workspace_start_work',args);
+   assert.equal(denied.status,403);
+   assert.equal(denied.body.requestId,undefined);
+  });
+  await restrict(f,path,[]);
+  await run(f,store,app,async session=>{
+   const replay=f.ok(await f.tool(session,'ponderosa_workspace_start_work',args));
+   assert.equal(replay.replayed,true);
+   assert.equal(replay.requestId,receipt.requestId);
+   assert.deepEqual(replay.taskAssignment,receipt.taskAssignment);
+  });
+  assert.deepEqual(requests(),[{id:receipt.requestId}]);
+  assert.equal(watches().length,1);
+  assert.equal(f.turns.filter(turn=>turn.agentId===worker.id).length,1);
+ },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+test('a pending Task worker survives restart without dispatching or creating a second primary',options,t=>{
+ let store;
+ return withFixture(t,async f=>{
+  const app=await assistant(f),chat=await f.createChat('Provisioning destination');
+  let input,args,pending,error,done=false;
+  const key='provision-exact-worker';
+  const readReceipt=()=>JSON.parse(store.sqlite.prepare('SELECT result_json result FROM workspace_agent_actions WHERE idempotency_key=?').get(key).result);
+  const request=id=>new CoordinationV3Store(store.sqlite).getRequest(id);
+  f.plans.set(app.agentId,[{output:false,run:async session=>{
+   try{
+    await until(()=>input,'durable provisioning request');
+    const task=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'create',assignment:{
+     communicationEventId:input.communicationEventId,outcome:'Check a worksheet',acceptanceCriteria:['Verify the total'],
+    }})).task;
+    args={chatId:chat.id,title:'Temporary worksheet worker',engine:'codex',text:'Check the worksheet',idempotencyKey:key,
+     taskAssignment:{taskId:task.id,revision:task.revision,role:'builder'}};
+    const db=store.sqlite;
+    db.exec(`CREATE TEMP TRIGGER fixture_interrupt_new_watch BEFORE INSERT ON assistant_task_watches
+     BEGIN SELECT RAISE(ABORT,'fixture interrupted after provisioning'); END`);
+    try{
+     const response=await f.tool(session,'ponderosa_workspace_start_work',args);
+     assert.equal(response.status,409);
+     assert.match(response.body.error,/interrupted after provisioning/);
+     pending=readReceipt();
+     assert.equal(pending.pending,true);
+     assert.equal(request(pending.actionId),undefined);
+     assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,0);
+    }finally{db.exec('DROP TRIGGER fixture_interrupt_new_watch');}
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Worksheet worker is awaiting attachment.'}));
+   }catch(e){error=e;}finally{done=true;}
+  }}]);
+  input=f.ok(await f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+   text:'Provision a worker to check this worksheet.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>done,'worker provisioned without dispatch');
+  if(error)throw error;
+  await f.reopen();
+  assert.deepEqual(readReceipt(),pending);
+  assert.equal(request(pending.actionId),undefined);
+  f.plans.set(pending.agentId,[{output:false,run:async session=>
+   f.ok(await f.tool(session,'ponderosa_update_request',{text:'Provisioned worker completed'}))}]);
+  await run(f,store,app,async session=>{
+   const start=body=>f.tool(session,'ponderosa_workspace_start_work',body);
+   const competing=await start({...args,idempotencyKey:'competing-provision'});
+   assert.equal(competing.status,409);
+   assert.match(competing.body.error,/Reuse the original workspace key/);
+   const admitted=f.ok(await start(args));
+   assert.equal(admitted.actionId,pending.actionId);
+   assert.equal(admitted.agentId,pending.agentId);
+   assert.equal(admitted.sourceRunId,pending.sourceRunId);
+   assert.equal(admitted.requestId,pending.actionId);
+  });
+  await until(()=>request(pending.actionId)?.state==='completed','one provisioned worker completion');
+  assert.equal(store.listAgents(chat.projectId).filter(agent=>agent.conversationId===chat.id).length,1);
+  assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,1);
+  const row=store.sqlite.prepare('SELECT count(*) n FROM assistant_task_watches WHERE task_id=?').get(args.taskAssignment.taskId);
+  assert.equal(row.n,1);
+ },{storeFactory:directory=>store=new AgentStore(directory)});
 });

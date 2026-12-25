@@ -1829,7 +1829,7 @@ List readable Chats/Projects and Agents, with stable IDs, canonical hrefs and pa
 
 ### `ponderosa_workspace_start_work`
 
-Start tracked work in a registered Chat, including another Project, under human source and destination settings. Existing active Agents receive tracked steering when supported, otherwise the Request waits for a Run. Read the returned Request to confirm delivery. Supply chatId, text, idempotencyKey, and either agentId or title/engine. The current Assistant may provide role when creating an Agent. Returns a Request and source provenance; reuse the key after uncertainty.
+Start tracked work across Chats under human grants. Supply chatId, text, idempotencyKey and agentId or title/engine. Assistant may set a new Agent role. Use taskAssignment with the current Task revision to attach new work and its watch. Reuse the original key after uncertainty.
 
 [Source](../../packages/core/src/managed-tools.ts)
 
@@ -1860,6 +1860,31 @@ Start tracked work in a registered Chat, including another Project, under human 
     },
     "role": {
       "type": "string"
+    },
+    "taskAssignment": {
+      "type": "object",
+      "required": [
+        "taskId",
+        "revision",
+        "role"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "builder",
+            "reviewer",
+            "support"
+          ]
+        }
+      }
     },
     "text": {
       "type": "string"

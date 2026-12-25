@@ -253,6 +253,39 @@ export class AssistantTaskStore {
     return task.assignments?.filter(item => item.role === "builder").at(-1);
   }
 
+  private requireWorkspaceAssignmentSlot(task: AssistantTask, role: AssistantTaskAssignment["role"], workerAgentId?: string): void {
+    const builder = this.latestBuilder(task);
+    if ((role === "builder" && (builder || this.coordination.getRequest("assistant-assignment:"+task.id))) ||
+        (workerAgentId && role === "reviewer" && builder?.workerAgentId === workerAgentId) ||
+        (workerAgentId && role === "builder" && task.assignments?.some(item=>item.role === "reviewer" && item.workerAgentId === workerAgentId))) {
+      throw Error("Choose one exact primary builder and an independent reviewer. Load the Task to reuse its existing assignment.");
+    }
+  }
+
+  prepareWorkspaceAssignment(owner: AssistantTaskOwner, taskId: string, revision: number, role: AssistantTaskAssignment["role"],
+    target?: AssistantTaskOwner): number {
+    const task = this.get(owner,taskId);
+    if (!task || !active(task.state) || this.access.canFollowTask?.(owner) === false) throw Error("Assistant task unavailable");
+    if (task.revision !== revision) throw Error("The task changed. Load the current revision.");
+    this.requireHumanSource(owner,task.communicationEventId);
+    if (target && (target.agentId === owner.agentId || !this.access.canReadDelegation?.(owner,target) ||
+        !this.access.canManageDelegation?.(owner,target))) throw Error("Destination assignment is unavailable or restricted");
+    this.requireWorkspaceAssignmentSlot(task,role,target?.agentId);
+    if (role === "builder" && task.corrections?.length && !task.corrections.at(-1)?.requestId)
+      throw Error("The Task has an unapplied correction. Reconcile its exact assignment before starting new work.");
+    return task.instructionRevision ?? task.corrections?.at(-1)?.revision ?? 1;
+  }
+
+  requireWorkspaceAssignmentReplay(owner: AssistantTaskOwner, taskId: string, actionId: string,
+    role: AssistantTaskAssignment["role"], instructionRevision: number|undefined): void {
+    const task = this.get(owner,taskId);
+    const assignment = task?.assignments?.find(item=>item.requestId === actionId && item.workspaceActionId === actionId);
+    if (!assignment || assignment.role !== role || assignment.instructionRevision !== instructionRevision ||
+        !this.assignmentIsCurrent(owner,assignment,true)) {
+      throw Error("The exact Task assignment receipt is unavailable or restricted");
+    }
+  }
+
   bindAssignment(owner: AssistantTaskOwner, taskId: string, revision: number, workspaceActionId: string,
     role: AssistantTaskAssignment["role"], temporary = false, now = new Date().toISOString()): AssistantTask {
     return this.db.transaction(() => {
@@ -273,11 +306,7 @@ export class AssistantTaskStore {
         return task;
       }
       if (task.revision !== revision) throw Error("The task changed. Load the current revision.");
-      if ((role === "builder" && (this.latestBuilder(task) || this.coordination.getRequest("assistant-assignment:"+taskId))) ||
-          (role === "reviewer" && this.latestBuilder(task)?.workerAgentId === binding.workerAgentId) ||
-          (role === "builder" && task.assignments?.some(item=>item.role === "reviewer" && item.workerAgentId === binding.workerAgentId))) {
-        throw Error("Choose one exact primary builder and an independent reviewer");
-      }
+      this.requireWorkspaceAssignmentSlot(task,role,binding.workerAgentId);
       if (this.db.prepare(`SELECT 1 FROM assistant_tasks t,json_each(t.details_json,'$.assignments') a
         WHERE t.id<>? AND json_extract(a.value,'$.workspaceActionId')=? LIMIT 1`).get(taskId,workspaceActionId)) {
         throw Error("Workspace work receipt already belongs to another task");
