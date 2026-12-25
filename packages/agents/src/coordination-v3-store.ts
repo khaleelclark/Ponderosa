@@ -48,7 +48,7 @@ import { CoordinationV3RequestRecoveryAuthority } from "./coordination-v3-reques
 import { CoordinationV3QuestionAuthority } from "./coordination-v3-question-authority.js";
 import { CoordinationV3SteeringAuthority } from "./coordination-v3-steering-authority.js";
 import { ReviewedSteeringAuthority } from "./coordination-v3-reviewed-steering.js";
-import { CoordinationV3SchedulerLeaseAuthority, type AssistantForegroundPreference } from "./coordination-v3-scheduler-lease-authority.js";
+import { CoordinationV3SchedulerLeaseAuthority, readSchedulerDeliveryEligibility, type AssistantForegroundPreference } from "./coordination-v3-scheduler-lease-authority.js";
 import { CoordinationV3RequestAuthority } from "./coordination-v3-request-authority.js";
 import { CoordinationV3RunLifecycleAuthority } from "./coordination-v3-run-lifecycle-authority.js";
 import {
@@ -879,8 +879,12 @@ export class CoordinationV3Store {
     return this.schedulerStatusReadModel.isSchedulerRunCancelled(runId);
   }
 
-  getAgentAvailability(agentId: string): DerivedAgentAvailability {
-    return this.schedulerStatusReadModel.getAgentAvailability(agentId);
+  getAgentAvailability(agentId: string, hasReadyActivation?: boolean): DerivedAgentAvailability {
+    return this.schedulerStatusReadModel.getAgentAvailability(agentId, hasReadyActivation);
+  }
+
+  activationDeliveryEligibility(input: Parameters<typeof readSchedulerDeliveryEligibility>[1]) {
+    return readSchedulerDeliveryEligibility(this.sqlite, input);
   }
 
   /** Exact paired server clocks for voice latency; this read grants no authority. */

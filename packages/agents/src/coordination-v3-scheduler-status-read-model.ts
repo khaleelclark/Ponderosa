@@ -1,3 +1,4 @@
+import { readSchedulerDeliveryEligibility } from "./coordination-v3-scheduler-lease-authority.js";
 import type Database from "better-sqlite3";
 import {
   deriveAgentAvailability,
@@ -27,15 +28,18 @@ export class CoordinationV3SchedulerStatusReadModel {
     `).get(runId));
   }
 
-  getAgentAvailability(agentId: string): DerivedAgentAvailability {
+  getAgentAvailability(agentId: string, hasReadyActivation?: boolean): DerivedAgentAvailability {
     if(this.sqlite.prepare("SELECT 1 FROM agent_run_pauses WHERE agent_id=? AND state IN ('paused','resume_requested')").get(agentId)) return 'waiting';
     const hasActiveRun = Boolean(this.sqlite.prepare(`
       SELECT 1 FROM scheduler_runs WHERE agent_id = ? AND status IN ('leased', 'running') LIMIT 1
     `).get(agentId));
-    const hasActionableActivation = Boolean(this.sqlite.prepare(`
-      SELECT 1 FROM agent_activations
-      WHERE agent_id = ? AND state IN ('pending', 'retry_pending') LIMIT 1
-    `).get(agentId));
+    if (hasActiveRun) return "running";
+    const project = hasReadyActivation === undefined
+      ? this.sqlite.prepare("SELECT project_id FROM agents WHERE id=? AND deleted_at IS NULL")
+        .get(agentId) as { project_id: string } | undefined : undefined;
+    const hasActionableActivation = hasReadyActivation ?? Boolean(project &&
+      readSchedulerDeliveryEligibility(this.sqlite, { projectId: project.project_id, agentIds: [agentId] })
+        .some(row => row.eligibility.state === "ready"));
     const ownsOpenJoin = Boolean(this.sqlite.prepare(`
       SELECT 1 FROM coordination_joins WHERE owner_agent_id = ? AND state = 'open' LIMIT 1
     `).get(agentId));

@@ -1,3 +1,4 @@
+import { readSchedulerDeliveryEligibility } from "./coordination-v3-scheduler-lease-authority.js";
 import { settingsTransitionDeliveryHolds } from "./coordination-v3-settings-transition-hold.js";
 import {heldTaskDecisionRepairs,heldTaskDecisionRepairRuns} from './coordination-v3-task-decision-repair-hold.js';
 import {heldHumanRollovers,heldHumanRolloverKey,canRetryHeldHumanRollover} from './coordination-v3-rollover-held-task.js';
@@ -612,6 +613,9 @@ export class CoordinationV3RuntimeCommunicationReadModel {
     };
     const selected = [...latestByCommunication.values()].flatMap(recipients =>
       [...recipients.values()].map(({ activation }) => activation));
+    const pendingEligibility = new Map(readSchedulerDeliveryEligibility(this.sqlite, {
+      projectId, activationIds: selected.filter(row => ["pending", "retry_pending", "attached"].includes(row.state)).map(row => row.id),
+    }).map(row => [row.activationId, row.eligibility]));
     const heldRollovers = heldHumanRollovers(this.sqlite,projectId,selected.map(activation=>({
       activationId:activation.id,communicationEventId:activation.communication_event_id,
     })));
@@ -704,6 +708,20 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           ? this.steeringWaitReason(activation) : undefined;
         const liveProgress = injection && recipientCurrentlyAuthorized && state === "delivered"
           ? this.liveProgress(projectId, activation.agent_id, activation.id, injection) : undefined;
+        let eligibility: MessageDeliveryReceiptDto["eligibility"];
+        if (recipientCurrentlyAuthorized) {
+          if (["processed", "recovered", "cancelled"].includes(state)) {
+            eligibility = { state: "finished", since: latestAttemptAt };
+          } else if (state === "unconfirmed" || state === "run_unconfirmed" || activation.state === "outcome_unknown") {
+            eligibility = { state: "held", reason: settingsHold ? "settings_transition" : "recovery_required", since: latestAttemptAt };
+          } else if (state === "failed" || state === "retry_exhausted") {
+            eligibility = { state: "finished", since: latestAttemptAt };
+          } else if (injection?.state === "acknowledged") {
+            eligibility = { state: "acknowledged", since: injection.acknowledged_at ?? injection.updated_at };
+          } else if (state === "preparing" || state === "started" || state === "steering") {
+            eligibility = { state: "attached", since: latestAttemptAt };
+          } else eligibility = pendingEligibility.get(activation.id);
+        }
         return {
           activationId: heldRollover?.root_activation_id ?? activation.id,
           targetAgentId: activation.agent_id,
@@ -714,6 +732,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
             ? { recoveryExecutionId: recoveryInjection.execution_id }
             : {}),
           state,
+          ...(eligibility ? { eligibility } : {}),
           ...(deleted ? { queueDeletionConfirmed: true as const } : {}),
           ...(explicitlyCancelledQueue && !mayHaveBeenDelivered ? { queueDeliveryCancelled: true as const } : {}),
           ...(decisionRepair ? {taskDecisionRepairHold:true as const} : {}),

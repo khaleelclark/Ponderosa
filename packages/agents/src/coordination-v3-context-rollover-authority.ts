@@ -305,7 +305,19 @@ export class CoordinationV3ContextRolloverAuthority {
       if (!held || holds.every(hold => hold.source_id === input.fingerprint)) return held;
       const pending=this.sqlite.prepare(`SELECT 1 FROM agent_activations a
         WHERE a.id=? AND a.agent_id=? AND a.project_id=?
-          AND ${transitionUnsubmittedActivationSql('a')}`)
+          AND ${transitionUnsubmittedActivationSql('a')}
+          -- A newer accepted turn changes the fingerprint, but says nothing
+          -- about the authority to resume this earlier attempt.
+          AND NOT EXISTS (
+            SELECT 1 FROM scheduler_run_activations prior_source
+            JOIN scheduler_runs prior ON prior.id=prior_source.run_id
+              AND prior.agent_id=a.agent_id AND prior.project_id=a.project_id AND prior.scope_key=a.scope_key
+            JOIN scheduler_runs newer ON newer.agent_id=prior.agent_id AND newer.project_id=prior.project_id
+              AND newer.fencing_token>prior.fencing_token
+            JOIN scheduler_prompt_injections accepted ON accepted.run_id=newer.id
+              AND accepted.kind='turn' AND accepted.state='acknowledged'
+            WHERE prior_source.activation_id=a.id
+          )`)
         .get(input.activationId,input.agentId,input.projectId);
       if (!pending) return true;
       const removed=this.sqlite.prepare(`DELETE FROM activation_sources WHERE activation_id=?

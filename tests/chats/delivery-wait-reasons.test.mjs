@@ -86,7 +86,17 @@ test('UI013 a current host-resource hold explains the exact queued receipt on ev
     const eventId = accepted.communicationEventId;
     const rows = await receiptViews(f, chat, agent, eventId);
     assert.equal(rows.length, 4);
-    for (const row of rows) { assert.ok(row); assert.equal(row.state, 'queued'); assert.equal(row.queueWaitReason, 'host_resource_pressure'); assert.equal(row.providerAcknowledged, undefined); }
+    for (const row of rows) {
+      assert.ok(row);
+      assert.equal(row.state, 'queued');
+      assert.equal(row.queueWaitReason, 'host_resource_pressure');
+      assert.equal(row.eligibility?.state, 'held');
+      assert.equal(row.eligibility?.reason, 'host_resource_pressure');
+      assert.equal(row.providerAcknowledged, undefined);
+    }
+    const health=f.ok(await f.api('GET', `/api/conversations/${chat.id}/agent-health`)).agents.find(row=>row.agentId===agent.id);
+    assert.equal(health.deliveryQueue?.ready,0);
+    assert.ok(health.deliveryQueue.holds.some(hold=>hold.reason==='host_resource_pressure'));
     assert.equal(f.turns.length, 0);
     pressure = false;
     await until(async () => f.ok(await f.api('POST', '/api/engines/codex/recheck')).resourceAdmission?.state !== 'held', 'two healthy resource samples');

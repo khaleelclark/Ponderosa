@@ -665,6 +665,14 @@ export interface AgentHealthDto {
   statusTimestamp: string;
   reason: AgentOperationalReason;
   admissionBlocker?: import("./common.js").QueuedAdmissionBlockerDto;
+  deliveryQueue?: {
+    ready: number;
+    timed: number;
+    held: number;
+    attached: number;
+    nextAt?: string;
+    holds?: { reason: NonNullable<import("./conversations.js").DeliveryEligibilityDto["reason"]>; count: number; since: string }[];
+  };
   /** Optional evidence-backed detail decorating the coarse operational status. */
   phase?: AgentPhaseDto;
   /** Runtime generation and bounded liveness window, when work is active. */

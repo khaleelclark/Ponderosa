@@ -29,6 +29,7 @@ export interface AgentHealthProjectionInput {
   availability?: (agentId: string) => "running" | "runnable" | "waiting" | "idle";
   pendingDecisionAt?: (agentId: string) => string | undefined;
   providerBlocked?: (agentId: string) => ProviderBlockedWorkDto | undefined;
+  deliveryQueue?: ReadonlyMap<string, NonNullable<AgentHealthDto["deliveryQueue"]>>;
   admissionBlocker?: (agentId: string) => import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined;
   executionPhase?: (
     agentId: string,
@@ -67,9 +68,10 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
     const compactingAt = input.compactingAgents?.get(agent.id);
     const availability = input.availability?.(agent.id);
     const pendingDecisionAt = input.pendingDecisionAt?.(agent.id);
+    const deliveryQueue = input.deliveryQueue?.get(agent.id);
     const providerBlocked = input.providerBlocked?.(agent.id);
     const recovery=input.contextRecovery?.(agent.id);
-    const admissionBlocker = availability === "runnable" && !active && !preparing && !pendingDecisionAt && !compactingAt && !providerBlocked
+    const admissionBlocker = availability === "runnable" && !deliveryQueue?.ready && !active && !preparing && !pendingDecisionAt && !compactingAt && !providerBlocked
       ? input.admissionBlocker?.(agent.id) : undefined;
     const latestEvent = input.latestEvent(agent.id);
     const runs = [...(input.runs?.(agent.id) ?? [])].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
@@ -115,7 +117,10 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
     else observation = {
       status: "idle",
       statusTimestamp: agent.updatedAt,
-      reason: availability === "runnable" ? "queued_delivery" : "no_active_work",
+      reason: !deliveryQueue?.ready && deliveryQueue?.holds?.some(hold =>
+        hold.reason === "settings_transition" || hold.reason === "recovery_required") ? "held_for_recovery"
+        : deliveryQueue && !deliveryQueue.ready && (deliveryQueue.timed || deliveryQueue.held) ? "delivery_waiting"
+        : availability === "runnable" ? "queued_delivery" : "no_active_work",
     };
     let phase: AgentPhaseDto | undefined;
     if (observation.status === "running" && active?.ownershipState === "cancelling") {
@@ -145,6 +150,7 @@ export function projectAgentHealth(input: AgentHealthProjectionInput): AgentHeal
       ...(managerAgentId ? { managerAgentId } : {}),
       childAgentIds: [...(childIdsByParent.get(agent.id) ?? [])].sort(),
       ...observation,
+      ...(deliveryQueue ? { deliveryQueue } : {}),
       ...(admissionBlocker ? { admissionBlocker } : {}),
       ...(phase ? { phase } : {}),
       ...(active?.executionId ? { executionId: active.executionId } : {}),

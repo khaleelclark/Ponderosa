@@ -6,8 +6,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {withFixture,until} from '../shared/fixture.mjs';
-import {AgentStore,CoordinationV3Store} from '../../packages/agents/dist/index.js';
-import {independentProviderSwitchInput,reconcileSettingsTransitionReservations} from '../../apps/server/dist/context-transition-admission.js';
+import {AgentStore,CoordinationV3Store,WorkspaceStore} from '../../packages/agents/dist/index.js';
+import {independentProviderSwitchInput,reconcileSettingsTransitionReservations,transitionFingerprint} from '../../apps/server/dist/context-transition-admission.js';
 
 test('provider-switch reconciliation preserves exact input eligibility and settles cancelled notices',t=>{
  const path=mkdtempSync(join(tmpdir(),'settings-transition-scheduler-'));
@@ -332,3 +332,147 @@ for (const scenario of ['alone', 'with peer traffic', 'after an abandoned lease'
     });
   });
 }
+
+test('health and delivery report retained settings holds across restart and a fresh turn', { timeout: 45000 }, async t => {
+ let store;
+ await withFixture(t, async f => {
+   const chat = await f.createChat('Retained delivery');
+   const phoenix = await f.createIdleAgent(chat, 'Phoenix');
+   const george = await f.createIdleAgent(chat, 'St. George');
+   const sender = await f.createIdleAgent(chat, 'Peer author');
+   const v3 = () => new CoordinationV3Store(store.sqlite);
+   const scopeKey = 'conversation:' + chat.id;
+   const sent = await f.send(george.id, 'Retained operator correction.');
+   const held = [];
+   const retain = (communicationEventId, agent) => {
+     const receipt = v3().deliveryReceiptsForCommunication(chat.projectId, communicationEventId)[0];
+     assert.equal(receipt?.targetAgentId, agent.id);
+     const rejected = v3().leaseNextRun({ workerId: 'synthetic-rejected', expectedActivationId: receipt.activationId });
+     assert.equal(rejected?.agentId, agent.id);
+     v3().deferUninjectedRun(rejected.runId, rejected.fencingToken);
+     store.sqlite.prepare("UPDATE agent_activations SET state='retry_pending' WHERE id=?").run(receipt.activationId);
+     const workspace = new WorkspaceStore(f.dataDir);
+     try {
+       const fingerprint = transitionFingerprint({ app: f.app, store, workspace, coordinationV3: v3() },
+         chat.projectId, agent.id, receipt.activationId);
+       assert.ok(v3().holdSettingsTransitionReservation({
+         projectId: chat.projectId, agentId: agent.id, activationId: receipt.activationId, fingerprint,
+       }));
+     } finally { workspace.close(); }
+     held.push({ communicationEventId, activationId: receipt.activationId, agentId: agent.id });
+   };
+   retain(sent.communicationEventId, george);
+   await f.send(sender.id, 'Synthetic peer authoring source.');
+   const source = v3().leaseNextRun({ workerId: 'synthetic-peer' });
+   assert.equal(source.agentId, sender.id);
+   for (const agent of [phoenix, phoenix, george, george]) {
+     const identity = { kind: 'agent', agentId: sender.id };
+     const audience = { kind: 'agents', agentIds: [agent.id] };
+     const communication = { schemaVersion: 2, eventId: randomUUID(), projectId: chat.projectId,
+       conversationId: chat.id, sender: identity, intent: 'collaboration', audience,
+       text: 'Synthetic retained peer delivery.', createdAt: new Date().toISOString() };
+     v3().recordRuntimeCommunication({ id: communication.eventId, projectId: chat.projectId, scopeKey,
+       sender: identity, intent: 'collaboration', audience, payload: { communication },
+       activation: { agentId: agent.id, kind: 'ordinary_message', priority: 40, promptClass: 'coordination' },
+       runAuthorization: { runId: source.runId, agentId: sender.id, fencingToken: source.fencingToken },
+     });
+     store.appendCommunicationEvent(communication);
+     retain(communication.eventId, agent);
+   }
+   assert.equal(v3().cancelAgentRun({ agentId: sender.id, expectedRunId: source.runId, idempotencyKey: 'close-peer-seed' }).cancelled, true);
+   const retainedRows = () => held.map(row => store.sqlite.prepare(`
+     SELECT state, payload_json, delivery_failures,
+       (SELECT COUNT(*) FROM activation_sources WHERE activation_id=a.id
+         AND source_kind='settings_transition_reservation_wait') AS held
+     FROM agent_activations a WHERE id=?
+   `).get(row.activationId));
+   const before = retainedRows();
+   const recipientRuns = () => store.sqlite.prepare(
+     'SELECT COUNT(*) AS n FROM scheduler_runs WHERE agent_id IN (?,?)',
+   ).get(phoenix.id, george.id).n;
+   const runsBefore = recipientRuns();
+   const health = async agent => f.ok(await f.api('GET', '/api/conversations/' + chat.id + '/agent-health'))
+     .agents.find(row => row.agentId === agent.id);
+   const receipts = async ids => f.ok(await f.api('POST', '/api/conversations/' + chat.id + '/message-delivery-receipts', {
+     communicationEventIds: ids, activationIds: [],
+   })).items.flatMap(row => row.deliveryReceipts);
+   const assertHeld = async () => {
+     for (const [agent, count] of [[phoenix, 2], [george, 3]]) {
+       const snapshot = await health(agent);
+       assert.notEqual(snapshot.reason, 'queued_delivery');
+       assert.equal(snapshot.deliveryQueue?.ready, 0);
+       assert.equal(snapshot.deliveryQueue?.held, count);
+       assert.deepEqual(snapshot.deliveryQueue.holds.map(({ reason, count }) => ({ reason, count })),
+         [{ reason: 'settings_transition', count }]);
+     }
+     const delivery = await receipts(held.map(row => row.communicationEventId));
+     assert.equal(delivery.length, 5);
+     assert.ok(delivery.every(row => row.state === 'unconfirmed' &&
+       row.eligibility?.state === 'held' && row.eligibility.reason === 'settings_transition'));
+     assert.equal(delivery.filter(row => row.canRetry).length, 1, 'Only exact operator work exposes the existing retry action');
+     assert.deepEqual(retainedRows(), before);
+   };
+   await f.reopen();
+   await assertHeld();
+   assert.equal(v3().peekNextRunnable(), undefined);
+   assert.equal(recipientRuns(), runsBefore);
+   assert.equal(f.turns.length, 0);
+   assert.deepEqual(f.ok(await f.api('GET', '/api/conversations/' + chat.id + '/queued-messages')), []);
+
+   const future = await f.send(george.id, 'Later eligible synthetic delivery.');
+   const futureId = (await receipts([future.communicationEventId]))[0].activationId;
+   const opensAt = new Date(Date.now() + 600_000).toISOString();
+   store.sqlite.prepare("UPDATE agent_activations SET available_at=? WHERE id=?").run(opensAt, futureId);
+   assert.equal((await health(george)).deliveryQueue.timed, 1);
+   assert.equal((await receipts([future.communicationEventId]))[0].eligibility.nextAt, opensAt);
+
+   const fresh = await f.send(phoenix.id, 'Independent fresh work.');
+   f.ok(await f.api('POST', '/api/engines/codex/recheck'));
+   const queued = (await receipts([fresh.communicationEventId]))[0];
+   assert.equal(queued.eligibility.reason, 'deployment_drain');
+   f.plans.set(phoenix.id, [{ hold: true }]);
+   f.ok(await f.api('POST', '/api/deployment/resume'));
+   await until(() => f.turns.some(turn => turn.agentId === phoenix.id), 'fresh input starts');
+   const current = await health(phoenix);
+   assert.equal(current.deliveryQueue.held, 2);
+   assert.equal(current.status, 'running');
+   await until(async () => (await receipts([fresh.communicationEventId]))[0]?.eligibility?.state === 'acknowledged',
+     'provider acknowledgment for fresh input');
+   const session = f.sessions.get(phoenix.id);
+   assert.ok(session);
+   assert.equal((await f.tool(session, 'ponderosa_message', { text: 'Fresh work completed.' })).status, 200);
+   session.finish();
+   await until(async () => (await receipts([fresh.communicationEventId]))[0]?.eligibility?.state === 'finished',
+     'fresh input finishes');
+   const afterFreshWorkspace = new WorkspaceStore(f.dataDir);
+   try {
+     reconcileSettingsTransitionReservations({ app: f.app, store, workspace: afterFreshWorkspace, coordinationV3: v3() });
+   } finally { afterFreshWorkspace.close(); }
+   await assertHeld();
+   assert.equal(f.turns.filter(turn => turn.agentId === phoenix.id).length, 1);
+
+   // Legacy clients send only the existing idempotency key. The authorization
+   // endpoint, rather than a queue badge, decides whether a retry is safe.
+   f.ok(await f.api('POST', '/api/deployment/drain'));
+   const retry = (row, key) => f.api('POST',
+     `/api/projects/${chat.projectId}/message-deliveries/${row.activationId}/retry`, { idempotencyKey: key });
+   assert.equal((await retry(held[1], 'refuse-peer-retry')).status, 409);
+   const key = 'old-client-retry';
+   const [firstClick, duplicateClick] = await Promise.all([retry(held[0], key), retry(held[0], key)]);
+   const responses = [firstClick, duplicateClick].map(f.ok);
+   assert.ok(responses.every(row => row.accepted && row.activationId === held[0].activationId));
+   assert.equal(responses.filter(row => row.replayed).length, 1);
+   const unsubmitted = v3().leaseNextRun({ workerId: 'interrupted-recovery', expectedActivationId: held[0].activationId });
+   assert.equal(unsubmitted?.agentId, george.id);
+   assert.equal(v3().canRetryUninjectedRun(unsubmitted.runId), true);
+   await f.reopen();
+   assert.equal(f.ok(await retry(held[0], key)).replayed, true);
+   f.ok(await f.api('POST', '/api/deployment/resume'));
+   await until(async () => (await receipts([held[0].communicationEventId]))[0]?.eligibility?.state === 'finished',
+     'one recovered delivery completes');
+   assert.equal(f.ok(await retry(held[0], key)).replayed, true);
+   assert.equal((await retry(held[0], 'new-key-after-receipt')).status, 409);
+   assert.deepEqual(retainedRows().slice(1), before.slice(1));
+   assert.equal(f.turns.filter(turn => turn.agentId === george.id).length, 1);
+ }, { startDrained: true, storeFactory: path => (store = new AgentStore(path)) });
+});

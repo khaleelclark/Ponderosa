@@ -45,6 +45,8 @@ export type AgentOperationalReason =
   | "run_preparing"
   | "provider_capacity_unavailable"
   | "provider_admission_blocked"
+  | "held_for_recovery"
+  | "delivery_waiting"
   | "context_recovery_required"
   | "context_recovery_running"
   | "context_recovery_cleanup";

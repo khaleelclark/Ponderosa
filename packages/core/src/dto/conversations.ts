@@ -219,6 +219,15 @@ export type MessageDeliveryReceiptState =
   | "failed"
   | "cancelled";
 
+/** Committed queue and provider evidence, independent of reply completion. */
+export interface DeliveryEligibilityDto {
+  state: "ready" | "timed" | "held" | "attached" | "acknowledged" | "finished";
+  since: string;
+  nextAt?: string;
+  reason?: "settings_transition" | "scope_paused" | "current_run" | "recovery_required" |
+    "scheduler_hold" | "deployment_drain" | "scheduler_capacity" | QueuedAdmissionBlockerDto["kind"];
+}
+
 /** Operational receipt; the authored Communication remains immutable. */
 export interface MessageDeliveryReceiptDto {
   activationId: string;
@@ -228,6 +237,7 @@ export interface MessageDeliveryReceiptDto {
   /** Exact provider execution reached by a recovery activation, when distinct. */
   recoveryExecutionId?: string;
   state: MessageDeliveryReceiptState;
+  eligibility?: DeliveryEligibilityDto;
   /** Exact queued work held by a failed or uncertain settings handoff. */
   settingsTransitionHold?: "retry_available" | "review_required";
   /** This saved input is blocked by this Agent's exact uncertain retained session. */

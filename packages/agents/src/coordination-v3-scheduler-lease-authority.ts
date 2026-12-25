@@ -8,7 +8,7 @@ import {branchInstallationHoldSql,branchInstallationTables} from './branch-insta
 import {generationExitHoldSql} from './branch-generation-exit-fence.js';
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { CoordinationRequestState } from "@ponderosa/core";
+import type { CoordinationRequestState, DeliveryEligibilityDto } from "@ponderosa/core";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { PRIORITY } from "./coordination-v3-activation.js";
 import { interruptedProviderSwitchSourceIds, openWorkerQuestionSql, wakesInterruptedProviderWork } from "./coordination-v3-task-lineage.js";
@@ -57,6 +57,165 @@ const settingsQuestionTargetSql = `(SELECT wake.id FROM activation_sources bindi
   WHERE binding.activation_id = r.continuation_activation_id AND binding.source_kind = 'settings_transition_question'
     AND wake.agent_id = r.agent_id AND wake.project_id = r.project_id AND wake.scope_key = r.scope_key
     AND wake.state IN ('pending','retry_pending') AND ${openWorkerQuestionSql('wake')})`;
+
+const pausedActivationSql = `EXISTS(SELECT 1 FROM agent_run_pauses pause WHERE pause.agent_id=a.agent_id
+            AND pause.state IN ('paused','resume_requested') AND NOT (pause.state='resume_requested'
+              AND pause.recovery_activation_id=a.id))`;
+const noActiveRunSql = `NOT EXISTS (
+            SELECT 1 FROM scheduler_runs r
+            WHERE r.agent_id = a.agent_id
+              AND r.status IN ('leased', 'running')
+          )`;
+
+// The lease selector and read-side classifications use the same durable
+// predicate. Previewing does not run asynchronous provider preflight.
+function runnableActivationSql(sqlite: Database.Database): string {
+  const branchTables = branchInstallationTables(sqlite);
+  const installationFence = branchTables === "ready"
+    ? `AND NOT ${branchInstallationHoldSql("a.agent_id", "CASE WHEN a.scope_key LIKE 'conversation:%' THEN substr(a.scope_key,14) END")}`
+    : branchTables === "partial" ? "AND 0" : "";
+  return `
+          AND NOT (a.kind='coordination_request' AND json_type(a.payload_json,'$.resultRepair') IS NOT NULL)
+          AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
+          AND ${assistantTaskWakeEligible('a')}
+          AND NOT ${branchAdmissionHoldActivationSql(sqlite, "a")}
+          AND ${heldSteeringRecovery}
+          AND NOT ${settingsTransitionActivationHoldSql('a')}
+          AND ${canonicalRefreshLeaseSql('a')}
+          ${installationFence}
+          AND NOT ${generationExitHoldSql('a.agent_id',"CASE WHEN a.scope_key LIKE 'conversation:%' THEN substr(a.scope_key,14) END")}
+          AND NOT EXISTS(SELECT 1 FROM coordination_destination_admissions d LEFT JOIN agents staged_agent ON staged_agent.id=a.agent_id WHERE d.state!='admitted' AND (d.conversation_id=staged_agent.conversation_id OR a.scope_key='conversation:'||d.conversation_id OR EXISTS(SELECT 1 FROM coordination_destination_members m WHERE m.admission_id=d.id AND m.agent_id=a.agent_id)))
+          AND NOT EXISTS(SELECT 1 FROM coordination_destination_group_chats g JOIN coordination_destination_admissions d ON d.id=g.admission_id LEFT JOIN agents staged_agent ON staged_agent.id=a.agent_id WHERE d.state!='admitted' AND (g.conversation_id=staged_agent.conversation_id OR a.scope_key='conversation:'||g.conversation_id))
+          AND NOT EXISTS(SELECT 1 FROM coordination_destination_retirements d LEFT JOIN agents staged_agent ON staged_agent.id=a.agent_id WHERE d.conversation_id=staged_agent.conversation_id OR a.scope_key='conversation:'||d.conversation_id OR EXISTS(SELECT 1 FROM json_each(d.receipt_json,'$.resources') retired_resource WHERE json_extract(retired_resource.value,'$.destination.conversationId')=staged_agent.conversation_id OR a.scope_key='conversation:'||json_extract(retired_resource.value,'$.destination.conversationId')) OR EXISTS(SELECT 1 FROM json_each(d.members_json) m WHERE json_extract(m.value,'$.agent_id')=a.agent_id))
+          AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery WHERE recovery.agent_id=a.agent_id AND recovery.state='unsupported_fenced')
+          AND NOT ${pausedActivationSql}
+          -- An earlier Assistant reservation can still be released during asynchronous admission.
+          AND (COALESCE(json_extract(a.payload_json,'$.assistantForegroundInput'),0)=0 OR NOT EXISTS (
+            SELECT 1 FROM agent_activations earlier
+            WHERE earlier.agent_id=a.agent_id AND earlier.scope_key=a.scope_key AND earlier.state='pending'
+              AND earlier.kind='human_message' AND earlier.available_at>@now
+              AND json_extract(earlier.payload_json,'$.assistantInterpretation')=1
+              AND json_extract(earlier.payload_json,'$.assistantDisposition') IS NULL
+              AND (earlier.created_at<a.created_at OR (earlier.created_at=a.created_at AND earlier.rowid<a.rowid))
+          ))
+          AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id=a.id AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','branch_schedule_update'))
+          AND (
+            (EXISTS (SELECT 1 FROM agent_pause_recoveries recovery WHERE recovery.activation_id=a.id AND recovery.state='pending'))
+            OR (a.kind = 'context_rollover_handoff' AND EXISTS (
+              SELECT 1 FROM context_rollovers rollover
+              WHERE rollover.agent_id = a.agent_id
+                AND rollover.id = json_extract(a.payload_json, '$.rolloverId')
+                AND rollover.state = 'requested'
+            ))
+            OR (a.kind <> 'context_rollover_handoff' AND NOT EXISTS (
+              SELECT 1 FROM context_rollovers rollover
+              WHERE rollover.agent_id = a.agent_id
+                AND rollover.state IN ('requested','handoff_committed','session_retiring')
+            ))
+          )
+          -- A settings transition must confirm the replacement before any
+          -- queued work can run in it, regardless of activation priority.
+          AND NOT EXISTS (
+            SELECT 1 FROM context_rollovers transition
+            WHERE transition.agent_id = a.agent_id
+              AND transition.state = 'continuation_ready'
+              AND a.id <> transition.continuation_activation_id
+              AND EXISTS (
+                SELECT 1 FROM agent_activations handoff
+                WHERE handoff.kind = 'context_rollover_handoff'
+                  AND json_extract(handoff.payload_json, '$.rolloverId') = transition.id
+                  AND (json_type(handoff.payload_json, '$.settingsTransition') = 'object' OR json_type(handoff.payload_json, '$.workingCopyTransition') = 'object')
+              )
+          )
+          -- The first task using a verified replacement must see that exact
+          -- context before a competing Run can add unverified exposure.
+          AND NOT EXISTS (
+            SELECT 1 FROM context_rollovers r
+            JOIN activation_sources x ON x.source_kind='context_rollover' AND x.source_id=r.id
+            JOIN agent_activations h ON h.id=x.activation_id AND h.kind='context_rollover_handoff'
+            JOIN agent_activations target ON target.id=COALESCE(${settingsQuestionTargetSql},
+              json_extract(h.payload_json,'$.settingsTransition.activationId'))
+            WHERE r.project_id=a.project_id AND r.agent_id=a.agent_id AND r.scope_key=a.scope_key
+              AND r.state='completed' AND r.completion_reason='replacement_verified'
+              AND json_type(h.payload_json,'$.settingsTransition.targetSystemPromptHash')='text'
+              AND target.id<>a.id AND target.state IN ('pending','retry_pending') AND
+                (EXISTS (SELECT 1 FROM activation_sources binding WHERE binding.activation_id=r.continuation_activation_id
+                  AND binding.source_kind='settings_transition_question' AND binding.source_id=target.id)
+                 OR target.available_at<=@now AND NOT ${settingsTransitionActivationHoldSql('target')})
+              AND NOT ${chatArchiveActivationSql('target')}
+              AND ${assistantTaskWakeEligible('target')}
+              AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id=target.id
+                AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','branch_schedule_update'))
+              AND NOT EXISTS (SELECT 1 FROM activation_outbox audit WHERE audit.activation_id=target.id
+                AND audit.event_kind='communication_revision' AND audit.processed_at IS NULL)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM activation_outbox audit
+            WHERE audit.activation_id = a.id
+              AND audit.event_kind = 'communication_revision'
+              AND audit.processed_at IS NULL
+          )
+          AND ${noActiveRunSql}
+  `;
+}
+
+export function readSchedulerDeliveryEligibility(sqlite: Database.Database, input: {
+  projectId: string;
+  scopeKey?: string;
+  agentIds?: readonly string[];
+  activationIds?: readonly string[];
+  now?: string;
+}): { activationId: string; agentId: string; scopeKey: string; engine?: string; deliveryKey?: string; eligibility: DeliveryEligibilityDto }[] {
+  if (!(input.agentIds?.length || input.activationIds?.length)) return [];
+  const now = input.now ?? new Date().toISOString();
+  const rows = sqlite.prepare(`
+    SELECT a.id, a.agent_id, a.scope_key, a.state, a.updated_at, a.available_at,
+      json_extract(a.payload_json,'$.dispatch.engine') AS engine,
+      (SELECT COALESCE(json_extract(runtime.payload_json,'$.communication.eventId'), runtime.id)
+       FROM activation_sources source JOIN runtime_communications runtime ON runtime.id=source.source_id
+       WHERE source.activation_id=a.id AND source.source_kind='communication' AND runtime.project_id=a.project_id
+       ORDER BY runtime.id LIMIT 1) AS delivery_key,
+      CASE
+        WHEN a.state='attached' THEN NULL
+        WHEN ${settingsTransitionActivationHoldSql("a")} THEN 'settings_transition'
+        WHEN ${pausedActivationSql} THEN 'scope_paused'
+        WHEN NOT (${noActiveRunSql}) THEN 'current_run'
+        WHEN (1=1 ${runnableActivationSql(sqlite)}) THEN NULL
+        ELSE 'scheduler_hold'
+      END AS reason
+    FROM agent_activations a JOIN agents agent ON agent.id=a.agent_id AND agent.project_id=a.project_id
+    WHERE a.project_id=@projectId AND agent.deleted_at IS NULL
+      AND (a.scope_key='agent:'||a.agent_id OR EXISTS (
+        SELECT 1 FROM conversations chat
+        JOIN agent_conversation_memberships member ON member.conversation_id=chat.id AND member.agent_id=a.agent_id
+        WHERE chat.id=substr(a.scope_key,14) AND a.scope_key='conversation:'||chat.id AND chat.project_id=a.project_id
+          AND NOT EXISTS (SELECT 1 FROM conversation_deletion_receipts deleted WHERE deleted.conversation_id=chat.id)
+      ))
+      AND a.state IN ('pending','retry_pending','attached')
+      AND NOT EXISTS (SELECT 1 FROM activation_delivery_retry_lineage retry WHERE retry.predecessor_activation_id=a.id)
+      ${input.scopeKey ? "AND a.scope_key=@scopeKey" : ""}
+      ${input.agentIds ? "AND a.agent_id IN (SELECT value FROM json_each(@agentIds))" : ""}
+      ${input.activationIds ? "AND a.id IN (SELECT value FROM json_each(@activationIds))" : ""}
+    ORDER BY a.created_at, a.rowid
+  `).all({
+    now, projectId: input.projectId, scopeKey: input.scopeKey,
+    agentIds: JSON.stringify(input.agentIds ?? []), activationIds: JSON.stringify(input.activationIds ?? []),
+  }) as { id: string; agent_id: string; scope_key: string; state: string; updated_at: string; available_at: string;
+    engine: string | null; delivery_key: string | null; reason: DeliveryEligibilityDto["reason"] | null }[];
+  return rows.map(row => ({
+    activationId: row.id, agentId: row.agent_id, scopeKey: row.scope_key,
+    ...(row.engine ? { engine: row.engine } : {}),
+    ...(row.delivery_key ? { deliveryKey: row.delivery_key } : {}),
+    eligibility: {
+      since: row.updated_at,
+      ...(row.state === "attached" ? { state: "attached" as const }
+        : row.reason ? { state: "held" as const, reason: row.reason }
+        : row.available_at > now ? { state: "timed" as const, nextAt: row.available_at }
+        : { state: "ready" as const }),
+    },
+  }));
+}
 
 export type AssistantForegroundPreference = (acknowledgementId: string, questionId: string, now: string) => boolean;
 
@@ -201,10 +360,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
     { activationId:string; agentId:string; projectId:string; scopeKey:string; relief?: "routine" | "urgent"; deferredAcknowledgements?: string[] } | undefined {
     const now=input.now ?? new Date().toISOString();
     const excludedAgentIds=[...new Set(input.excludedAgentIds ?? [])];
-    const branchTables=branchInstallationTables(this.sqlite);
-      const installationFence=branchTables==='ready'
-        ? `AND NOT ${branchInstallationHoldSql('a.agent_id',"CASE WHEN a.scope_key LIKE 'conversation:%' THEN substr(a.scope_key,14) END")}`
-        : branchTables==='partial'?'AND 0':'';
+    const runnable = runnableActivationSql(this.sqlite);
     for (;;) {
       const excludedClause=excludedAgentIds.length
         ? `AND a.agent_id NOT IN (${excludedAgentIds.map(()=>'?').join(', ')})` : '';
@@ -221,96 +377,9 @@ export class CoordinationV3SchedulerLeaseAuthority {
           )) foreground, ${routineCallbackSql('a')} routine, (${urgentCoordinationSql}) urgent
         FROM agent_activations a
         WHERE a.state IN ('pending', 'retry_pending')
-          AND NOT (a.kind='coordination_request' AND json_type(a.payload_json,'$.resultRepair') IS NOT NULL)
-          AND NOT ${chatArchiveActivationSql('a')}
-          AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
-          AND ${assistantTaskWakeEligible('a')}
-          AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
-          AND ${heldSteeringRecovery}
-          AND NOT ${settingsTransitionActivationHoldSql('a')}
-          AND ${canonicalRefreshLeaseSql('a')}
-          ${installationFence}
-          AND NOT ${generationExitHoldSql('a.agent_id',"CASE WHEN a.scope_key LIKE 'conversation:%' THEN substr(a.scope_key,14) END")}
-          AND NOT EXISTS(SELECT 1 FROM coordination_destination_admissions d LEFT JOIN agents staged_agent ON staged_agent.id=a.agent_id WHERE d.state!='admitted' AND (d.conversation_id=staged_agent.conversation_id OR a.scope_key='conversation:'||d.conversation_id OR EXISTS(SELECT 1 FROM coordination_destination_members m WHERE m.admission_id=d.id AND m.agent_id=a.agent_id)))
-          AND NOT EXISTS(SELECT 1 FROM coordination_destination_group_chats g JOIN coordination_destination_admissions d ON d.id=g.admission_id LEFT JOIN agents staged_agent ON staged_agent.id=a.agent_id WHERE d.state!='admitted' AND (g.conversation_id=staged_agent.conversation_id OR a.scope_key='conversation:'||g.conversation_id))
-          AND NOT EXISTS(SELECT 1 FROM coordination_destination_retirements d LEFT JOIN agents staged_agent ON staged_agent.id=a.agent_id WHERE d.conversation_id=staged_agent.conversation_id OR a.scope_key='conversation:'||d.conversation_id OR EXISTS(SELECT 1 FROM json_each(d.receipt_json,'$.resources') retired_resource WHERE json_extract(retired_resource.value,'$.destination.conversationId')=staged_agent.conversation_id OR a.scope_key='conversation:'||json_extract(retired_resource.value,'$.destination.conversationId')) OR EXISTS(SELECT 1 FROM json_each(d.members_json) m WHERE json_extract(m.value,'$.agent_id')=a.agent_id))
-          AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery WHERE recovery.agent_id=a.agent_id AND recovery.state='unsupported_fenced')
-          AND NOT EXISTS(SELECT 1 FROM agent_run_pauses pause WHERE pause.agent_id=a.agent_id
-            AND pause.state IN ('paused','resume_requested') AND NOT (pause.state='resume_requested'
-              AND pause.recovery_activation_id=a.id))
-          AND a.available_at <= ?
-          -- An earlier Assistant reservation can still be released during asynchronous admission.
-          AND (COALESCE(json_extract(a.payload_json,'$.assistantForegroundInput'),0)=0 OR NOT EXISTS (
-            SELECT 1 FROM agent_activations earlier
-            WHERE earlier.agent_id=a.agent_id AND earlier.scope_key=a.scope_key AND earlier.state='pending'
-              AND earlier.kind='human_message' AND earlier.available_at>?
-              AND json_extract(earlier.payload_json,'$.assistantInterpretation')=1
-              AND json_extract(earlier.payload_json,'$.assistantDisposition') IS NULL
-              AND (earlier.created_at<a.created_at OR (earlier.created_at=a.created_at AND earlier.rowid<a.rowid))
-          ))
-          AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id=a.id AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','branch_schedule_update'))
+          AND a.available_at <= @now
+          ${runnable}
           ${excludedClause}
-          AND (
-            (EXISTS (SELECT 1 FROM agent_pause_recoveries recovery WHERE recovery.activation_id=a.id AND recovery.state='pending'))
-            OR (a.kind = 'context_rollover_handoff' AND EXISTS (
-              SELECT 1 FROM context_rollovers rollover
-              WHERE rollover.agent_id = a.agent_id
-                AND rollover.id = json_extract(a.payload_json, '$.rolloverId')
-                AND rollover.state = 'requested'
-            ))
-            OR (a.kind <> 'context_rollover_handoff' AND NOT EXISTS (
-              SELECT 1 FROM context_rollovers rollover
-              WHERE rollover.agent_id = a.agent_id
-                AND rollover.state IN ('requested','handoff_committed','session_retiring')
-            ))
-          )
-          -- A settings transition must confirm the replacement before any
-          -- queued work can run in it, regardless of activation priority.
-          AND NOT EXISTS (
-            SELECT 1 FROM context_rollovers transition
-            WHERE transition.agent_id = a.agent_id
-              AND transition.state = 'continuation_ready'
-              AND a.id <> transition.continuation_activation_id
-              AND EXISTS (
-                SELECT 1 FROM agent_activations handoff
-                WHERE handoff.kind = 'context_rollover_handoff'
-                  AND json_extract(handoff.payload_json, '$.rolloverId') = transition.id
-                  AND (json_type(handoff.payload_json, '$.settingsTransition') = 'object' OR json_type(handoff.payload_json, '$.workingCopyTransition') = 'object')
-              )
-          )
-          -- The first task using a verified replacement must see that exact
-          -- context before a competing Run can add unverified exposure.
-          AND NOT EXISTS (
-            SELECT 1 FROM context_rollovers r
-            JOIN activation_sources x ON x.source_kind='context_rollover' AND x.source_id=r.id
-            JOIN agent_activations h ON h.id=x.activation_id AND h.kind='context_rollover_handoff'
-            JOIN agent_activations target ON target.id=COALESCE(${settingsQuestionTargetSql},
-              json_extract(h.payload_json,'$.settingsTransition.activationId'))
-            WHERE r.project_id=a.project_id AND r.agent_id=a.agent_id AND r.scope_key=a.scope_key
-              AND r.state='completed' AND r.completion_reason='replacement_verified'
-              AND json_type(h.payload_json,'$.settingsTransition.targetSystemPromptHash')='text'
-              AND target.id<>a.id AND target.state IN ('pending','retry_pending') AND
-                (EXISTS (SELECT 1 FROM activation_sources binding WHERE binding.activation_id=r.continuation_activation_id
-                  AND binding.source_kind='settings_transition_question' AND binding.source_id=target.id)
-                 OR target.available_at<=? AND NOT ${settingsTransitionActivationHoldSql('target')})
-              AND NOT ${chatArchiveActivationSql('target')}
-              AND ${assistantTaskWakeEligible('target')}
-              AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id=target.id
-                AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','branch_schedule_update'))
-              AND NOT EXISTS (SELECT 1 FROM activation_outbox audit WHERE audit.activation_id=target.id
-                AND audit.event_kind='communication_revision' AND audit.processed_at IS NULL)
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM activation_outbox audit
-            WHERE audit.activation_id = a.id
-              AND audit.event_kind = 'communication_revision'
-              AND audit.processed_at IS NULL
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM scheduler_runs r
-            WHERE r.agent_id = a.agent_id
-              AND r.status IN ('leased', 'running')
-          )
           ${relief ? `AND a.agent_id=? AND a.project_id=? AND a.scope_key=?
             AND ((${routineCallbackSql('a')} AND a.available_at<=?) OR (${decisionResponseSql}) OR (${urgentCoordinationSql}))` : ''}
         -- Older durable watches still carry the previous priority of 105.
@@ -319,7 +388,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
           a.created_at, a.rowid
         ${relief ? '' : lookAhead ? 'LIMIT 2 OFFSET 1' : 'LIMIT 1'}
         `);
-        const params = [now, now, ...excludedAgentIds, now];
+        const params = [{ now }, ...excludedAgentIds];
         if (relief) {
           const {candidate,readySince} = relief;
           return statement.iterate(...params,candidate.agent_id,candidate.project_id,candidate.scope_key,readySince) as Iterable<Candidate>;
