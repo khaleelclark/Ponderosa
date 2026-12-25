@@ -15,10 +15,14 @@ import { BrowserProfileAuthority } from "./browser-profile-authority.js";
 import type {AssetStore} from "./assets.js";
 import { BrowserServiceClient } from "./browser-service.js";
 import { recoverBrowserResidue } from "./browser-session-residue.js";
+import { assertManagedBrowserEnabled, type InstallationManagedBrowserPolicy } from "./managed-browser-policy.js";
 
 interface BrowserAuthorityContext {
   dataDir: string;
   browserServiceSocket?: string;
+  managedBrowserPolicy: InstallationManagedBrowserPolicy;
+  verifyManagedBrowserBroker(): Promise<void>;
+  assertRecoveredBeforeOpen(): void;
   driverFactory?: BrowserDriverFactory;
   store: AgentStore;
   assets: Pick<AssetStore, "registerGeneratedArtifact">;
@@ -48,6 +52,8 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
   const {
     dataDir: requestedDataDir,
     browserServiceSocket,
+    managedBrowserPolicy,
+    verifyManagedBrowserBroker,
     driverFactory,
     store,
     assets,
@@ -56,8 +62,12 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
     persistRuntimeEvent,
     logWarn,
     providerProcessAuthority,
-    browserAdmissionAllowed,
   } = context;
+  const enabled = managedBrowserPolicy.mode === "on";
+  const browserAdmissionAllowed = (scope: BrowserScope) => {
+    assertManagedBrowserEnabled(managedBrowserPolicy);
+    return context.browserAdmissionAllowed(scope);
+  };
 
   AgentStore.assertCurrent(store);
   const admission = store.stateAdmission();
@@ -65,12 +75,15 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
   try { admission.assertRoot(requestedDataDir); dataDir = admission.dataDir; }
   finally { admission.close(); }
 
-  const browserFactory = durableBrowserDriverFactory(
+  const browserFactory: BrowserDriverFactory = enabled ? durableBrowserDriverFactory(
     driverFactory ?? chromeBrowserDriverFactory(dataDir),
     (handle, sessionId) => providerProcessAuthority.register(handle, {
       purpose: `browser session ${sessionId}`,
     }),
-  );
+  ) : async () => {
+    assertManagedBrowserEnabled(managedBrowserPolicy);
+    throw new Error("Managed browser driver is unavailable.");
+  };
   const browserProfiles = new BrowserProfileAuthority(dataDir);
 
   const resolveUploadArtifact = async (
@@ -166,7 +179,8 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
     browserAdmissionAllowed,
   );
   const projectBrowserGrants = new Map<string, ProjectBrowserGrant>();
-  const service = !driverFactory && browserServiceSocket ? new BrowserServiceClient(browserServiceSocket) : undefined;
+  const service = enabled && !driverFactory && browserServiceSocket
+    ? new BrowserServiceClient(browserServiceSocket) : undefined;
   // Project browsers remain broker-owned on every platform. macOS and Windows
   // use the ordinary CDP view, but must still survive an application restart.
   const sharedFactory: BrowserDriverFactory = service
@@ -269,6 +283,8 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
     browserAdmissionAllowed,
     Boolean(service),
     operatorRecordingAuthority,
+    context.assertRecoveredBeforeOpen,
+    service ? verifyManagedBrowserBroker : undefined,
   );
 
   function browserScopeForRun(agentId: string, run: Pick<ActiveRun, "runId" | "conversationId">): BrowserScope | undefined {
@@ -442,6 +458,7 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
       return projectBrowserSessions.unresolvedRetainedCustody(browserSessions, generations) === 0;
     },
     restoreSharedBrowsers: async () => {
+      if (!enabled) return;
       // Recovery is an awaited startup obligation. Starting it from each
       // manager constructor allowed it to recreate residue directories after
       // teardown had already removed the data root.

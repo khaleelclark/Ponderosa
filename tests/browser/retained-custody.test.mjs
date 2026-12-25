@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer as createHttpServer } from 'node:http';
 import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
@@ -14,9 +13,8 @@ import { processGroupAlive, terminateProcessGroup } from '../../packages/engines
 import { createServer } from '../../apps/server/dist/app.js';
 import { BrowserLaunchCgroup } from '../../apps/server/dist/browser-launch-cgroup.js';
 import { chromeBrowserDriverFactory } from '../../apps/server/dist/chrome-cdp-driver.js';
-import { CoordinationV3Scheduler } from '../../apps/server/dist/coordination-v3-scheduler.js';
 import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
-import { fixture as schedulerFixture, until } from '../shared/fixture.mjs';
+import { until } from '../shared/fixture.mjs';
 
 const options = { skip: process.platform === 'win32', timeout: 30_000 };
 
@@ -86,6 +84,10 @@ async function fixture(t, beforeClose, contained = true, native = false) {
     async startApp() {
       app = createServer({ dataDir, browserServiceSocket: socket, logger: false, engines: [], allowedBrowseRoots: [root] });
       await app.ready();
+      await until(async () => {
+        const ready = (await app.inject({ method: 'GET', url: '/api/ready' })).json();
+        return ready.managedBrowser?.availability !== 'recovering';
+      }, 'enabled retained browser recovery');
     },
     async api(method, url, status = 200, payload) {
       const result = await app.inject({ method, url, ...(payload === undefined ? {} : { payload }) });
@@ -129,7 +131,7 @@ test('same supervisor adopts the browser, and a later witnessed shutdown retires
   assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
 });
 
-test('receipt drift during observed supervisor close remains held across restart and blocks both resume and reconnect', options, async t => {
+test('receipt drift during observed supervisor close remains held across restart and blocks browser reconnect', options, async t => {
   let enterClose, releaseClose;
   const closing = new Promise(resolve => { enterClose = resolve; });
   const released = new Promise(resolve => { releaseClose = resolve; });
@@ -159,14 +161,14 @@ test('receipt drift during observed supervisor close remains held across restart
   await f.startApp();
   const ready = await f.api('GET', '/api/ready', 503);
   assert.equal(ready.acceptingDurableIntake, true);
-  assert.equal(ready.leasingRuns, false);
+  assert.equal(ready.leasingRuns, true);
   assert.equal(ready.deploymentDrain.readyForRestart, false);
   assert.equal(ready.deploymentDrain.retainedBrowserCustody, 1);
   assert.equal(ready.checks.retainedBrowserCustody.ok, false);
   assert.ok(ready.deploymentDrain.blockers.some(item => item.kind === 'browser_custody'));
   assert.ok(!JSON.stringify(ready).includes(opened.id), 'public readiness contains no session identity');
   assert.equal((await f.api('GET', '/api/diagnostics/ready', 503)).checks.retainedBrowserCustody.ok, false);
-  assert.equal((await f.api('POST', '/api/deployment/resume', 409)).code, 'browser_recovery_required');
+  assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
   assert.equal((await f.api('POST', `${f.browser}/reconnect`, 409)).code, 'browser_recovery_required');
   assert.equal((await f.api('DELETE', f.browser, 409)).code, 'browser_recovery_required');
   assert.deepEqual(await readFile(checkpoint), changed);
@@ -187,9 +189,9 @@ test('unbound legacy custody survives a fresh supervisor and remains blocked', o
   await f.startApp();
   const ready = await f.api('GET', '/api/ready', 503);
   assert.equal(ready.acceptingDurableIntake, true);
-  assert.equal(ready.leasingRuns, false);
+  assert.equal(ready.leasingRuns, true);
   assert.equal(ready.deploymentDrain.retainedBrowserCustody, 1);
-  await f.api('POST', '/api/deployment/resume', 409);
+  assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
   assert.equal((await f.api('GET', `/api/conversations/${f.chat.id}`)).conversation.title, f.chat.title);
   await f.api('PATCH', `/api/conversations/${f.chat.id}`, 200, { title: 'Durable intake during custody hold', defaultEngine: null });
   await f.stopApp();
@@ -198,7 +200,7 @@ test('unbound legacy custody survives a fresh supervisor and remains blocked', o
   assert.equal((await f.api('GET', f.browser)).status, 'failed');
   assert.equal((await f.api('GET', `/api/conversations/${f.chat.id}`)).conversation.title, 'Durable intake during custody hold');
   assert.equal((await f.api('GET', '/api/ready', 503)).deploymentDrain.retainedBrowserCustody, 1);
-  await f.api('POST', '/api/deployment/resume', 409);
+  assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
   assert.equal(await readFile(checkpoint, 'utf8'), record);
   assert.equal(f.launchCount(), 0);
 });
@@ -222,7 +224,7 @@ test('an equal session ID in the broker cannot adopt or rewrite unbound legacy b
   await unbound.suspend();
   await f.startApp();
   assert.equal((await f.api('GET', f.browser)).status, 'failed');
-  assert.equal((await f.api('POST', '/api/deployment/resume', 409)).code, 'browser_recovery_required');
+  assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
   assert.equal(await readFile(checkpoint, 'utf8'), body);
   assert.equal(f.launchCount(), 1);
 });
@@ -266,7 +268,7 @@ test('reconnect rotates the launch, and earlier or changed-scope termination evi
   const oldWitness = await readFile(firstProof, 'utf8');
   await writeFile(secondProof, oldWitness);
   await f.startApp();
-  await f.api('POST', '/api/deployment/resume', 409);
+  assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
   assert.equal(await readFile(checkpoint, 'utf8'), retained);
   await assert.rejects(f.stopApp(), /shutdown did not complete/);
 
@@ -277,7 +279,7 @@ test('reconnect rotates the launch, and earlier or changed-scope termination evi
   assert.equal(f.launchCount(), 2);
 });
 
-test('pending and failed witness closes block resume until an exact retry settles custody', options, async t => {
+test('pending and failed witness closes block safe restart until an exact retry settles custody', options, async t => {
   let enterClose, releaseClose;
   const closing = new Promise(resolve => { enterClose = resolve; });
   const released = new Promise(resolve => { releaseClose = resolve; });
@@ -287,24 +289,25 @@ test('pending and failed witness closes block resume until an exact retry settle
   const opened = await f.api('POST', f.browser, 200, {});
   const checkpoint = path.join(f.custodyDir, `${opened.id}.json`);
   await writeFile(f.proofDir, 'Fixture prevents proof-directory creation.');
-  const expectResumeHeld = async () => {
+  const expectCustodyHeld = async () => {
     const ready = await f.api('GET', '/api/ready', 503);
     assert.equal(ready.deploymentDrain.retainedBrowserCustody, 1);
-    assert.equal((await f.api('POST', '/api/deployment/resume', 409)).code, 'browser_recovery_required');
-    assert.equal((await f.api('GET', '/api/ready', 503)).leasingRuns, false);
+    assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
+    assert.equal((await f.api('POST', '/api/deployment/drain')).readyForRestart, false);
+    assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
   };
   let before;
   try {
     const close = f.api('DELETE', f.browser, 500);
     try {
       await closing;
-      await expectResumeHeld();
+      await expectCustodyHeld();
     } finally {
       releaseClose();
       await close;
     }
     assert.equal(f.alive(), false);
-    await expectResumeHeld();
+    await expectCustodyHeld();
     before = await readFile(checkpoint, 'utf8');
   } finally {
     await rm(f.proofDir);
@@ -317,182 +320,23 @@ test('pending and failed witness closes block resume until an exact retry settle
   assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
 });
 
-test('resume requires a fresh broker check even with a recently live retained driver', options, async t => {
+test('a displaced broker refuses an actual browser operation without pausing ordinary admission', options, async t => {
   const f = await fixture(t);
   await f.startBroker();
   await f.startApp();
   await f.api('POST', f.browser, 200, {});
-  await f.api('POST', '/api/deployment/drain');
   const hiddenSocket = `${f.socket}.held`;
   await rename(f.socket, hiddenSocket);
   try {
-    await f.api('POST', '/api/deployment/resume', 409);
-    const ready = await f.api('GET', '/api/ready', 503);
+    await f.api('POST', `${f.browser}/reconnect`, 503, {});
+    const ready = await f.api('GET', '/api/ready', 503); // No provider in this fixture.
     assert.equal(ready.acceptingDurableIntake, true);
-    assert.equal(ready.leasingRuns, false);
-    assert.equal(ready.deploymentDrain.retainedBrowserCustody, 0);
-    assert.ok(ready.deploymentDrain.blockers.some(item => item.kind === 'browser_broker'));
+    assert.equal(ready.leasingRuns, true);
     assert.equal(f.alive(), true);
+    assert.equal(f.launchCount(), 1);
   } finally {
     await rename(hiddenSocket, f.socket);
   }
-});
-
-test('broker loss pauses admission and recovery starts queued work once', options, async t => {
-  const root = await mkdtemp(path.join(tmpdir(), 'pbr-scheduler-'));
-  const socket = path.join(root, 'browser.sock');
-  const hiddenSocket = `${socket}.held`;
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const broker = await startBrowserService(socket, root, async () => assert.fail('Scheduler fixture should never open a browser'));
-  let store;
-  let f;
-  try {
-    f = await schedulerFixture({ browserServiceSocket: socket, storeFactory: dir => (store = new AgentStore(dir)) });
-    const chat = await f.createChat('Broker outage admission');
-    const agent = await f.createIdleAgent(chat, 'Controlled scheduler worker');
-    const runs = () => store.sqlite.prepare('SELECT id, status FROM scheduler_runs WHERE agent_id = ?').all(agent.id);
-    const injections = () => store.sqlite.prepare(`
-      SELECT injection.id, injection.state FROM scheduler_prompt_injections injection
-      JOIN scheduler_runs run ON run.id = injection.run_id WHERE run.agent_id = ?
-    `).all(agent.id);
-    const paused = async () => !(await f.api('GET', '/api/launcher/status').then(f.ok)).leasingRuns;
-    const assertUndelivered = () => {
-      assert.deepEqual(runs(), []);
-      assert.deepEqual(injections(), []);
-      assert.equal(f.turns.length, 0);
-    };
-
-    assert.equal((await f.api('POST', '/api/deployment/resume').then(f.ok)).leasingRuns, true);
-    await rename(socket, hiddenSocket);
-    try {
-      await f.send(agent.id, 'Complete this queued synthetic activation exactly once.');
-      assert.ok(store.sqlite.prepare('SELECT 1 FROM agent_activations WHERE agent_id = ?').get(agent.id));
-      await until(paused, 'broker outage to pause leasing', 4_000);
-      assert.equal((await f.api('GET', '/api/ready')).status, 503);
-      assertUndelivered();
-    } finally {
-      await rename(hiddenSocket, socket);
-    }
-    const detail = await f.settled(agent.id);
-    assert.deepEqual(runs().map(run => run.status), ['completed']);
-    assert.deepEqual(injections().map(injection => injection.state), ['acknowledged']);
-    assert.equal(f.turns.length, 1);
-    assert.equal(detail.messages.filter(message => message.role === 'assistant' && message.text === 'Explicit fixture reply').length, 1);
-  } finally {
-    try { await f?.dispose(); }
-    finally { await broker.close(); }
-  }
-});
-
-for (const [code, manual] of [['timeout', false], ['timeout', true], ['lease_rejected', false], ['unknown', false], ['unresolved_custody', true]]) {
-  test(`a broker ${code} holds until custody is known${manual ? ' and the operator resumes' : ''}`, options, async () => {
-    const root = await mkdtemp(path.join(tmpdir(), 'pbr-timeout-'));
-    const socket = path.join(root, 'browser.sock');
-    let failNextLease = false, custodyFailed = false, custodyFailures = 0;
-    let permitCustody;
-    const custodyGate = new Promise(resolve => { permitCustody = resolve; });
-    const broker = createHttpServer(async (req, res) => {
-      let body = '';
-      for await (const part of req) body += part;
-      const message = JSON.parse(body);
-      if (message.operation === 'verify_application_lease' && failNextLease) {
-        failNextLease = false;
-        if (code === 'timeout') return;
-        res.end(JSON.stringify({ error: code === 'lease_rejected' ? 'Browser application lease expired.' : 'Synthetic verification error' }));
-        return;
-      }
-      if (message.operation === 'check_custody') await custodyGate;
-      const result = message.operation === 'negotiate_owner' ? { ownerProtocol: message.ownerProtocol }
-        : message.operation === 'claim' ? { ownerProtocol: message.ownerProtocol, lease: 'synthetic-lease', sessions: [] }
-        : message.operation === 'check_custody' ? [] : true;
-      if (message.operation === 'check_custody' && custodyFailed) custodyFailures++;
-      res.end(JSON.stringify(message.operation === 'check_custody' && custodyFailed
-        ? { error: 'Browser service has unresolved custody.' } : { result }));
-    });
-    broker.listen(socket);
-    await once(broker, 'listening');
-    let f;
-    try {
-      f = await schedulerFixture({ browserServiceSocket: socket });
-      const chat = await f.createChat('Timeout recovery');
-      const agent = await f.createIdleAgent(chat, 'Queued worker');
-      custodyFailed = true;
-      const custodyFirst = code === 'unresolved_custody';
-      if (custodyFirst) {
-        await f.api('POST', '/api/deployment/drain').then(f.ok);
-        permitCustody();
-        assert.equal((await f.api('POST', '/api/deployment/resume')).status, 409);
-      } else {
-        failNextLease = true;
-      }
-      const first = await until(async () => {
-        const { body } = await f.api('GET', '/api/ready');
-        const hold = body.deploymentDrain.browserBrokerHold;
-        return hold?.code === code && hold;
-      }, 'first broker failure recorded');
-      assert.equal(first.phase, custodyFirst ? 'custody' : 'lease');
-      assert.ok(Date.parse(first.failedAt));
-      permitCustody();
-      await f.send(agent.id, 'Only one synthetic turn');
-      if (custodyFirst) {
-        failNextLease = true;
-        assert.equal((await f.api('POST', '/api/deployment/resume')).status, 409);
-      }
-      const held = await until(async () => {
-        const { body } = await f.api('GET', '/api/ready');
-        return custodyFailures >= (custodyFirst ? 1 : 2) && body;
-      }, 'recovery held by custody');
-      assert.deepEqual(held.deploymentDrain.browserBrokerHold, first);
-      assert.equal(held.deploymentDrain.retainedBrowserCustody, 0);
-      assert.equal(held.leasingRuns, false);
-      assert.equal(f.turns.length, 0);
-      if (manual && !custodyFirst) await f.api('POST', '/api/deployment/drain').then(f.ok);
-      custodyFailed = false;
-      if (custodyFirst) await f.api('POST', '/api/deployment/resume').then(f.ok);
-      const recovered = await until(async () => {
-        const { body } = await f.api('GET', '/api/ready');
-        const hold = body.deploymentDrain.browserBrokerHold;
-        return hold?.recoveredAt && hold;
-      }, 'custody recovered');
-      const { recoveredAt, ...cause } = recovered;
-      assert.deepEqual(cause, first);
-      assert.ok(Date.parse(recoveredAt) >= Date.parse(first.failedAt));
-      if (manual && !custodyFirst) {
-        const { body } = await f.api('GET', '/api/ready');
-        assert.equal(body.leasingRuns, false);
-        assert.equal(body.deploymentDrain.state, 'draining');
-        assert.equal(f.turns.length, 0);
-        await f.api('POST', '/api/deployment/resume').then(f.ok);
-      }
-      await f.settled(agent.id);
-      assert.equal(f.turns.length, 1);
-    } finally {
-      permitCustody();
-      try { await f?.dispose(); } finally {
-        broker.closeAllConnections();
-        await new Promise(resolve => broker.close(resolve));
-        await rm(root, { recursive: true, force: true });
-      }
-    }
-  });
-}
-
-test('broker failure during candidate preflight cannot reach the Run lease transaction', async t => {
-  let brokerAlive = true;
-  const scheduler = new CoordinationV3Scheduler({
-    expireDue: () => {},
-    recoverExpiredRuns: () => {},
-    claimOutbox: () => [],
-    activeRunCount: () => 0,
-    leaseNextRun: () => assert.fail('an unavailable broker reached the lease transaction'),
-  }, async () => assert.fail('an unavailable broker reached provider dispatch'), {
-    workerId: 'inert-worker',
-    checkAdmission: async () => brokerAlive,
-    prepareRunAdmission: async () => { brokerAlive = false; return 'queued-activation'; },
-  });
-  t.after(() => scheduler.requestStop());
-  assert.equal(await scheduler.drainOnce(), 0);
-  assert.equal(scheduler.isLeasingRuns(), false);
 });
 
 const delegated = process.platform === 'linux' && process.env.PONDEROSA_TEST_BROWSER_CGROUP === '1';
@@ -555,9 +399,9 @@ test('restart holds the exact receipt when witness persistence failed', options,
     await f.startApp();
     const ready = await f.api('GET', '/api/ready', 503);
     assert.equal(ready.acceptingDurableIntake, true);
-    assert.equal(ready.leasingRuns, false);
+    assert.equal(ready.leasingRuns, true);
     assert.equal(ready.deploymentDrain.retainedBrowserCustody, 1);
-    await f.api('POST', '/api/deployment/resume', 409);
+    assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
     assert.deepEqual(await readFile(checkpoint), before);
     assert.equal(f.launchCount(), 1);
   } finally {
@@ -574,13 +418,13 @@ test('observed process-group exit without containment proof preserves custody ac
   const before = await readFile(checkpoint);
   await f.api('DELETE', f.browser, 500);
   assert.equal(f.alive(), false);
-  await f.api('POST', '/api/deployment/resume', 409);
+  assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
   await assert.rejects(f.stopApp(), /shutdown did not complete/);
   await f.stopBroker();
   await assert.rejects(readdir(f.proofDir), { code: 'ENOENT' });
   await f.startBroker();
   await f.startApp();
-  await f.api('POST', '/api/deployment/resume', 409);
+  assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
   assert.deepEqual(await readFile(checkpoint), before);
   assert.equal(f.launchCount(), 1);
 });
@@ -605,7 +449,7 @@ test('receipt retirement requires exclusive supported writer custody', options, 
   try {
     await f.startBroker();
     await f.startApp();
-    await f.api('POST', '/api/deployment/resume', 409);
+    assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
     assert.deepEqual(await readFile(checkpoint), before);
     await assert.rejects(f.stopApp(), /shutdown did not complete/);
   } finally {

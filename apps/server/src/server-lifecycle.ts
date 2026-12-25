@@ -204,7 +204,7 @@ export function recoverFailedAgentCreations(input: {
 }
 
 type ServerLifecycleContext =
-  { drainEngineDiagnostics(): Promise<void> } &
+  { drainEngineDiagnostics(): Promise<void>; awaitBrowserStartupRecovery(): Promise<void> | undefined } &
   Pick<ArtifactAuthority, "projectCommunicationArtifact" | "requestArtifactAccess"> &
   Pick<EngineControlPlane,
     "drainEngineCapabilityDiscoveries" | "drainEngineModelCatalogDiscoveries" |
@@ -1271,6 +1271,7 @@ export function registerServerLifecycle(
         app.log.info({ scope: "run" }, "Ponderosa shutdown browser cleanup completed");
       }),
       Promise.resolve().then(async () => {
+        await boundedBackgroundShutdown("managed browser startup recovery", context.awaitBrowserStartupRecovery);
         app.log.info({ scope: "project" }, "Ponderosa shutdown browser cleanup started");
         await projectBrowserSessions.closeAll("server_shutdown");
         app.log.info({ scope: "project" }, "Ponderosa shutdown browser cleanup completed");

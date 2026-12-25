@@ -109,7 +109,6 @@ export class CoordinationV3Scheduler {
   private stopped = false;
   private started = false;
   private leasingPaused = false;
-  private admissionHeld = false;
   private maintenanceDrains = 0;
   private passFailures = 0;
   private nextFailureLogAt = 0;
@@ -176,7 +175,6 @@ export class CoordinationV3Scheduler {
       /** Null indicates maintenance found no candidate, even before provider exclusions. */
       blockedAgentIds?: () => readonly string[] | null | Promise<readonly string[] | null>;
       /** Fresh supervision check before new Run, steering or workflow admission. */
-      checkAdmission?: () => Promise<boolean>;
       /** Preflight exactly the candidate that the subsequent claim may lease. */
       prepareRunAdmission?: (excludedAgentIds:readonly string[]) => Promise<string|null>;
       revalidateRunAdmission?: (activationId:string) => boolean;
@@ -204,7 +202,7 @@ export class CoordinationV3Scheduler {
   }
 
   isLeasingRuns(): boolean {
-    return (!this.options.holdUntilStart || this.started) && !this.stopped && !this.leasingPaused && !this.admissionHeld;
+    return (!this.options.holdUntilStart || this.started) && !this.stopped && !this.leasingPaused;
   }
 
   /** Apply the operator's workspace-wide admission budget without disturbing
@@ -233,9 +231,8 @@ export class CoordinationV3Scheduler {
     if (this.draining || this.dispatchJobs.size) await new Promise<void>((resolve) => this.stopWaiters.add(resolve));
   }
 
-  resumeLeasing(browserLeaseVerified = false): void {
+  resumeLeasing(): void {
     if (this.stopped) throw new Error("scheduler has been stopped");
-    if (browserLeaseVerified) this.admissionHeld = false;
     this.leasingPaused = false;
     this.schedule(0);
   }
@@ -318,7 +315,6 @@ export class CoordinationV3Scheduler {
           if (typeof agentId === "string") this.options.onMessageDeliveryChanged?.(agentId);
         }
       }
-      if (this.options.checkAdmission) await this.checkAdmission();
       if (this.isLeasingRuns() && this.options.reconcileContextRecoveries && !this.contextRecoveryJob) {
         const job=this.trackDispatch(async()=>{
           try { await this.options.reconcileContextRecoveries!(); }
@@ -358,7 +354,6 @@ export class CoordinationV3Scheduler {
         if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
         const expectedActivationId = this.options.prepareRunAdmission
           ? await this.options.prepareRunAdmission(excludedAgentIds ?? []) : undefined;
-        if (expectedActivationId !== null && this.options.checkAdmission) await this.checkAdmission();
         if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
         if (expectedActivationId === null && this.options.maintainRunAdmission) break;
         if (expectedActivationId && this.options.revalidateRunAdmission?.(expectedActivationId) === false) break;
@@ -395,14 +390,6 @@ export class CoordinationV3Scheduler {
     // Callers may await this pass's work, but the admission lock is already free.
     await Promise.all(jobs);
     return dispatched;
-  }
-
-  private async checkAdmission(): Promise<void> {
-    if (!this.options.checkAdmission || this.stopped || (this.options.holdUntilStart && !this.started) ||
-        (this.leasingPaused && !this.admissionHeld)) return;
-    // Updating the automatic hold cannot release a manual pause, including one
-    // set while this probe is in flight.
-    this.admissionHeld = !await this.options.checkAdmission();
   }
 
   private trackDispatch(work: () => Promise<void>): Promise<void> {

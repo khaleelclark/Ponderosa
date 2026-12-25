@@ -320,6 +320,8 @@ export class BrowserSessionManager {
     private readonly admissionAllowed: (scope: BrowserScope) => boolean = () => true,
     private readonly retainShared = false,
     private readonly operatorRecordingAuthority?: BrowserOperatorRecordingAuthority,
+    private readonly assertRecoveredBeforeOpen?: () => void,
+    private readonly verifyManagedOpen?: () => Promise<void>,
   ) {
     this.retainedBrowsers = launchAuthority?.retainedBrowsers ?? new BrowserRetainedInventory(dataDir);
   }
@@ -877,6 +879,7 @@ export class BrowserSessionManager {
 
   open(scope: BrowserScope, url?: string, initialOwner: BrowserControlOwner = "agent", localFactory?: BrowserDriverFactory, nativeManual = false, connectOnOpen = false, runtimeForm?: RuntimeFormBrowserInput & { authority: NonNullable<ManagedSession["runtimeForm"]> }): Promise<BrowserSessionDto> {
     this.assertAdmission(scope);
+    this.assertRecoveredBeforeOpen?.();
     if (connectOnOpen && !nativeManual) throw new BrowserSessionError("An initial Chrome connection requires an owned native browser.", 409);
     if (nativeManual && (localFactory || initialOwner !== "operator")) throw new BrowserSessionError("Manual hosted sessions must be opened by the operator.", 409);
     const initialUrl = nativeManual && url ? validateBrowserUrl(url) : undefined;
@@ -929,6 +932,7 @@ export class BrowserSessionManager {
     opening = (async () => {
       let createdDriver: BrowserDriver | undefined;
       try {
+        if (!localFactory && this.verifyManagedOpen) await this.verifyManagedOpen();
         if (existing) {
           await existing.queue.catch(() => undefined);
           // existing.opening now names this replacement, not the old factory.
@@ -952,6 +956,9 @@ export class BrowserSessionManager {
           this.retainedBrowsers.finishCleanup(retained, existing.observedTermination === true);
         } else {
           await recoverBrowserResidue(this.dataDir);
+          if (this.sessions.has(scope.agentId)) {
+            throw new BrowserSessionError("Another browser opening already owns this scope.", 409, "browser_recovery_required");
+          }
         }
         // No await may separate this deletion fence from installing the session.
         // A deletion beginning afterward will observe the installed opening in
@@ -1032,6 +1039,7 @@ export class BrowserSessionManager {
   }
 
   async reconnect(scope: BrowserScope): Promise<BrowserSessionDto> {
+    this.assertRecoveredBeforeOpen?.();
     if (this.owned(scope).dto.manualControl) throw new BrowserSessionError("Use Resume agent control to keep this manual browser and its open tabs. Close it explicitly before starting a replacement.", 409);
     this.assertAdmission(scope);
     const session = this.owned(scope);
@@ -1040,6 +1048,14 @@ export class BrowserSessionManager {
     }
     if (session.dto.location === "local") throw new BrowserSessionError("Disconnect and reconnect the tab from the local browser extension.", 409);
     if (session.dto.status === "opening" && session.opening) return session.opening;
+    if (this.verifyManagedOpen) {
+      const epoch = session.lifecycleEpoch;
+      await this.verifyManagedOpen();
+      this.assertAdmission(scope);
+      if (this.owned(scope) !== session || session.lifecycleEpoch !== epoch) {
+        throw new BrowserSessionError("Browser session changed during reconnect verification.", 409, "browser_recovery_required");
+      }
+    }
     const retained = this.retainedBrowsers.beginCleanup(session.dto);
     if (retained && !this.retainedHandles(session).length && !session.observedTermination) {
       throw new BrowserSessionError("Retained browser reconnect has no confirmed termination authority.", 409, "browser_recovery_required");

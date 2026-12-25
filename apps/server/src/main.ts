@@ -8,6 +8,7 @@ import { loadConfig } from "@ponderosa/core/config";
 import { defaultEngineRegistrations } from "@ponderosa/engines";
 import { processBirthMarker } from "@ponderosa/engines";
 import { createServer } from "./app.js";
+import { readInstallationManagedBrowserPolicy } from "./managed-browser-policy.js";
 import { LauncherRecordAuthority, validateLauncherRecord } from "./launcher-record-authority.js";
 import { installProcessShutdownHandlers } from "./shutdown.js";
 import { assertProductionBuildIdentity } from "./build-identity.js";
@@ -15,6 +16,7 @@ import { installLauncherRunningLogs } from "./launcher-running-logs.js";
 
 // Installed launcher output is capped per write throughout the daemon's life.
 // Source/systemd launches without a launcher root retain their normal streams.
+const managedBrowserPolicy = readInstallationManagedBrowserPolicy();
 const config = loadConfig();
 const localMemory = loadLocalMemoryConfiguration(process.env.PONDEROSA_LOCAL_MEMORY_CONFIG);
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -112,7 +114,8 @@ try { app = createServer({
   ...(localMemory ? {localMemory} : {}),
   reportedDataDir: process.env.PONDEROSA_REPORTED_DATA_DIR ?? config.dataDir,
   store,
-  browserServiceSocket: process.env.PONDEROSA_BROWSER_SERVICE_SOCKET,
+  managedBrowserPolicy,
+  ...(managedBrowserPolicy.mode === "on" ? { browserServiceSocket: process.env.PONDEROSA_BROWSER_SERVICE_SOCKET } : {}),
   startDrained: process.env.PONDEROSA_START_DRAINED === "1",
   startupMode: shutdownRecovery ? "shutdown_recovery" : "serve",
   launcherDataDir: process.env.PONDEROSA_LAUNCHER_DATA_DIR,

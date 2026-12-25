@@ -46,7 +46,7 @@ interface ServerControlRoutesContext {
   coordinationV3Scheduler: CoordinationV3Scheduler;
   isClosed(): boolean;
   setDeploymentDraining(value: boolean): void;
-  verifyBrowserBrokerForResume(): Promise<boolean>;
+  managedBrowserStatus(): NonNullable<ReadinessDto["managedBrowser"]>;
   deploymentDrainSnapshot(): ReadinessDto["deploymentDrain"];
   drainDeploymentIdleAuthorities(): void;
   runtimeStatus(
@@ -136,7 +136,7 @@ export function registerServerControlRoutes(
     isClosed,
     setDeploymentDraining,
     deploymentDrainSnapshot,
-    verifyBrowserBrokerForResume,
+    managedBrowserStatus,
     drainDeploymentIdleAuthorities,
     runtimeStatus,
     serverMetrics,
@@ -280,12 +280,10 @@ app.post<{ Body: { generation?: unknown; requestedAt?: unknown } }>(
   ),
 );
 
-let deploymentTransition = 0;
 let deploymentDrainPending = false;
 app.post("/api/deployment/drain", async (_request, reply) => {
   if (isClosed()) return reply.code(409).send({ error: "daemon is shutting down" });
   if (deploymentDrainPending) return reply.code(409).send({ error: "deployment drain is in progress" });
-  deploymentTransition++;
   deploymentDrainPending = true;
   setDeploymentDraining(true);
   try {
@@ -309,22 +307,8 @@ app.post("/api/deployment/resume", async (_request, reply) => {
     return reply.code(409).send({ error: artifactFilesystemError() });
   }
   if (deploymentDrainPending) return reply.code(409).send({ error: "deployment drain is in progress" });
-  const transition = ++deploymentTransition;
-  const brokerVerified = await verifyBrowserBrokerForResume();
-  if (isClosed()) return reply.code(409).send({ error: "daemon is shutting down" });
-  if (transition !== deploymentTransition) return reply.code(409).send({ error: "deployment state changed during browser custody verification" });
-  const retainedBrowserCustody = deploymentDrainSnapshot().retainedBrowserCustody;
-  if (!brokerVerified || retainedBrowserCustody) {
-    setDeploymentDraining(true);
-    await coordinationV3Scheduler.pauseLeasing();
-    return reply.code(409).send({
-      code: "browser_recovery_required",
-      error: deploymentDrainSnapshot().browserBrokerHold?.reason ?? "Retained browser custody is unresolved.",
-      retainedBrowserCustody,
-    });
-  }
   setDeploymentDraining(false);
-  coordinationV3Scheduler.resumeLeasing(true);
+  coordinationV3Scheduler.resumeLeasing();
   return {
     acceptingDurableIntake: true,
     leasingRuns: true,
@@ -484,7 +468,7 @@ app.get("/api/ready", async (_request, reply): Promise<ReadinessDto> => {
     detail: `${deploymentDrain.retainedBrowserCustody} retained browser checkpoint(s) unresolved`,
   };
   const leasingRuns = coordinationV3Scheduler.isLeasingRuns();
-  const canAcceptWork = acceptingDurableIntake && leasingRuns && runtimes.ok && retainedBrowserCustody.ok;
+  const canAcceptWork = acceptingDurableIntake && leasingRuns && runtimes.ok;
   const body: ReadinessDto = {
     status: canAcceptWork ? "ready" : "not_ready",
     service: "ponderosa",
@@ -492,6 +476,7 @@ app.get("/api/ready", async (_request, reply): Promise<ReadinessDto> => {
     revision: opts.buildRevision?.trim() || "development",
     canAcceptWork,
     networkSecurity,
+    managedBrowser: managedBrowserStatus(),
     acceptingDurableIntake,
     leasingRuns,
     deploymentDrain: (() => {
@@ -625,7 +610,7 @@ app.get("/api/diagnostics/ready", async (_request, reply): Promise<ReadinessDto>
     detail: `${deploymentDrain.retainedBrowserCustody} retained browser checkpoint(s) unresolved`,
   };
   const leasingRuns = coordinationV3Scheduler.isLeasingRuns();
-  const canAcceptWork = acceptingDurableIntake && leasingRuns && runtimes.ok && retainedBrowserCustody.ok;
+  const canAcceptWork = acceptingDurableIntake && leasingRuns && runtimes.ok;
   const body: ReadinessDto = {
     status: canAcceptWork ? "ready" : "not_ready",
     service: "ponderosa",
@@ -633,6 +618,7 @@ app.get("/api/diagnostics/ready", async (_request, reply): Promise<ReadinessDto>
     revision: opts.buildRevision?.trim() || "development",
     canAcceptWork,
     networkSecurity,
+    managedBrowser: managedBrowserStatus(),
     acceptingDurableIntake,
     leasingRuns,
     deploymentDrain,

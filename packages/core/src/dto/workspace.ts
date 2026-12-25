@@ -1211,6 +1211,12 @@ export interface ReadinessDto {
   /** Exact deployed source revision captured when this daemon started. */
   revision: string;
   canAcceptWork: boolean;
+  /** Optional browser diagnostics are independent of ordinary work readiness. */
+  managedBrowser?: {
+    mode: "on" | "off";
+    source: "default" | "environment";
+    availability: "disabled" | "configured" | "recovering" | "unavailable";
+  };
   networkSecurity: NetworkSecurityPostureDto;
   /** Durable API intake remains available while deployment draining pauses
    * provider leasing. */

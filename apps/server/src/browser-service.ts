@@ -399,7 +399,7 @@ export class BrowserServiceClient {
     return new Promise((resolve, reject) => {
       // Admission must reach the current named socket, even if a displaced
       // supervisor's HTTP connection is still in the keep-alive pool.
-      const fresh = body.operation === "verify_application_lease" || body.operation === "check_custody";
+      const fresh = ["verify_application_lease", "check_custody", "open", "adopt", "call", "promote_owner"].includes(String(body.operation));
       const req = httpRequest({ socketPath: this.socketPath, method: "POST", path: "/rpc",
         agent: fresh ? false : undefined, headers: { "content-type": "application/json" } }, res => {
         let size = 0; const chunks: Buffer[] = [];

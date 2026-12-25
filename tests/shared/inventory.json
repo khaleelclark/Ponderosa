@@ -357,6 +357,13 @@
       "requirements": "Node24, built server, Unix socket, owned inert process group"
     },
     {
+      "path": "tests/browser/install-managed-browser-policy.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, Unix socket, disposable store and inert providers"
+    },
+    {
       "oldPath": "apps/server/test/browser-control.test.mjs",
       "path": "tests/browser/browser-control.test.mjs",
       "feature": "browser",

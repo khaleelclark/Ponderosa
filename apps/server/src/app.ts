@@ -59,6 +59,7 @@ import {
 } from "./app-contracts.js";
 import { ASSET_LIMITS, AssetStore } from "./assets.js";
 import { createBrowserAuthority } from "./browser-authority.js";
+import { readInstallationManagedBrowserPolicy } from "./managed-browser-policy.js";
 import { ComputerUseSessions } from "./computer-use/session.js";
 import { linuxComputerUseAvailable, startLinuxComputerUse } from "./computer-use/linux-driver.js";
 import { macDesktopAvailable } from "./computer-use/mac-desktop-driver.js";
@@ -152,6 +153,7 @@ export {
 export type { CreateServerOptions, EngineRegistration, PonderosaServer } from "./app-contracts.js";
 
 export function createServer(opts: CreateServerOptions): PonderosaServer {
+  const managedBrowserPolicy = Object.freeze({ ...(opts.managedBrowserPolicy ?? readInstallationManagedBrowserPolicy()) });
   // Provider processes and their opaque sessions do not survive a daemon
   // restart, so no runtime-only attachment path can remain authoritative.
   const store = opts.store ?? new AgentStore(opts.dataDir);
@@ -162,7 +164,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   try {
     admission.assertRoot(opts.dataDir);
     if (opts.launcherRecords) LauncherRecordAuthority.assertCurrent(opts.launcherRecords, admission);
-    opts = { ...opts, reportedDataDir: opts.reportedDataDir ?? opts.dataDir, dataDir: admission.dataDir };
+    opts = { ...opts, managedBrowserPolicy, reportedDataDir: opts.reportedDataDir ?? opts.dataDir, dataDir: admission.dataDir };
   } finally { admission.close(); }
   configureBranchAdmissionHold(store.sqlite, process.env.PONDEROSA_BRANCH_ADMISSION_HOLD);
   cleanupAllRuntimeAttachments(opts.dataDir);
@@ -604,6 +606,13 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     assets,
     dataDir: opts.dataDir,
     browserServiceSocket: opts.browserServiceSocket,
+    managedBrowserPolicy,
+    verifyManagedBrowserBroker,
+    assertRecoveredBeforeOpen: () => {
+      if (browserRecovery || browserRecoveryFailed) {
+        throw new BrowserSessionError("Managed browser startup recovery is pending or incomplete.", 503, "browser_recovery_required");
+      }
+    },
     store,
     activeRuns,
     publish: (agentId, stored) => publish(agentId, stored),
@@ -639,6 +648,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     const scope = decision.approvalScope;
     if (scope?.kind !== "saved_browser" || decision.status !== "resolved" ||
         decision.response?.optionId !== "approve") return true;
+    if (managedBrowserPolicy.mode === "off") return false;
     const agent = store.getAgent(scope.agentId);
     if (decision.projectId !== scope.projectId || decision.agentId !== scope.agentId ||
         !agent || agent.projectId !== scope.projectId ||
@@ -821,7 +831,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     resolveOperationalNotification,
     onRunClaimed: (agentId, run) => {
       const agent = store.getAgent(agentId);
-      if (agent) {
+      if (managedBrowserPolicy.mode === "on" && agent) {
         projectBrowserSessions.bindNextRun(projectBrowserScope(chatBrowserOwnerId(agent.conversationId)), agentId, run.runId, run.conversationId);
         projectBrowserSessions.bindNextRun(projectBrowserScope("saved-browser"), agentId, run.runId, run.conversationId);
       }
@@ -983,61 +993,62 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   registerGuardedHostedSubmit(app, opts.dataDir, projectBrowserSessions, guardedBrowserScope);
   const serverMetrics = new ServerMetrics(opts.dataDir, store.startupProfile());
   serverMetrics.install(app);
-  let browserRecoveryIncomplete = false;
+  let browserRecovery: Promise<void> | undefined;
+  let browserRecoveryFailed = false;
   let brokerHold: BrowserBrokerHoldDto | undefined;
-  function holdBrowserBroker(phase: BrowserBrokerHoldDto["phase"], code: BrowserBrokerHoldDto["code"], reason: string): false {
+  function holdBrowserBroker(phase: BrowserBrokerHoldDto["phase"], code: BrowserBrokerHoldDto["code"], reason: string): void {
     if (!brokerHold || brokerHold.recoveredAt) {
       brokerHold = { failedAt: new Date().toISOString(), phase, code, reason };
-      app.log.warn(brokerHold, "Browser broker admission paused");
+      app.log.warn(brokerHold, "Managed browser broker unavailable");
     }
-    return false;
   }
   function recoverBrowserBroker(): void {
     if (!brokerHold || brokerHold.recoveredAt) return;
     brokerHold = { ...brokerHold, recoveredAt: new Date().toISOString() };
-    app.log.info(brokerHold, "Browser broker admission recovered");
+    app.log.info(brokerHold, "Managed browser broker recovered");
   }
-  async function checkBrowserAdmission(requireCustody: boolean): Promise<boolean> {
-    if (browserRecoveryIncomplete)
-      return holdBrowserBroker("startup", "unknown", "Browser startup recovery is incomplete.");
-    let phase: BrowserBrokerHoldDto["phase"] = "lease";
+  async function verifyManagedBrowserBroker(): Promise<void> {
+    let code: BrowserBrokerHoldDto["code"] = "unknown";
+    let reason = "The browser broker verification failed.";
     try {
-      if (verifyBrowserBrokerLease && !await verifyBrowserBrokerLease())
-        return holdBrowserBroker(phase, "lease_rejected", "The current browser broker lease could not be verified.");
-      if (requireCustody) {
-        phase = "custody";
-        if (!await verifyRetainedBrowserCustody())
-          return holdBrowserBroker(phase, "unresolved_custody", "Retained browser custody could not be verified.");
+      if (await verifyBrowserBrokerLease?.()) {
+        if (brokerHold && !brokerHold.recoveredAt &&
+            !projectBrowserSessions.unresolvedRetainedCustody(browserSessions) &&
+            await verifyRetainedBrowserCustody()) recoverBrowserBroker();
+        return;
       }
+      code = "lease_rejected";
+      reason = "The current browser broker lease could not be verified.";
     } catch (error) {
       const detail = error instanceof Error ? error.message : "";
-      switch (detail) {
-        case "Browser service did not respond. No replacement was opened.":
-          return holdBrowserBroker(phase, "timeout", "The browser broker verification timed out.");
-        case "Browser application lease expired.":
-        case "Browser service has no confirmed application lease.":
-          return holdBrowserBroker(phase, "lease_rejected", "The browser broker rejected the current application lease.");
-        case "Browser service has unresolved custody.":
-          return holdBrowserBroker(phase, "unresolved_custody", "The broker reports unresolved browser custody.");
-        default:
-          return holdBrowserBroker(phase, "unknown", "The browser broker verification failed.");
+      if (detail === "Browser service did not respond. No replacement was opened.") {
+        code = "timeout";
+        reason = "The browser broker verification timed out.";
+      } else if (detail === "Browser application lease expired.") {
+        code = "lease_rejected";
+        reason = "The browser broker rejected the current application lease.";
       }
     }
-    recoverBrowserBroker();
-    return true;
+    holdBrowserBroker("lease", code, reason);
+    throw new BrowserSessionError(reason, 503, "browser_recovery_required");
   }
   app.addHook("onReady", async () => {
-    try { await restoreSharedBrowsers(); }
-    catch (error) {
-      browserRecoveryIncomplete = true;
+    if (managedBrowserPolicy.mode === "off") return;
+    browserRecovery = restoreSharedBrowsers().then(() => {
+      if (projectBrowserSessions.unresolvedRetainedCustody(browserSessions)) {
+        holdBrowserBroker("startup", "unresolved_custody", "Retained browser custody could not be verified.");
+      }
+    }).catch(error => {
+      browserRecoveryFailed = true;
+      holdBrowserBroker("startup", "unknown", "Browser startup recovery is incomplete.");
       app.log.warn({ err: error }, "Retained browser startup recovery is incomplete.");
-    }
-    if (browserRecoveryIncomplete || projectBrowserSessions.unresolvedRetainedCustody(browserSessions)) {
-      if (browserRecoveryIncomplete) holdBrowserBroker("startup", "unknown", "Browser startup recovery is incomplete.");
-      else holdBrowserBroker("startup", "unresolved_custody", "Retained browser custody could not be verified.");
-      deploymentControl.setDraining(true);
-      await coordinationV3Scheduler.pauseLeasing();
-    }
+    }).finally(() => {
+      browserRecovery = undefined;
+      if (!closed) drainDeploymentIdleAuthorities();
+    });
+    // Direct installations only reconcile local residue. Broker negotiation
+    // and retained adoption are independent of ordinary listener readiness.
+    if (!verifyBrowserBrokerLease) await browserRecovery;
   });
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ProjectDeletionInProgressError) {
@@ -1171,7 +1182,6 @@ app.server.on("upgrade", linkPreviewUpgrade);
     beginAssistantIntake: (signal, activationId) => assistantMessageIntake?.begin(signal, activationId),
     releaseAssistantIntakeReservations: () => assistantMessageIntake?.releaseFinishedReservations(),
     reconcileAssistantDeadlines: () => { reconcileNativeAssistantDeadlines(); },
-    checkAdmission: verifyBrowserBrokerLease && (() => checkBrowserAdmission(Boolean(brokerHold && !brokerHold.recoveredAt))),
     workflowOperations:{
       tick:async admit=>{
         reconcileLegacyOperationalActions();
@@ -1273,7 +1283,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     dataDir: opts.dataDir,
     startDrained: opts.startDrained,
     browserBrokerHold: () => brokerHold,
-    browserRecoveryIncomplete: () => browserRecoveryIncomplete,
+    browserRecoveryIncomplete: () => Boolean(browserRecovery || browserRecoveryFailed),
     desktopStatus: () => desktopSessions.authorityStatus(),
     closeDesktop: () => desktopSessions.shutdown(),
     workflowStatus:()=>{
@@ -1414,6 +1424,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     browserProfiles,
     browserSessions,
     projectBrowserSessions,
+    awaitBrowserStartupRecovery: () => browserRecovery,
     providerUsage,
     webPushDelivery,
     coordinationV3Scheduler,
@@ -1532,7 +1543,11 @@ app.server.on("upgrade", linkPreviewUpgrade);
     isClosed: () => closed,
     setDeploymentDraining: deploymentControl.setDraining,
     deploymentDrainSnapshot,
-    verifyBrowserBrokerForResume: () => checkBrowserAdmission(true),
+    managedBrowserStatus: () => ({
+      ...managedBrowserPolicy,
+      availability: managedBrowserPolicy.mode === "off" ? "disabled" : browserRecovery ? "recovering"
+        : brokerHold && !brokerHold.recoveredAt ? "unavailable" : "configured",
+    }),
     drainDeploymentIdleAuthorities,
     runtimeStatus,
     serverMetrics,
@@ -2142,7 +2157,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     engineAvailable:id=>engines.has(id)&&providerEnabled(id),notify:()=>coordinationV3Scheduler.notify()});
   registerBranchRoutes(app,{dataDir:opts.dataDir,coordination:coordinationV3,outputApps,assistantTasks,branches,store,workspace,resources:branchResources,installations:branchInstallations,sources:branchSources,createChat:application.createChat,refreshAppApproval:application.refreshAppApproval,
     preferences:()=>workspace.getPreferences(),engineAvailable:id=>engines.has(id)&&providerEnabled(id),
-    deploymentAdmission:()=>({ paused:!coordinationV3Scheduler.isLeasingRuns(), brokerHold }),
+    deploymentAdmission:()=>({ paused:!coordinationV3Scheduler.isLeasingRuns() }),
     providerStatus:async id=>{const registration=engines.get(id);return registration?{...await runtimeStatus(id,registration),enabled:providerEnabled(id)}:{authentication:'error',intakeReady:false,availabilityDetail:'Provider is not configured'};},
 notify:()=>coordinationV3Scheduler.notify(),
   });
