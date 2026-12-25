@@ -678,10 +678,10 @@ test('retained Agent browser bearer is fenced before a Decision, grant or transp
   const grants = new Map([['unrelated-chat', { agentId: 'unrelated-agent', runId: 'unrelated-run' }]]);
   const calls = [];
   function mount(mode) {
-    const managedBrowserEnabled = readInstallationManagedBrowserPolicy(mode).mode === 'on';
+    const managedBrowserPolicy = readInstallationManagedBrowserPolicy(mode);
     const app = Fastify();
     const authority = createBrowserAuthority({ dataDir: root, store, assets: {}, activeRuns: new Map(),
-      publish() {}, logWarn() {}, managedBrowserEnabled, browserAdmissionAllowed: () => true,
+      publish() {}, logWarn() {}, managedBrowserPolicy, assertRecoveredBeforeOpen() {}, async verifyManagedBrowserBroker() {},
       driverFactory: async () => { calls.push('launch'); throw new Error('Inert launch refused'); } });
     apps.push(app);
     authorities.push(authority);
