@@ -598,7 +598,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const agentDeliveryLeases = new Map<string, number>();
   const deletingAttachmentKeys = new Set<string>();
   const reconcilingAssetAgentIds = new Set<string>();
-  const assetMaintenanceDispatchWaits = new Map<string, string>();
+  const assetMaintenanceDispatchWaits = new Map<string, {projectId:string; activationIds:Set<string>}>();
   const observedAssetMaintenance = new Map<string, {sinceMs: number; reported: boolean}>();
   const contextCursors = new ContextCursorStore(opts.dataDir);
   const {
@@ -1489,11 +1489,11 @@ app.server.on("upgrade", linkPreviewUpgrade);
     reconcilingAssetAgentIds,
     onAssetMaintenanceRelease: ownerId => {
       const observed = observedAssetMaintenance.delete(ownerId);
-      const projectId = assetMaintenanceDispatchWaits.get(ownerId);
+      const wait = assetMaintenanceDispatchWaits.get(ownerId);
       assetMaintenanceDispatchWaits.delete(ownerId);
       if (closed) return;
-      if (projectId) coordinationV3.releaseAssetMaintenanceWaits(projectId, ownerId);
-      if (projectId || observed) coordinationV3Scheduler.notify();
+      if (wait) coordinationV3.releaseAssetMaintenanceWaits(wait.projectId, ownerId, wait.activationIds);
+      if (wait || observed) coordinationV3Scheduler.notify();
     },
     projectBrowserGrants,
     browserProfiles,
@@ -1733,7 +1733,12 @@ app.server.on("upgrade", linkPreviewUpgrade);
     agentDeliveryLeases,
     deletingAttachmentKeys,
     reconcilingAssetAgentIds,
-    onAssetMaintenanceWait: (agentId, projectId) => { assetMaintenanceDispatchWaits.set(agentId, projectId); },
+    onAssetMaintenanceWait: (agentId, projectId, activationIds) => {
+      const waiting = assetMaintenanceDispatchWaits.get(agentId);
+      const exact = waiting?.projectId === projectId ? waiting.activationIds : new Set<string>();
+      for (const id of activationIds) exact.add(id);
+      assetMaintenanceDispatchWaits.set(agentId, {projectId, activationIds:exact});
+    },
     agentAttachmentDeletionInProgress: agentId => [...deletingAttachmentKeys]
       .some((key) => key.startsWith(`${agentId}\0`)),
     projectDeletionInFlightIds,

@@ -82,7 +82,7 @@ export class CoordinationV3RunLifecycleAuthority {
   deferAssetMaintenanceRun(input: {
     runId: string; fencingToken: number; workerId: string; injectionId: string;
     projectId: string; agentId: string; now?: string;
-  }): "returned" | "ownership_changed" | "unsafe" {
+  }): {disposition:"returned"; activationIds:string[]} | {disposition:"ownership_changed" | "unsafe"} {
     const now = input.now ?? new Date().toISOString();
     return this.sqlite.transaction(() => {
       const run = this.sqlite.prepare(`
@@ -94,7 +94,7 @@ export class CoordinationV3RunLifecycleAuthority {
         scope_key: string; status: string; started_at: string | null;
         prompt_injection_state: string; provider_session_id: string | null;
       } | undefined;
-      if (!run) return "ownership_changed";
+      if (!run) return {disposition:"ownership_changed"};
       if (run.status !== "leased" || run.started_at !== null || run.provider_session_id !== null ||
           run.prompt_injection_state !== "not_injected" || this.sqlite.prepare(`
           SELECT 1 FROM provider_inputs WHERE scheduler_run_id=?
@@ -102,7 +102,7 @@ export class CoordinationV3RunLifecycleAuthority {
           UNION ALL SELECT 1 FROM scheduler_prompt_injections WHERE run_id=?
             AND (id<>? OR kind<>'turn' OR state<>'pending' OR submitted_at IS NOT NULL
               OR acknowledged_at IS NOT NULL OR provider_turn_id IS NOT NULL)
-          LIMIT 1`).get(input.runId, input.runId, input.runId, input.injectionId)) return "unsafe";
+          LIMIT 1`).get(input.runId, input.runId, input.runId, input.injectionId)) return {disposition:"unsafe"};
 
       const injection = this.sqlite.prepare(`
         SELECT activation_ids_json FROM scheduler_prompt_injections WHERE id=? AND run_id=?
@@ -120,21 +120,25 @@ export class CoordinationV3RunLifecycleAuthority {
       if (!members.length || members.length !== memberIds.size ||
           !members.every(member => memberIds.has(member.id)) ||
           this.sqlite.prepare("SELECT count(*) AS n FROM scheduler_run_activations WHERE run_id=?")
-            .pluck().get(input.runId) !== members.length) return "unsafe";
+            .pluck().get(input.runId) !== members.length) return {disposition:"unsafe"};
 
       this.deferUninjectedRun(input.runId, input.fencingToken, now, undefined, false, members);
-      return "returned";
+      return {disposition:"returned", activationIds:members.map(member => member.id)};
     }).immediate();
   }
 
-  releaseAssetMaintenanceWaits(projectId: string, agentId: string, now = new Date().toISOString()): void {
-    this.sqlite.prepare(`
+  releaseAssetMaintenanceWaits(projectId: string, agentId: string, activationIds: ReadonlySet<string>,
+    now = new Date().toISOString()): void {
+    const release = this.sqlite.prepare(`
       UPDATE agent_activations
       SET available_at=min(available_at,?), updated_at=?,
         payload_json=json_remove(payload_json,'$.assetMaintenanceWait')
-      WHERE agent_id=? AND project_id=? AND state IN ('pending','retry_pending')
+      WHERE id=? AND agent_id=? AND project_id=? AND state IN ('pending','retry_pending')
         AND available_at=json_extract(payload_json,'$.assetMaintenanceWait.nextCheck')
-    `).run(now, now, agentId, projectId);
+    `);
+    this.sqlite.transaction(() => {
+      for (const id of activationIds) release.run(now, now, id, agentId, projectId);
+    }).immediate();
   }
 
   /** Return the exact activations and keep their retry budgets when admission

@@ -207,6 +207,7 @@ test('repeated source-preserving returns, a lost release wake, and one ordinary 
   let unrelatedStartMs;
   const claimWaits = [];
   let releasedAt;
+  let previousSweep = Promise.resolve();
   f.app.inject = async options => {
     if (options.url !== '/api/agents/' + owner.id + '/messages' || !options.payload?.v3SchedulerRunId)
       return inject(options);
@@ -218,10 +219,16 @@ test('repeated source-preserving returns, a lost release wake, and one ordinary 
     }
     if (releasedAt !== undefined) claimWaits.push(Date.now() - releasedAt);
     if (!asset) return inject(options);
-    current = { assetId:asset.id, acquired:Promise.withResolvers(), released:Promise.withResolvers() };
+    await previousSweep;
+    const attempt = { assetId:asset.id, acquired:Promise.withResolvers(), released:Promise.withResolvers() };
+    current = attempt;
     const sweep = capture(asset.id);
+    previousSweep = sweep.catch(() => {});
     try {
-      await current.acquired.promise;
+      await Promise.race([
+        attempt.acquired.promise,
+        sweep.then(() => { throw new Error("fixture sweep ended without acquiring the owner"); }),
+      ]);
       const response = await inject(options);
       if (baseline) assert.match(response.json().error, /asset maintenance/);
       else assert.equal(response.json().disposition, 'returned');
@@ -243,7 +250,7 @@ test('repeated source-preserving returns, a lost release wake, and one ordinary 
       t.diagnostic(String(error));
       throw error;
     } finally {
-      current.released.resolve();
+      attempt.released.resolve();
       assert.equal(await sweep, 1);
       releasedAt = Date.now();
     }

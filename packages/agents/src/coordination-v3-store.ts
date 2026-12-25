@@ -1456,8 +1456,8 @@ export class CoordinationV3Store {
     return this.runLifecycleAuthority.deferAssetMaintenanceRun(input);
   }
 
-  releaseAssetMaintenanceWaits(projectId: string, agentId: string): void {
-    this.runLifecycleAuthority.releaseAssetMaintenanceWaits(projectId, agentId);
+  releaseAssetMaintenanceWaits(projectId: string, agentId: string, activationIds: ReadonlySet<string>): void {
+    this.runLifecycleAuthority.releaseAssetMaintenanceWaits(projectId, agentId, activationIds);
   }
 
   deferUnsubmittedContinuation(runId: string, fence: number, workerId: string): void {
