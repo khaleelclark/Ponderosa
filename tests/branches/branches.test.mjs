@@ -615,7 +615,7 @@ function guidanceFixture(t){
 }
 function busyRun(f){
  f.coordination.enqueueMessageActivation({projectId:f.agent.projectId,agentId:f.agent.id,scopeKey:`conversation:${f.agent.conversationId}`,messageId:'busy-original',kind:'ordinary',payload:{text:'Existing task'}});
- const run=f.coordination.leaseNextRun({workerId:'busy'});assert.ok(run);f.coordination.markRunStarted(run.runId,run.fencingToken);
+ const run=f.coordination.leaseNextRun({workerId:'steer'});assert.ok(run);f.coordination.markRunStarted(run.runId,run.fencingToken);
  f.coordination.preparePromptInjection({...run,prompt:'Existing task'});f.coordination.markPromptSubmitted(run);f.coordination.acknowledgePromptInjection(run);return run;
 }
 test('workflow guidance steers a busy Run and records delivery without inventing a result',t=>{
