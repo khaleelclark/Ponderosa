@@ -351,7 +351,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const { vapid, webPushConfiguration, webPushConfigurationDetail, webPushConfigured, webPushDelivery } =
     createWebPushConfiguration(opts.dataDir, workspace, publishWorkspaceSince, store, () => {
       reconcileCommunicationFailureNotifications();
-      pollSettingsTransitionReservations({ app, store, coordinationV3, workspace, engineAuthStatuses, createOperationalNotification, resolveOperationalNotification,contextRecoveryRunning });
+      pollSettingsTransitionReservations({ app, opts, store, coordinationV3, workspace, engineAuthStatuses, createOperationalNotification, resolveOperationalNotification,contextRecoveryRunning });
     }, error => app.log.error({ err: error }, "notification reconciliation before push failed"),
     notice => reconcileNotificationPushEligibility(notice));
   store.recoverInterruptedExecutions();
@@ -676,7 +676,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const desktopSessions = new ComputerUseSessions(startLinuxComputerUse,
     () => app.log.warn("Computer Use desktop cleanup is pending"));
   const desktopAvailable = () => engines.has("codex") && providerEnabled("codex") &&
-    (linuxComputerUseAvailable() || macDesktopAvailable() || computerUseBrowserAvailable());
+    (linuxComputerUseAvailable() || macDesktopAvailable() ||
+      (managedBrowserPolicy.mode === "on" && computerUseBrowserAvailable()));
   const closeRunBrowser: typeof closeRunBrowserOnly = async (agentId, run, reason) => {
     await Promise.all([closeRunBrowserOnly(agentId, run, reason), desktopSessions.closeForRun(run.runId)]);
   };
@@ -1429,6 +1430,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   registerComputerUseRoutes(app, {
     store, workspace, activeRuns, capabilities: agentMessageCapabilities, sessions: desktopSessions,
     browserProfiles, browserProfileRoot: path.join(opts.dataDir, "browser-profiles"),
+    managedBrowserEnabled: managedBrowserPolicy.mode === "on",
     available: desktopAvailable, ownsRun: capabilityOwnsAuthoritativeRun,
     report: (agentId, run, event) => {
       void persistRuntimeEvent(agentId, run, event).catch(() => app.log.warn("Computer Use activity could not be recorded"));
@@ -1967,7 +1969,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
       } else resolveOperationalNotification(key);
     },
   });
-  registerCapabilityRoutes(app,{store,workspace,publishWorkspaceSince,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),providerEnabled,discoverCapabilities:discoverEngineCapabilities,computerUseAvailable: desktopAvailable, policyChange: apply => {
+  registerCapabilityRoutes(app,{store,workspace,publishWorkspaceSince,branches,engines,dataDir:opts.dataDir,localMemoryEnabled:Boolean(opts.localMemory),managedBrowserOff:managedBrowserPolicy.mode === "off",providerEnabled,discoverCapabilities:discoverEngineCapabilities,computerUseAvailable: desktopAvailable, policyChange: apply => {
     const result = activeAccessRevocation.policyChange(apply);
     desktopSessions.invalidateIfRestricted();
     return result;

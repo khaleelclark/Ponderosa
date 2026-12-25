@@ -831,7 +831,7 @@ export function createCoordinationScheduler(
       context.reconcileAssistantDeadlines?.();
     },
     blockedAgentIds: async () => {
-      const notices = {app,store,coordinationV3,workspace,engineAuthStatuses:context.engineAuthStatuses,contextRecoveryRunning:context.contextRecoveryRunning,
+      const notices = {app,opts,store,coordinationV3,workspace,engineAuthStatuses:context.engineAuthStatuses,contextRecoveryRunning:context.contextRecoveryRunning,
         createOperationalNotification:context.createOperationalNotification,resolveOperationalNotification:context.resolveOperationalNotification};
       pollSettingsTransitionReservations(notices);
       const atHostCapacity = () => context.resourceAdmission &&

@@ -654,6 +654,18 @@ export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
 };
 
 export function computerUseWithoutManagedBrowser(app: "desktop" | "editor"): RuntimeDynamicToolSpec {
+  const properties: Record<string, Record<string, unknown>> = {
+    ...PONDEROSA_COMPUTER_USE_TOOL.inputSchema.properties as Record<string, Record<string, unknown>>,
+    app: { type: "string", enum: [app], description: "Required for open and list_windows." },
+  };
+  if (app === "editor") {
+    delete properties.url;
+  } else {
+    properties.url = {
+      ...properties.url,
+      description: "Optional URL for a separately authorized native Safari (com.apple.Safari) or Google Chrome (com.google.Chrome) Desktop open. Cannot be combined with windowId.",
+    };
+  }
   return {
     ...PONDEROSA_COMPUTER_USE_TOOL,
     description: PONDEROSA_COMPUTER_USE_TOOL.description
@@ -661,10 +673,7 @@ export function computerUseWithoutManagedBrowser(app: "desktop" | "editor"): Run
       .replace(" or Browser with an approved saved browser and URL", ""),
     inputSchema: {
       ...PONDEROSA_COMPUTER_USE_TOOL.inputSchema,
-      properties: {
-        ...PONDEROSA_COMPUTER_USE_TOOL.inputSchema.properties as Record<string, unknown>,
-        app: { type: "string", enum: [app], description: "Required for open and list_windows." },
-      },
+      properties,
     },
   };
 }

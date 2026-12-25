@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { AgentStore } from '../../packages/agents/dist/index.js';
-import { PONDEROSA_BROWSER_TOOLS } from '../../packages/core/dist/index.js';
+import { PONDEROSA_BROWSER_TOOLS, PONDEROSA_COMPUTER_USE_TOOL, computerUseWithoutManagedBrowser } from '../../packages/core/dist/index.js';
 import { encodeSessionTools } from '../../packages/engines/dist/ponderosa-mcp-contract.js';
 import { until, withFixture } from '../shared/fixture.mjs';
 import { inertClaudeHandoff } from '../shared/inert-claude-handoff.mjs';
@@ -26,6 +26,25 @@ function checkOffTools(tools, systemPrompt) {
   assert.equal(/Browser panel|ponderosa_browser_upload/i.test(systemPrompt ?? ''), false);
   assert.equal(/Playwright/.test(systemPrompt ?? ''), true);
 }
+
+test('off-mode Computer Use describes only platform-appropriate URL authority', () => {
+  const editor = computerUseWithoutManagedBrowser('editor');
+  const desktop = computerUseWithoutManagedBrowser('desktop');
+  assert.deepEqual(editor.inputSchema.properties.app.enum, ['editor']);
+  assert.equal(Object.hasOwn(editor.inputSchema.properties, 'url'), false);
+  assert.deepEqual(desktop.inputSchema.properties.app.enum, ['desktop']);
+  const urlGuidance = desktop.inputSchema.properties.url.description;
+  assert.match(urlGuidance, /authorized.*Safari.*Chrome/i);
+  assert.match(urlGuidance, /windowId/);
+  assert.doesNotMatch(urlGuidance, /Required when opening Browser|saved browser/i);
+  for (const tool of [editor, desktop]) {
+    assert.doesNotMatch(tool.description, /prefer the Browser tools|saved browser/i);
+    assert.equal(tool.inputSchema.additionalProperties, false);
+  }
+  assert.deepEqual(PONDEROSA_COMPUTER_USE_TOOL.inputSchema.properties.app.enum, ['editor', 'browser', 'desktop']);
+  assert.equal(PONDEROSA_COMPUTER_USE_TOOL.inputSchema.properties.url.description, 'Required when opening Browser.');
+  assert.match(PONDEROSA_COMPUTER_USE_TOOL.description, /approved saved browser and URL/);
+});
 
 async function checkMcpDiscovery(tools) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('../../packages/engines/dist/ponderosa-mcp.js', import.meta.url))], {
@@ -50,8 +69,9 @@ async function checkMcpDiscovery(tools) {
   }
 }
 
-for (const { engine, changedSettings } of [{ engine: 'codex' }, { engine: 'claude' }, { engine: 'codex', changedSettings: true }]) {
+for (const { engine, changedSettings, lostAck } of [{ engine: 'codex' }, { engine: 'claude' }, { engine: 'codex', changedSettings: true }, { engine: 'codex', lostAck: true }]) {
   test(changedSettings ? 'installation off keeps a mixed settings change queued and blocks a stale native command'
+    : lostAck ? 'installation off retains the exact activation when replacement input acknowledgement is lost'
     : `installation off refreshes the retained ${engine} contract without an old-session turn`, { timeout: 45_000 }, async t => {
     const given = process.env.PONDEROSA_MANAGED_BROWSER;
     t.after(() => {
@@ -103,6 +123,7 @@ for (const { engine, changedSettings } of [{ engine: 'codex' }, { engine: 'claud
       process.env.PONDEROSA_MANAGED_BROWSER = 'off';
       await f.reopen();
       if (port) await f.listen({ host: '127.0.0.1', port });
+      if (lostAck) await native.loseNextTurnAcknowledgement();
       f.ok(await f.api('POST', '/api/deployment/resume'));
       if (changedSettings) {
         await until(() => store.sqlite.prepare(`SELECT 1 FROM activation_sources WHERE activation_id=?
@@ -118,6 +139,32 @@ for (const { engine, changedSettings } of [{ engine: 'codex' }, { engine: 'claud
       const fresh = await until(async () => (await turns())[1], 'off mode native turn');
       const generation = turnSession(fresh);
       assert.notEqual(generation, old.sessionId, 'the old generation must never receive another provider turn');
+      if (lostAck) {
+        assert.ok(JSON.stringify(fresh.params.input).includes(queuedText));
+        const readCustody = () => store.sqlite.prepare(`SELECT a.id,a.state activationState,a.scope_key,
+          i.state injectionState,i.submitted_at,i.acknowledged_at,r.id runId,r.status
+          FROM agent_activations a JOIN prompt_injection_members member ON member.activation_id=a.id
+          JOIN scheduler_prompt_injections i ON i.id=member.injection_id
+          JOIN scheduler_runs r ON r.id=i.run_id
+          WHERE a.id=? AND i.kind='turn' AND i.submitted_at IS NOT NULL`).all(queued.id);
+        const held = await until(() => {
+          const rows = readCustody();
+          return rows.length === 1 && rows[0].status === 'outcome_unknown' ? rows[0] : undefined;
+        }, 'uncertain custody of the original submitted activation');
+        assert.equal(held.id, queued.id);
+        assert.equal(held.scope_key, queued.scope_key);
+        assert.equal(held.activationState, 'outcome_unknown');
+        assert.equal(held.injectionState, 'outcome_unknown');
+        assert.equal(held.acknowledged_at, null);
+        assert.equal(store.resumeSessionId(agent.id), old.sessionId);
+        await f.reopen();
+        f.ok(await f.api('POST', '/api/deployment/resume'));
+        assert.deepEqual(readCustody(), [held]);
+        assert.equal(store.resumeSessionId(agent.id), old.sessionId);
+        assert.equal((await turns()).length, 2);
+        assert.equal(store.sqlite.prepare('SELECT COUNT(*) AS count FROM context_rollovers WHERE agent_id=?').get(agent.id).count, 0);
+        return;
+      }
       const execution = await until(() => store.sqlite.prepare(`SELECT i.run_id FROM scheduler_prompt_injections i
         JOIN prompt_injection_members member ON member.injection_id=i.id
         WHERE member.activation_id=? AND i.kind='turn' AND i.state='acknowledged'`).get(queued.id)?.run_id,

@@ -26,6 +26,7 @@ export async function inertCodex(root,{holdThreadStart=false,holdSecondAccountRe
  // Each real accepted fake turn has its own protocol identity. Discovery
  // processes never own a turn and must leave runtime-output commands alone.
  script=script.replace("let heldThread, heldVoice, accountReads=0, lastTool", "let heldThread, heldVoice, accountReads=0, lastTool, currentTurn, turnSequence=0, turnActive=false");
+ script=script.replace("  emit({id:m.id,result});", "  if(m.method==='turn/start'&&fs.existsSync(command+'.lose-turn-ack')){fs.unlinkSync(command+'.lose-turn-ack');process.exit(1);}\n  emit({id:m.id,result});");
  script=script.replace("else if(m.method==='turn/start')result={turn:{id:'inert-reviewed-turn'}};", "else if(m.method==='turn/start'){currentTurn='inert-reviewed-turn-'+(++turnSequence);turnActive=true;result={turn:{id:currentTurn}};}");
  if(mismatchedTurnAcceptance){
   script=script.replace('result={turn:{id:currentTurn}}','result={turn:{id:"foreign-accepted-turn"}}');
@@ -76,6 +77,7 @@ export async function inertCodex(root,{holdThreadStart=false,holdSecondAccountRe
   async finishAcceptedTurn(threadId){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({threadId,acceptedEvidence:{}}));await rename(temporary,command);},
   async releaseThread(){const temporary=command+'.new';await writeFile(temporary,JSON.stringify({releaseThread:true}));await rename(temporary,command);},
   async setAccountEvidence(account){await writeFile(command+'.account',JSON.stringify(account));},
+  async loseNextTurnAcknowledgement(){await writeFile(command+'.lose-turn-ack','1');},
   async holdAccountRead(ordinal){await writeFile(command+'.hold-account',String(ordinal));},
   async failNextThreadStart(){await writeFile(command+'.fail-start','1');},
   async holdNextThreadStart(){await writeFile(command+'.hold-start','1');},
