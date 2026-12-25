@@ -1,3 +1,5 @@
+import { useManagedBrowserOff } from "./ProjectBrowserContext";
+import { useWorkspacePreferences } from "../hooks/queries";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import { Alert, Box, Button, CircularProgress, Popover, Stack, Typography } from "@mui/material";
 import type { ConversationDto, CreateProjectRequest, EngineDto, WorkspacePreferencesDto } from "@ponderosa/core";
@@ -56,6 +58,9 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
   onPendingChange?(pending: boolean): void;
 }) {
   const queryClient = useQueryClient();
+  const workspacePreferences = useWorkspacePreferences();
+  const browserOff = useManagedBrowserOff(workspacePreferences.data?.managedBrowserEnabled);
+  const browserAllowed = Boolean(workspacePreferences.data) && !browserOff;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [retryNeeded, setRetryNeeded] = useState(false);
@@ -145,6 +150,8 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
     try { journal = readDurableChatAttempts(); }
     catch { setError("Chat creation storage is unavailable or unreadable. Preserve browser data and recover the earlier request."); return; }
     const saved = retry ?? journal.find(item => item.key === creationKey && sameCreationOwner(item.owner, owner));
+    const continuation = saved?.continuation ?? request;
+    if (!browserAllowed && continuation && "initialAction" in continuation && continuation.initialAction === "browser") return;
     const engineId = owner ? resolveConversationEngine(undefined, engines) : selectedEngineId;
     if (!saved && !engineId) {
       setError("No provider is configured. Configure a provider, then open a new Chat.");
@@ -350,7 +357,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
     "& > [data-workspace-header] h1.MuiTypography-h6": { fontSize: "1.25rem" },
     "& > [data-workspace-header] h1.MuiTypography-body2": { fontSize: "0.8125rem" },
   }}>
-    <ConversationHeader activeView="main" actionsDisabled={actionsDisabled}
+    <ConversationHeader activeView="main" actionsDisabled={actionsDisabled} showBrowserAction={browserAllowed}
       transcriptMarkdown={() => buildMarkdownTranscript("New Chat", [])}
       onAction={initialAction => void create(undefined, { initialAction })}
       setActiveView={view => {

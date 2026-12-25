@@ -5,13 +5,15 @@ import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
 import {ImportedCommunications} from '../../apps/web/src/components/ImportedCommunications';
 import {PostImportAccessReview} from '../../apps/web/src/components/PostImportAccessReview';
 import {api} from '../../apps/web/src/api';
+import {queryKeys} from '../../apps/web/src/queryKeys';
 import {AgentWorkTechnicalDetails} from '../../apps/web/src/components/AgentWorkInspector';
 import type {AgentWorkItemDto} from '@ponderosa/core';
 const assert=(value:unknown,message:string)=>{if(!value)throw new Error(message);};
 const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
 export async function postImportBrowserReviewRegression():Promise<void>{
- const original={getAgent:api.getAgent,getConversation:api.getConversation,getSavedBrowserAccess:api.getSavedBrowserAccess,getBrowserAgentPreference:api.getBrowserAgentPreference,listBrowserProfiles:api.listBrowserProfiles,setSavedBrowserAccess:api.setSavedBrowserAccess,updateBrowserAgentPreference:api.updateBrowserAgentPreference};
+ const original={getWorkspacePreferences:api.getWorkspacePreferences,getAgent:api.getAgent,getConversation:api.getConversation,getSavedBrowserAccess:api.getSavedBrowserAccess,getBrowserAgentPreference:api.getBrowserAgentPreference,listBrowserProfiles:api.listBrowserProfiles,setSavedBrowserAccess:api.setSavedBrowserAccess,updateBrowserAgentPreference:api.updateBrowserAgentPreference};
  const host=document.createElement('div');document.body.append(host);const root=createRoot(host),client=new QueryClient({defaultOptions:{queries:{retry:false}}});
+ api.getWorkspacePreferences=async()=>({} as Awaited<ReturnType<typeof api.getWorkspacePreferences>>);
  api.getAgent=async()=>({agent:{id:'imported',title:'Imported Agent'}} as Awaited<ReturnType<typeof api.getAgent>>);
  api.getConversation=async()=>({conversation:{id:'new-chat',title:'New Chat'}} as Awaited<ReturnType<typeof api.getConversation>>);
  const writes:unknown[]=[];let allowed=false,done=0;let releaseAccess!:()=>void;const accessGate=new Promise<void>(resolve=>releaseAccess=resolve);
@@ -42,6 +44,12 @@ export async function postImportBrowserReviewRegression():Promise<void>{
   assert(profileSelect.textContent?.includes(profileName)&&getComputedStyle(profileSelect).whiteSpace==='normal'&&getComputedStyle(profileSelect).overflowWrap==='anywhere','the full selected destination profile can wrap: '+JSON.stringify({text:profileSelect.textContent,connected:profileSelect.isConnected,whiteSpace:getComputedStyle(profileSelect).whiteSpace,overflowWrap:getComputedStyle(profileSelect).overflowWrap}));
   doneButton.click();await tick();(Array.from(document.querySelectorAll('button')).find(button=>button.textContent==='Discard Choices')!).click();await tick();
   assert(done===1&&writes.length===1,'explicit discard finishes without applying the selected destination profile');
+  client.setQueryData(queryKeys.workspacePreferences.all,{managedBrowserEnabled:false});
+  for(let index=0;index<6;index++)await tick();
+  assert(!host.querySelector('[role=combobox]'),'off mode removes both browser write selectors');
+  assert(!Array.from(host.querySelectorAll('button')).some(button=>button.textContent?.startsWith('Apply')),'off mode removes browser write actions');
+  assert(host.textContent?.includes('Foreign source profile')&&host.textContent?.includes('Destination: saved access allowed'),'off mode retains source and destination evidence');
+  assert(writes.length===1,'off-mode projection causes no write');
  }finally{releaseAccess();root.unmount();client.clear();host.remove();Object.assign(api,original);}
 }
 
