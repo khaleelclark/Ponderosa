@@ -182,10 +182,63 @@ test('Codex preserves uncertainty when an RPC error only mentions the expected t
 
     f.session.rpc.request = async () => {
       throw Object.assign(Error('review is active'), {
-        rpcError: { message: 'cannot steer a review turn',
+        rpcError: { code: -32600, message: 'cannot steer a review turn',
           data: { codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'review' } } } },
       });
     };
     assert.equal((await f.session.steer(input(() => {}))).deliveryEvidence, 'rejected');
   } finally { f.dispose(); }
 });
+
+for (const revocation of ['account recheck', 'turn replacement']) {
+  test(`Codex holds the durable marker with zero writes after ${revocation}`, async () => {
+    const f = await codex();
+    try {
+      let generation = 0;
+      const request = f.session.rpc.request;
+      f.session.isAlive = () => true;
+      f.session.rpc.request = async (method, params) => method === 'account/read'
+        ? (f.calls.push({ method }), { account: { type: 'chatgpt', email: 'fixture@example.invalid', planType: 'plus' } })
+        : request(method, params);
+      let marked = false;
+      await assert.rejects(f.session.steer({
+        ...input(() => {}),
+        expectedOpeningTurnId: 'turn',
+        codexAccountBoundary: { prepared: generation, current: () => generation },
+        beforeSubmit: () => {
+          marked = true;
+          if (revocation === 'account recheck') generation++;
+          else f.session.activeTurnId = 'successor';
+        },
+      }), revocation === 'account recheck' ? /account changed/ : /opening ended/);
+      assert.equal(marked, true);
+      assert.deepEqual(f.calls.map(call => call.method), ['account/read']);
+    } finally { f.dispose(); }
+  });
+}
+
+for (const refusal of [
+  { message: 'no active turn to steer', status: 'turn_ended' },
+  { message: 'cannot steer a review turn', status: 'not_steerable',
+    data: { codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'review' } } } },
+]) {
+  test(`Codex requires the no-submission protocol code for ${refusal.status}`, async () => {
+    const f = await codex();
+    try {
+      const { status, ...payload } = refusal;
+      let writes = 0;
+      let code = -32603;
+      f.session.rpc.request = async method => {
+        assert.equal(method, 'turn/steer');
+        writes++;
+        throw Object.assign(Error(payload.message), { rpcError: { ...payload, code } });
+      };
+      await assert.rejects(f.session.steer(input(() => {})), { message: payload.message });
+      assert.equal(f.session.activeTurnId, 'turn');
+      assert.equal(writes, 1);
+      code = -32600;
+      assert.equal((await f.session.steer(input(() => {}))).deliveryEvidence, 'rejected');
+      assert.equal(writes, 2);
+    } finally { f.dispose(); }
+  });
+}

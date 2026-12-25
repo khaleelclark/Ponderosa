@@ -1310,6 +1310,12 @@ export class CodexAppServerSession implements RuntimeSession {
       return { status: "not_active", deliveryEvidence: "not_written", reason: "Codex account continuity is unconfirmed" };
     }
     input.beforeSubmit?.();
+    // The marker may be durable already. An interrupted check here must hold the attempt.
+    input.assertCurrent?.();
+    assertAccountCurrent();
+    if (this.activeTurnId !== turnId ||
+        (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId))
+      throw new Error("The acknowledged opening ended before steering submission");
     try {
       const response = await this.rpc.request<SteerResponse>("turn/steer", {
         threadId: this.engineAgentId,
@@ -1320,8 +1326,10 @@ export class CodexAppServerSession implements RuntimeSession {
       return { status: "accepted", turnId: response.turnId };
     } catch (error) {
       const rpcError = error && typeof error === "object" && "rpcError" in error
-        ? (error as { rpcError?: { data?: unknown; message?: string } }).rpcError : undefined;
-      const refusal = object(object(object(rpcError?.data)?.codexErrorInfo)?.activeTurnNotSteerable);
+        ? (error as { rpcError?: { code?: number; data?: unknown; message?: string } }).rpcError : undefined;
+      // Codex turn/steer maps typed NotSubmitted reasons to Invalid Request.
+      if (rpcError?.code !== -32600) throw error;
+      const refusal = object(object(object(rpcError.data)?.codexErrorInfo)?.activeTurnNotSteerable);
       if (refusal?.turnKind === "review" || refusal?.turnKind === "compact") {
         return { status: "not_steerable", deliveryEvidence: "rejected", reason: rpcError?.message };
       }
