@@ -32,7 +32,7 @@ import { useProjectBrowser, type ProjectBrowserRequest } from "./ProjectBrowserC
 import { WorkspaceErrorBoundary } from "./WorkspaceErrorBoundary";
 import { useReportWorkspaceRead } from "./WorkspaceRefreshContext";
 import {WorkspaceQueryError,WorkspaceQueryErrors} from "./WorkspaceQueryError";
-import { resourceUnavailable, workspaceRead } from "../workspaceAvailability";
+import { resourceUnavailable, retryableWorkspaceReadFailure, workspaceRead } from "../workspaceAvailability";
 
 const loadAgentDetail = () => import("./AgentDetail").then(module => ({ default: module.AgentDetail }));
 
@@ -98,7 +98,7 @@ export function ProjectShell({
   const { agentId: routeAgentId, conversationId: routeConversationId } = nestedProjectRouteResources(route);
   const routedAgentQuery = useRoutedAgent(routeAgentId);
   const exactAgent = routedAgentQuery.data?.agent;
-  const routedAgent = !routedAgentQuery.isError && exactAgent && exactAgent.id === routeAgentId && exactAgent.projectId === projectId &&
+  const routedAgent = (!routedAgentQuery.isError || retryableWorkspaceReadFailure(routedAgentQuery.error)) && exactAgent && exactAgent.id === routeAgentId && exactAgent.projectId === projectId &&
     (!routeConversationId || exactAgent.conversationId === routeConversationId) ? exactAgent : undefined;
   const healthQuery = useAgentHealth(projectId);
   const conversations = conversationsQuery.data ?? [];
@@ -237,7 +237,7 @@ export function ProjectShell({
 
 
   if (routeResourceLoading) return <LinearProgress aria-label="Loading Requested Resource" />;
-  if (routeAgentId && routedAgentQuery.isError && !resourceUnavailable(routedAgentQuery.error)) {
+  if (routeAgentId && !routedAgent && routedAgentQuery.isError && !resourceUnavailable(routedAgentQuery.error)) {
     return <WorkspaceQueryError initial read={workspaceRead(`agent:${routeAgentId}`, "Agent", routedAgentQuery, false)} />;
   }
   if (routeResourceError) {

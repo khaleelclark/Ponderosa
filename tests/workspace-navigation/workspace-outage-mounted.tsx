@@ -10,7 +10,6 @@ import {requestJson} from '../../apps/web/src/api/real';
 import {availabilityFailure,type WorkspaceReadIssue} from '../../apps/web/src/workspaceAvailability';
 import {WorkspaceRefreshProvider,useWorkspaceRefresh} from '../../apps/web/src/components/WorkspaceRefreshContext';
 import {WorkspaceQueryErrors,WorkspaceQueryError} from '../../apps/web/src/components/WorkspaceQueryError';
-import {WorkspaceConnectionNotice} from '../../apps/web/src/components/WorkspaceConnectionNotice';
 import {createPonderosaTheme} from '../../apps/web/src/theme';
 import type {WorkspaceConnectionState} from '../../apps/web/src/hooks/useWorkspaceStream';
 
@@ -33,7 +32,7 @@ export async function workspaceOutageIncidentMountedRegression():Promise<void>{
  let secondaryReads:WorkspaceReadIssue[]=[];
  let reads=[read('Chat'),read('Agent'),read('Preferences'),read('Unread Status'),read('Queued Messages')];
  let control!:ReturnType<typeof useWorkspaceRefresh>,initial=false;
- function Probe(){control=useWorkspaceRefresh();return <><WorkspaceConnectionNotice connection={connection} hasSavedData/><WorkspaceQueryErrors reads={reads} reportOnly={initial}/><WorkspaceQueryErrors reads={secondaryReads}/>{initial&&<WorkspaceQueryError initial read={reads[0]!}/>}<div data-transcript style={{height:100,overflow:'auto'}}><div style={{height:500}}>cached transcript</div></div><textarea defaultValue="unsubmitted draft"/></>;}
+ function Probe(){control=useWorkspaceRefresh();return <><WorkspaceQueryErrors reads={reads} reportOnly={initial}/><WorkspaceQueryErrors reads={secondaryReads}/>{initial&&<WorkspaceQueryError initial read={reads[0]!}/>}<div data-transcript style={{height:100,overflow:'auto'}}><div style={{height:500}}>cached transcript</div></div><textarea defaultValue="unsubmitted draft"/></>;}
  const render=async()=>{flushSync(()=>root.render(<ThemeProvider theme={createPonderosaTheme('light')}><WorkspaceRefreshProvider connection={connection}><Probe/></WorkspaceRefreshProvider></ThemeProvider>));await settle();};
  const compact=()=>[...host.querySelectorAll('button')].filter(b=>b.textContent==='Refresh Delayed'||b.textContent==='Reconnecting'||b.textContent==='Offline');
  const click=async(text:string)=>{const button=[...document.querySelectorAll('button')].find(b=>b.textContent===text);assert(button,`button ${text}`);button.click();await settle();};
@@ -41,21 +40,17 @@ export async function workspaceOutageIncidentMountedRegression():Promise<void>{
   await render();const textarea=host.querySelector('textarea')!,transcript=host.querySelector<HTMLElement>('[data-transcript]')!;transcript.scrollTop=73;const height=transcript.getBoundingClientRect().height;
   reads=reads.map(r=>read(r.resource,failure()));await render();const incident=control.incident;
   assert(control.shared,'independent resource failures corroborate backend outage');assert(host.querySelectorAll('[role=alert]').length===0,'no stack of derivative alerts');assert(compact().length===0,'brief failed reads remain quiet');
-  await time.tick(8000);assert(compact().length===1,'one compact outage indication');await click('Refresh Delayed');
-  const details=document.querySelector('[aria-label="Workspace Update Details"]')!;assert(details.textContent?.includes('Queued Messages')&&details.textContent?.includes('Preferences'),'details identify affected resources');assert(details.textContent?.split('Proxy unavailable').length===2,'proxy diagnostics deduplicated');
+  await time.tick(8000);assert(compact().length===0&&!host.querySelector('[aria-live], [role=status]'),'no outage chrome after the previous delay');
   held=true;control.retry();control.retry();await settle();assert(calls.get('stream')===1&&calls.get('Chat')===1,'coordinated retry latches synchronously');finishRetry();held=false;await settle();
-  await click('Close');reads=reads.map(r=>read(r.resource,failure()));await render();await time.tick(9000);
-  assert(!document.querySelector('[aria-label="Workspace Update Details"]'),'failed polling does not reopen dismissed details');assert(control.incident===incident,'changing error objects retain incident');
+  reads=reads.map(r=>read(r.resource,failure()));await render();await time.tick(9000);
+  assert(compact().length===0,'failed polling still contributes zero chrome');assert(control.incident===incident,'changing error objects retain incident');
   reads=[read('Chat'),...reads.slice(1)];await render();assert(control.shared&&host.querySelectorAll('[role=alert]').length===0,'partial recovery never recreates derivative banners');
   reads=reads.map(r=>read(r.resource));connection={...connection,phaseEvidenceFresh:false};await render();assert(control.shared,'socket/reads without canonical catch-up do not close incident');
   connection={...connection,phaseEvidenceFresh:true};await render();assert(!control.shared&&compact().length===0,'verified recovery clears compact warning promptly');
   assert(host.querySelector('textarea')===textarea&&textarea.value==='unsubmitted draft','draft/editor mount retained');assert(host.querySelector('[data-transcript]')===transcript&&transcript.scrollTop===73&&transcript.getBoundingClientRect().height===height,'transcript identity, scroll and height retained');
-  reads=[read('Chat',failure())];await render();assert(!control.shared&&host.querySelectorAll('[role=alert]').length===1,'isolated 5xx remains local');await click('Close');assert(host.querySelectorAll('[role=alert]').length===0&&host.querySelector('details'),'local dismissal retains reachable recovery');
-  reads=[read('Chat',failure())];await render();assert(host.querySelectorAll('[role=alert]').length===0,'retry/poll cannot undo dismissal');
-  reads=[read('Chat',new ApiTransportError('Connection lost'))];await render();assert(host.querySelectorAll('[role=alert]').length===0,'HTTP and transport transitions belong to the same unresolved availability incident');
-  reads=[read('Chat',new ApiRequestError(503,'Still unavailable'))];await render();assert(host.querySelectorAll('[role=alert]').length===0,'another availability status cannot reopen dismissed feedback');
-  reads=[read('Agent',failure(),'other')];await render();assert(host.querySelectorAll('[role=alert]').length===1,'different owner is not suppressed');reads=[read('Chat',failure())];await render();assert(host.querySelectorAll('[role=alert]').length===0,'returning unresolved owner keeps dismissal');
-  reads=[read('Chat')];await render();reads=[read('Chat',failure())];await render();assert(host.querySelectorAll('[role=alert]').length===1,'new incident after verified exact recovery surfaces again');
+  reads=[read('Chat',failure())];await render();assert(!control.shared&&host.querySelectorAll('[role=alert]').length===0,'isolated background 5xx stays quiet');
+  reads=[read('Chat',new ApiTransportError('Connection lost'))];await render();assert(host.querySelectorAll('[role=alert]').length===0,'transport failure stays quiet');
+  reads=[read('Chat',new ApiRequestError(429,'Retry later'))];await render();assert(host.querySelectorAll('[role=alert]').length===0,'a background rate limit stays quiet');
   reads=[read('Chat'),{...read('Configuration',failure(),'hidden-settings'),active:false}];await render();assert(!control.shared&&compact().length===0,'a retained hidden tab cannot hold the visible view stale');assert(host.querySelectorAll('[role=alert]').length===0,'inactive historical errors stay out of the active view');const hiddenRetries=calls.get('Configuration')??0;control.retry();await settle();assert((calls.get('Configuration')??0)===hiddenRetries,'coordinated Retry excludes inactive historical reads');
   reads=[read('Chat',new ApiRequestError(403,'Access revoked')),read('Agent',failure()),read('Preferences',failure())];await render();assert(host.querySelectorAll('[role=alert]').length===1&&host.textContent?.includes('Access revoked'),'auth remains actionable during outage');await click('Close');reads=[read('Chat',new ApiRequestError(404,'Chat removed')),...reads.slice(1)];await render();assert(host.querySelectorAll('[role=alert]').length===1&&host.textContent?.includes('Chat removed'),'a different definitive blocker is not dismissed with auth');
   reads=[read('Chat')];await render();reads=[read('Chat',new ApiRequestError(403,'New access decision'))];await render();assert(host.querySelectorAll('[role=alert]').length===1,'verified recovery resets independent auth dismissal');
@@ -67,7 +62,8 @@ export async function workspaceOutageIncidentMountedRegression():Promise<void>{
   reads=[read('Chat',failure(),'duplicate'),read('Agent',failure(),'duplicate')];secondaryReads=[read('Chat',undefined,'duplicate'),read('Agent',undefined,'duplicate')];await render();const duplicateIncident=control.incident;await time.tick(1000);assert(control.shared&&control.incident===duplicateIncident,'successful duplicate readers cannot clear failed claims or create a recovery render loop');
   reads=reads.map(read=>({...read,error:undefined,success:true}));await render();assert(!control.shared,'all active duplicate claims must verify recovery');secondaryReads=[];
   initial=true;reads=[{...read('Assistant',failure()),hasData:false},read('Preferences',failure())];await render();assert(host.textContent?.includes('Assistant Could Not Be Loaded')&&host.querySelectorAll('[role=alert]').length===0,'no-cache view has one contained unavailable state');
-  await time.tick(8000);await click('Refresh Delayed');assert(!document.body.textContent?.includes('never synced'),'a remounted hook does not claim browser has never loaded');
+  await time.tick(8000);assert(compact().length===0,'initial failure remains inline');
+  const before=calls.get('Assistant')??0;await click('Retry');assert((calls.get('Assistant')??0)===before+1,'inline retry reaches the blocked read');
  }finally{flushSync(()=>root.unmount());time.restore();host.remove();}
 }
 

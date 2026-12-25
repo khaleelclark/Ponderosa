@@ -743,7 +743,7 @@ test('a stale Branch panel cannot start creation for a new selection or read-onl
 });
 
 // Exercise the real BranchChats props/closures while controlling only hook scheduling and transport.
-async function chatDropdownFixture({viewportWidth=1365}={}){
+async function chatDropdownFixture({viewportWidth=1365,managedBrowserEnabled}={}){
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/branches/BranchChats.tsx',import.meta.url),'utf8');
  const cells=[],queries=[],requests=[],navigations=[];let cursor=0;
  const state=initial=>{const i=cursor++;cells[i]??={value:typeof initial==='function'?initial():initial};return[cells[i].value,next=>{cells[i].value=typeof next==='function'?next(cells[i].value):next}];};
@@ -752,15 +752,17 @@ async function chatDropdownFixture({viewportWidth=1365}={}){
  }},{get:(target,key)=>target[key]??String(key)});
  const selected={id:'selected-outside-page',title:'Selected Chat',branchId:'owner',projectId:'p'},rows=[{...selected,id:'one',title:'Duplicate'},{...selected,id:'two',title:'Duplicate'},{...selected,id:'three',title:'Unique'}];
  const page={data:{pages:[{items:rows}]},isSuccess:true,hasNextPage:true,fetchNextPage:()=>requests.push('next'),refetch:()=>requests.push('retry')},search={...page,data:{pages:[{items:[]}]}};
+ const ownerRead={data:selected},agentRead={},projectRead={data:{id:'p',name:'Fixture project',hostPath:'/synthetic/project'}};
+ const browserContext=await import('../../apps/web/src/components/ProjectBrowserContext.tsx');
  const queryClient={invalidateQueries:async()=>{}},exports={},imports={
   react,'react/jsx-runtime':await import('react/jsx-runtime'),'@mui/material':mui,
   '../../workspaceAvailability':await import('../../apps/web/src/workspaceAvailability.ts'),
   '@tanstack/react-query':{useQueryClient:()=>queryClient,useQuery:options=>options.queryKey[0]==='branch-chat-owner'?{data:selected}:options.queryKey[0]==='project'?{data:{id:'p',name:'Fixture project',hostPath:'/synthetic/project'}}:{},useInfiniteQuery:options=>{queries.push(options);return options.queryKey.includes('search')?search:page}},
   '../ResourceSettingsContext':await import('../../apps/web/src/components/ResourceSettingsContext.tsx'),
   '../WorkspaceReadOnlyContext':await import('../../apps/web/src/components/WorkspaceReadOnlyContext.tsx'),
-  '../ProjectBrowserContext':{...await import('../../apps/web/src/components/ProjectBrowserContext.tsx'),useManagedBrowserOff:value=>value===false},
+  '../ProjectBrowserContext':{...browserContext,useManagedBrowserOff:value=>value===false},
   '../PrimaryHeaderActions':await import('../../apps/web/src/components/PrimaryHeaderActions.tsx'),'../ProjectShell':{ProjectShell:'ProjectShell'},
-  '../../hooks/queries':{useWorkspacePreferences:()=>({data:{}}),useWorkspacePreferencesWriter:()=>({}),useNotificationProjection:()=>({data:{conversations:{}}}),useRoutedAgent:()=>({}),useBranchChatOwner:()=>({data:selected}),useRoutedProject:()=>({data:{id:"p",name:"Fixture project",hostPath:"/synthetic/project"}})},'./BranchNavigation':{useBranchNavigationGuard:()=>()=>true,useBranchDraftGuard(){}},
+  '../../hooks/queries':{useWorkspacePreferences:()=>({data:{managedBrowserEnabled}}),useWorkspacePreferencesWriter:()=>({}),useNotificationProjection:()=>({data:{conversations:{}}}),useRoutedAgent:()=>agentRead,useBranchChatOwner:()=>ownerRead,useRoutedProject:()=>projectRead},'./BranchNavigation':{useBranchNavigationGuard:()=>()=>true,useBranchDraftGuard(){}},
   '../chatCreationAttempts':{readCreationAttempts:()=>[],sameCreationOwner:()=>false},'../../clientId':{createClientId:()=> 'intent'},'../../collections':await import('../../apps/web/src/collections.ts'),
   '../../api/types':{ApiRequestError},'../../api/real':{requestCollectionPage:path=>requests.push(path)},'../../workspaceRecency':{markWorkspaceResourceUsed:async()=>{}}
  };
@@ -768,8 +770,38 @@ async function chatDropdownFixture({viewportWidth=1365}={}){
  const props={branchId:'owner',branchRoute:{branchId:'owner',tab:'chats',chatId:selected.id},engines:[],onNavigate:next=>{navigations.push(next);return true}},walk=node=>Array.isArray(node)?node.flatMap(walk):React.isValidElement(node)?[node,...walk(node.props.children),...walk(node.props.action),...walk(node.props.conversationTitleControl),...walk(node.props.slotProps?.paper?.footer)]:[];
  let nodes;const render=()=>{cursor=0;queries.length=0;nodes=walk(exports.BranchChats(props));};render();
  const control=()=>nodes.find(n=>n.type==='Autocomplete').props;
- return{page,search,selected,rows,props,queries,requests,navigations,render,control,readError:resource=>nodes.find(n=>n.type==='WorkspaceQueryError'&&n.props.read.resource===resource)?.props.read,workspace:()=>nodes.find(n=>n.type==='ProjectShell').props,button:label=>nodes.find(n=>n.type==='Button'&&n.props.children===label).props};
+ return{page,search,selected,rows,props,ownerRead,agentRead,projectRead,queries,requests,navigations,render,control,browser:()=>nodes.find(n=>n.type===browserContext.ProjectBrowserContext.Provider)?.props.value,readError:resource=>nodes.find(n=>n.type==='WorkspaceQueryError'&&n.props.read.resource===resource)?.props.read,workspace:()=>nodes.find(n=>n.type==='ProjectShell')?.props,button:label=>nodes.find(n=>n.type==='Button'&&n.props.children===label).props};
 }
+
+test('linked Chat keeps exact cached ownership for transient reads and still fences definitive failures',async()=>{
+ const f=await chatDropdownFixture({managedBrowserEnabled:false});
+ f.props.standalone=true;
+ f.props.branchRoute.workspace={kind:'agent',agentId:'agent',projectId:'p'};
+ f.agentRead.data={agent:{id:'agent',projectId:'p',conversationId:f.selected.id}};
+ const transient=new ApiRequestError(502,'Proxy unavailable');
+ for(const query of [f.ownerRead,f.agentRead,f.projectRead])Object.assign(query,{isError:true,error:transient});
+ f.render();
+ assert.equal(f.workspace()?.route.agentId,'agent');
+ const browser=f.browser();
+ assert.equal(browser.managedBrowserOff,true);
+ browser.open('https://example.invalid/');
+ browser.openAgent('agent','run');
+ assert.deepEqual(f.navigations,[],'Neither Browser callback may navigate while installation policy is off');
+ for(const query of [f.ownerRead,f.agentRead,f.projectRead]){
+  query.error=new ApiRequestError(403,'Access denied');
+  f.render();
+  assert.equal(f.workspace(),undefined,'Definitive authority failure cannot reuse the cached owner');
+  query.error=transient;
+ }
+ const agent=f.agentRead.data.agent;
+ for(const [owner,key,value] of [[f.ownerRead.data,'id','foreign-chat'],[f.ownerRead.data,'branchId','foreign-branch'],[f.ownerRead.data,'executionId','foreign-execution'],[f.ownerRead.data,'projectId','foreign-project'],[agent,'projectId','foreign-project'],[agent,'conversationId','foreign-chat']]){
+  const original=owner[key];
+  owner[key]=value;
+  f.render();
+  assert.equal(f.workspace(),undefined,`Transient failure cannot admit a different ${key}`);
+  owner[key]=original;
+ }
+});
 
 test('Chat dropdown retains an unloaded selected owner, uses server search and disambiguates only duplicate names',async()=>{
  const f=await chatDropdownFixture(),a=f.control();assert.equal(a.value.id,f.selected.id);assert.equal(a.inputValue,'Selected Chat');assert.equal(a.options.some(c=>c.id===f.selected.id),false);
@@ -1061,7 +1093,7 @@ test('scoped header usage stays with the nested owner across outer remounts and 
  removeLater();assert.equal(active(),outer);removeOuter();assert.equal(active(),undefined,'The existing fallback can take over');
  const compactTrigger=()=>null,removeCompact=scopedRegister(nested,0,compactTrigger);active();assert.equal(scope.activeRegistration.renderTrigger,compactTrigger,'The same scoped registration carries the existing usage renderer');removeCompact();
  assert.ok(!source.includes('createPortal(notifications,'),'The shared usage owner no longer has a duplicate notification slot');
- let feedback;function findFeedback(node){if(ts.isJsxExpression(node)&&node.expression?.getText(ast).includes('createPortal(workspaceStatus,'))feedback=node.expression.getText(ast);ts.forEachChild(node,findFeedback)}findFeedback(provider);scope.workspaceStatus='Connection/recovery notice';scope.fallbackOutlet=outer;scope.createPortal=(child,target)=>({child,target});active();assert.ok(execute(feedback),'Compact presentation retains connection and uncertain-creation recovery notices');
+ let feedback;function findFeedback(node){if(ts.isJsxExpression(node)&&node.expression?.getText(ast).includes('createPortal(creationRecovery,'))feedback=node.expression.getText(ast);ts.forEachChild(node,findFeedback)}findFeedback(provider);scope.creationRecovery='Recover Earlier Chat';scope.fallbackOutlet=outer;scope.createPortal=(child,target)=>({child,target});active();assert.ok(execute(feedback),'Compact presentation retains uncertain-creation recovery');
 
 
 });

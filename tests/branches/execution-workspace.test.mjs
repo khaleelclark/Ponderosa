@@ -343,6 +343,7 @@ function liveOutputFixture(){
   if(name==='../activity/ActivityOutput')return {RunOutputFullText:props=>props.render(props.segment.text)};
   if(name==='../../hooks/queries')return {useAgent:id=>{calls.push(['query',id]);return {data,error:data.error}}};
   if(name==='../../hooks/useAgentStream')return {useAgentStream:(agentId,projectId)=>{calls.push(['stream',agentId,projectId]);return connection}};
+  if(name==='../../workspaceAvailability')return {retryableWorkspaceReadFailure:error=>error?.status===502};
   throw Error('Unexpected live output dependency '+name);
  }};
  vm.runInNewContext(ts.transpileModule(liveOutputSource,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText,scope);
@@ -361,7 +362,8 @@ test('real Branch live-output view renders incremental exact-Run response teleme
 
 test('live output keeps exact cached Run text while reconnecting and reconciles canonical replacement without duplicate deltas',()=>{
  const f=liveOutputFixture();f.data.runOutput=[{id:'live',executionId:'scheduler-a',kind:'response',text:'Retained prefix'}];
- f.connection.connectionStatus='reconnecting';let html=f.render();assert.match(html,/Retained prefix/);assert.match(html,/Live updates unavailable/);
+ f.connection.connectionStatus='reconnecting';let html=f.render();assert.match(html,/Retained prefix/);assert.doesNotMatch(html,/Live updates unavailable|Connecting…/);
+ f.data.error=Object.assign(Error('Temporary proxy failure'),{status:502});assert.doesNotMatch(f.render(),/Temporary proxy failure/);
  f.data.runOutput=[{id:'canonical',executionId:'scheduler-a',kind:'response',text:'Retained prefix complete',completed:true}];f.connection.connectionStatus='live';html=f.render();assert.match(html,/Retained prefix complete/);assert.equal((html.match(/Retained prefix/g)??[]).length,1);assert.doesNotMatch(html,/unavailable/);
  f.target.runId='new-run';assert.doesNotMatch(f.render(),/Retained prefix/);
  f.data.error=Error('Exact controlled projection read failure');assert.match(f.render(),/Exact controlled projection read failure/);

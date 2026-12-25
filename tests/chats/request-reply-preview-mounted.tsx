@@ -281,6 +281,30 @@ async function replyStreamPrepend(displacement:number):Promise<void>{await fixtu
  assert(away()>10&&latest()&&anchor.closest('article')?.id.startsWith('message-past-'),
   'The settled witness is earlier history and the product remains in reading mode');
  const delta=()=>anchor.getBoundingClientRect().top-region.getBoundingClientRect().top-offset;
+ if (!displacement) {
+  const composer = document.createElement('textarea');
+  composer.value = 'Retained draft';
+  f.host.append(composer);
+  composer.focus({preventScroll:true});
+  composer.setSelectionRange(2, 6);
+  const image = new Image();
+  region.querySelector('.chat-message-body')!.append(image);
+  image.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="40" height="120"/>';
+  const previousHeight=region.style.height;
+  region.style.height='300px';
+  region.style.flexShrink='0';
+  try {
+   await image.decode(); await settle();
+   assert(image.height===120&&Math.abs(delta())<=2,'Late image above the reader preserves the historical anchor at reduced viewport height');
+   f.wake();
+   await settle();
+   assert(document.activeElement===composer&&composer.value==='Retained draft'&&composer.selectionStart===2&&composer.selectionEnd===6,'Viewport change keeps draft focus and selection');
+  } finally {
+   region.style.height=previousHeight;region.style.removeProperty('flex-shrink');composer.remove();
+  }
+  await settle();
+  assert(Math.abs(delta())<=2,'Restoring viewport height keeps the same reading anchor');
+ }
  const prefix=[{...history[0],id:'prepended',communicationEventId:'prepended',seq:1,text:'Earlier page\n\n'+('Older readable prose. '.repeat(25)),createdAt:new Date(Date.parse(stamp)-200000).toISOString()}];
  render(prefix,false);const immediate=delta();await settle();
  await checkpoint('reading-after-prepend');

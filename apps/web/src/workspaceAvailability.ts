@@ -4,6 +4,10 @@ import {ApiRequestError,ApiTransportError} from './api/types';
 export function availabilityFailure(error: unknown): boolean {
   return error instanceof ApiTransportError || error instanceof ApiRequestError && error.status>=500&&error.status<=504;
 }
+/** Background reads recover quietly through transient availability and rate limits. */
+export function retryableWorkspaceReadFailure(error: unknown): boolean {
+  return availabilityFailure(error) || error instanceof ApiRequestError && error.status === 429;
+}
 export function resourceUnavailable(error: unknown): boolean {
   return error instanceof ApiRequestError && [401, 403, 404, 410].includes(error.status);
 }

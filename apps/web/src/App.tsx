@@ -18,7 +18,6 @@ import { ApiRequestError } from "./api/types";
 import {useWorkspaceSidebarNavigation} from "./components/useWorkspaceSidebarState";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { WorkspaceErrorBoundary } from "./components/WorkspaceErrorBoundary";
-import { WorkspaceConnectionNotice } from "./components/WorkspaceConnectionNotice";
 import { WorkspaceRefreshProvider } from "./components/WorkspaceRefreshContext";
 import { WorkspaceConnectionProvider } from "./components/WorkspaceConnectionContext";
 import {
@@ -774,12 +773,9 @@ export default function App({
               <WorkspaceConnectionProvider value={workspaceConnection}>
               <PrimaryHeaderActionsProvider
                 suppressChrome={route.kind === "assistant"}
-                workspaceStatus={<>
-                  {route.kind !== "assistant" && <WorkspaceConnectionNotice connection={workspaceConnection} hasSavedData={projectsQuery.data !== undefined && enginesQuery.data !== undefined} />}
-                  <ChatCreationRecovery key={JSON.stringify(route)}
+                creationRecovery={<ChatCreationRecovery key={JSON.stringify(route)}
                     activeCreationKey={route.kind === "create" && route.resource === "chat" ? route.creationKey : undefined}
-                    onCreated={(projectId, conversationId, continuation) => navigateWorkspace({ kind: "conversation", projectId, conversationId, ...continuation })} />
-                </>}
+                    onCreated={(projectId, conversationId, continuation) => navigateWorkspace({ kind: "conversation", projectId, conversationId, ...continuation })} />}
                 preferredProvider={defaultUsageProvider}
                 onOpenProviderSettings={() =>
                   navigateWorkspace({ kind: "settings", section: "providers" })

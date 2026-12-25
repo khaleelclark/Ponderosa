@@ -2,7 +2,7 @@ import {createClientId} from "../clientId";
 import {productApiPath} from "../api/productScope";
 import {useMutationNotification} from "./MutationNotifications";
 import {WorkspaceQueryError} from "./WorkspaceQueryError";
-import {workspaceRead,availabilityFailure} from "../workspaceAvailability";
+import {workspaceRead,availabilityFailure,retryableWorkspaceReadFailure} from "../workspaceAvailability";
 import {ConversationChromeContext} from './ConversationChromeContext';
 import {PrimaryHeaderActionsOutlet} from './PrimaryHeaderActions';
 import SettingsOutlinedIcon from '@mui/icons-material/SettingsOutlined';
@@ -26,7 +26,6 @@ import type {BranchRoute} from '../branchesRouting';
 import {ponderosaSurfaceVariables,createPonderosaTheme,type ColorMode} from '../theme';
 import {BranchChats} from './branches/BranchChats';
 import {AssistantTasks} from './AssistantTasks';
-import {WorkspaceConnectionNotice} from './WorkspaceConnectionNotice';
 import {WorkspaceRefreshProvider} from './WorkspaceRefreshContext';
 import {WorkspaceConnectionProvider} from './WorkspaceConnectionContext';
 import {useWorkspaceStream} from '../hooks/useWorkspaceStream';
@@ -99,7 +98,8 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
  },[assistant,hasAssistant,savedTimeZone,client]);
  const output=useQuery({queryKey:['output-app',id],enabled:!assistant&&Boolean(id),retry:false,queryFn:({signal})=>requestJson<OutputAgentAppDto>(`/api/branches/output-apps/${encodeURIComponent(id!)}`,{signal}),refetchInterval:15000});
  const engines=useQuery({queryKey:['output-app-engines'],queryFn:()=>realApi.listEngines()});
- const app=assistant?(status.isError?undefined:status.data?.app):output.data;
+ // A transient status read must not change ownerKey or unmount the saved conversation.
+ const app=assistant?(status.isError&&!retryableWorkspaceReadFailure(status.error)?undefined:status.data?.app):output.data;
  const displayName=app?.title??(assistant?'Assistant':'Chat');
  useEffect(()=>{if(assistant)document.title=`${displayName} · Ponderosa`;},[assistant,displayName]);
  const ownerKey=app?`${app.branchId}:${app.projectId}:${app.chatId}:${app.agentId}`:'';
@@ -225,7 +225,6 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
    <Box sx={{display:'flex',alignItems:'center',minWidth:0}}>
     {embedded?<><MobileNavigationButton/>{returnTo&&<Tooltip title="Back To Your Chat"><IconButton href={returnTo} aria-label="Back To Your Chat" onClick={event=>{if(!confirmUnsavedNavigation())event.preventDefault();}} sx={{width:44,height:44}}><ArrowBackIosNewIcon sx={{fontSize:20}}/></IconButton></Tooltip>}</>:<Button variant="text" href="/home" color="inherit" sx={{minHeight:44}}>Ponderosa</Button>}
     <Box ref={setBrowserActionHost} sx={{minWidth:0}}/>
-    {assistant&&<WorkspaceConnectionNotice connection={connection} hasSavedData={Boolean(app)}/>}
    </Box>
    <Box data-conversation-contact sx={{flex:1,minWidth:0,textAlign:assistant?'center':undefined}}>
     <Typography component="h1" sx={{fontWeight:650,fontSize:'1rem',minWidth:0}}>
@@ -239,7 +238,6 @@ export function OutputAgentApp({colorMode,onToggleColorMode,embedded=false,retur
     <Box ref={setStatusHost} sx={{minWidth:0,maxWidth:assistant?'100%':260,'& .MuiStack-root':{flexWrap:'nowrap'},'& .MuiTypography-root':{overflow:'hidden',textOverflow:'ellipsis'}}}/></Box>
    <Box sx={{display:'flex',alignItems:'center',justifyContent:'flex-end',minWidth:0}}>
     {app&&route&&(route.workspace?.kind!=='agent'||route.workspace.agentId!==app.agentId)&&<Button color="inherit" variant="text" onClick={()=>setRoute({branchId:app.branchId,tab:'chats',chatId:app.chatId,workspace:{kind:'agent',projectId:app.projectId,agentId:app.agentId,view:'chat'}})}>Back To Chat</Button>}
-    {!assistant&&<WorkspaceConnectionNotice connection={connection} hasSavedData={Boolean(app)}/>}
     <Box ref={setCallActionsHost} sx={{display:'flex',alignItems:'center',flexShrink:0,'&:empty':{display:'none'}}}/>
     <Box sx={{display:{xs:'none',sm:'flex'},...(assistant?{"@container (max-width: 700px)":{display:"none"}}:{})}}><PrimaryHeaderActionsOutlet/></Box>
     {assistant&&app&&<AssistantTasks key={ownerKey} agentId={app.agentId}/>}
