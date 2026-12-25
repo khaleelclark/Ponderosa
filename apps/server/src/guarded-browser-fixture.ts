@@ -1,3 +1,4 @@
+import { managedBrowserDisabled } from "./browser-security.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync, writeJsonAtomic } from "@ponderosa/native-host/fs";
@@ -142,6 +143,9 @@ export function registerGuardedFixtureRoute(
     },
   }, async (request, reply) => {
     const body = request.body as Record<string, unknown> | null;
+    if (manager.managedBrowserEnabled === false && body?.kind !== "read_attempt" && body?.kind !== "close") {
+      return reply.code(503).send(managedBrowserDisabled);
+    }
     if (!body || !["capabilities", "bind", "prepare", "submit", "read_attempt", "close"].includes(body.kind as string) ||
         ![body.agentId, body.runId, body.conversationId].every(value => typeof value === "string" && id.test(value))) {
       return reply.code(400).send({ status: "blocked" });

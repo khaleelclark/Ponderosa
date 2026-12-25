@@ -177,6 +177,11 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
     resolveUploadArtifact,
     browserProfiles,
     browserAdmissionAllowed,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    enabled,
   );
   const projectBrowserGrants = new Map<string, ProjectBrowserGrant>();
   const service = enabled && !driverFactory && browserServiceSocket
@@ -285,6 +290,7 @@ export function createBrowserAuthority(context: BrowserAuthorityContext) {
     operatorRecordingAuthority,
     context.assertRecoveredBeforeOpen,
     service ? verifyManagedBrowserBroker : undefined,
+    enabled,
   );
 
   function browserScopeForRun(agentId: string, run: Pick<ActiveRun, "runId" | "conversationId">): BrowserScope | undefined {

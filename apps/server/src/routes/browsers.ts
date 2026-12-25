@@ -28,7 +28,7 @@ import {
 import { BrowserProfileError, type BrowserProfileAuthority } from "../browser-profile-authority.js";
 import { registerLocalBrowserRoutes } from "./local-browsers.js";
 import { createHostedDesktopAccess } from "../hosted-desktop-access.js";
-import { validateBrowserUrl } from "../browser-security.js";
+import { managedBrowserDisabled, validateBrowserUrl } from "../browser-security.js";
 import { SAVED_BROWSER_SCOPE_ID } from "@ponderosa/core";
 
 export type ProjectBrowserGrant = {
@@ -64,6 +64,16 @@ interface BrowserRoutesContext {
   ): ActiveProjectBrowserController | undefined;
 }
 
+const projectBrowserRoute = "/api/projects/:projectId/browser";
+const browserRoute = "/api/projects/:projectId/agents/:id/runs/:runId/browser";
+const savedAccessRoute = "/api/projects/:projectId/saved-browser-access";
+const browserProfilesRoute = "/api/projects/:projectId/browser-profiles";
+const browserMetadataRoutes = new Set([
+  projectBrowserRoute, browserRoute, savedAccessRoute, browserProfilesRoute,
+  "/api/projects/:projectId/browser-sessions", `${projectBrowserRoute}/preferences`,
+  "/api/projects/:projectId/agents/:agentId/browser-location", "/api/projects/:projectId/agents/:agentId/browser-preference",
+]);
+
 type BrowserRouteParams = { projectId: string; id: string; runId: string };
 
 function browserRouteError(reply: FastifyReply, error: unknown) {
@@ -87,8 +97,17 @@ export function registerBrowserRoutes(
   // Namespace-only clients resolve solely through explicit canonical metadata.
   // Agent/Run paths retain their namespace locator and exact Run validation.
   app.addHook("preHandler", async (request, reply) => {
-    const route = request.routeOptions.url;
-    if (!browserRouteUsesOwnerHandle(route)) return;
+    const route = request.routeOptions.url ?? "";
+    const usesOwner = browserRouteUsesOwnerHandle(route);
+    if (context.projectBrowserSessions.managedBrowserEnabled === false &&
+        (usesOwner || route === browserRoute || route?.startsWith(`${browserRoute}/`)) &&
+        !route.startsWith("/api/projects/:projectId/local-browser")) {
+      const metadata = (request.method === "GET" || request.method === "HEAD") && browserMetadataRoutes.has(route);
+      const close = (request.method === "DELETE" && (route === projectBrowserRoute || route === browserRoute)) ||
+        (request.method === "POST" && route === `${projectBrowserRoute}/close`);
+      if (!metadata && !close) return reply.code(503).send(managedBrowserDisabled);
+    }
+    if (!usesOwner) return;
     const params = request.params as { projectId: string; agentId?: string };
     try {
       const queryChat = (request.query as { conversationId?: string }).conversationId;
@@ -245,7 +264,6 @@ export function registerBrowserRoutes(
     }
     return { kind: "none", conversationId: projectBrowserScope(projectId).conversationId };
   });
-  const savedAccessRoute = "/api/projects/:projectId/saved-browser-access";
   app.get<{ Params: { projectId: string } }>(savedAccessRoute, async (request, reply) => {
     const projectId = request.params.projectId;
     if (!chatExists(projectId) || projectDeletionInProgress(projectId)) return reply.code(404).send({ error: "Chat is unavailable." });
@@ -296,7 +314,6 @@ export function registerBrowserRoutes(
     return undefined;
   };
 
-  const browserProfilesRoute = "/api/projects/:projectId/browser-profiles";
   app.get<{ Params: { projectId: string } }>(browserProfilesRoute, async (request, reply) => {
     if (!projectExists(request.params.projectId)) return reply.code(404).send({ error: "project not found" });
     try { return browserProfiles.listProfiles(request.params.projectId); }
@@ -353,16 +370,15 @@ export function registerBrowserRoutes(
       } catch (error) { return browserRouteError(reply, error); }
     },
   );
-  const projectBrowserRoute = "/api/projects/:projectId/browser";
   app.get<{ Params: { projectId: string } }>(`${projectBrowserRoute}/preferences`, async (request, reply) => {
     if (!projectExists(request.params.projectId)) return reply.code(404).send({ error: "chat not found" });
     const scope = projectBrowserScope(request.params.projectId);
     return { owner: scope.owner, rememberSignIns: browserProfiles.preference(browserOwnerId(scope.owner!), scope.agentId).mode === "trusted" };
   });
-  const desktop = createHostedDesktopAccess(app.server);
+  const desktop = projectBrowserSessions.managedBrowserEnabled === false ? undefined : createHostedDesktopAccess(app.server);
   // Upgraded desktop sockets keep Node's HTTP server open. Fastify waits for
   // server.close() before onClose, so release them during preClose instead.
-  app.addHook("preClose", async () => { desktop.close(); });
+  app.addHook("preClose", async () => { desktop?.close(); });
   app.post<{ Params: { projectId: string }; Body: { action?: string; expectedControlEpoch?: number; sessionId?: string; width?: number; height?: number } }>(`${projectBrowserRoute}/manual`, async (request, reply) => {
     const projectId = request.params.projectId;
     const blocked = projectMutationGuard(projectId, reply);
@@ -394,6 +410,7 @@ export function registerBrowserRoutes(
         const origin = request.headers.origin;
         if (!origin || new URL(origin).host !== request.headers.host) return reply.code(403).send({ error: "A same-origin desktop connection is required." });
         reply.header("Cache-Control", "no-store");
+        if (!desktop) return reply.code(503).send(managedBrowserDisabled);
         return desktop.issue(origin, () => {
           if (!projectExists(projectId) || projectDeletionInProgress(projectId)) throw new Error("Browser access revoked");
           return projectBrowserSessions.manualDesktopSocket(scope, body.sessionId!, epoch);
@@ -411,7 +428,7 @@ export function registerBrowserRoutes(
     const scope = projectBrowserScope(request.params.projectId);
     const session = projectBrowserSessions.get(scope.agentId);
     if (!session) return reply.code(404).send({ error: "project browser has not been opened" });
-    if (session.location === "local" && session.status === "ready") {
+    if (projectBrowserSessions.managedBrowserEnabled !== false && session.location === "local" && session.status === "ready") {
       try { return projectBrowserDto(request.params.projectId, await projectBrowserSessions.refreshLocalPages(scope)); }
       catch (error) { return browserRouteError(reply, error); }
     }
@@ -808,8 +825,6 @@ export function registerBrowserRoutes(
     },
   );
   registerPreviewStream(`${projectBrowserRoute}/frame-stream`, projectBrowserSessions, params => projectBrowserScope(params.projectId));
-
-  const browserRoute = "/api/projects/:projectId/agents/:id/runs/:runId/browser";
 
   app.get<{
     Params: { projectId: string };

@@ -8,6 +8,11 @@ const SENSITIVE_COMPACT_QUERY_NAMES = new Set([
 const SENSITIVE_TEXT_ASSIGNMENT = /(\b(?:access[_ -]?token|refresh[_ -]?token|id[_ -]?token|session[_ -]?token|authorization[_ -]?code|oauth[_ -]?code|client[_ -]?secret|api[_ -]?key|password|token)\b\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&#]+)/gi;
 const BEARER_CREDENTIAL = /(\bbearer\s+)([a-z0-9._~+/=-]{8,})/gi;
 
+export const managedBrowserDisabled = {
+  code: "managed_browser_disabled",
+  error: "Managed browsing is disabled on this installation.",
+} as const;
+
 export class BrowserSessionError extends Error {
   constructor(
     message: string,

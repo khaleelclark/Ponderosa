@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createServer as createHttpServer } from 'node:http';
 import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
@@ -14,7 +17,16 @@ import { createServer } from '../../apps/server/dist/app.js';
 import { BrowserLaunchCgroup } from '../../apps/server/dist/browser-launch-cgroup.js';
 import { chromeBrowserDriverFactory } from '../../apps/server/dist/chrome-cdp-driver.js';
 import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
-import { until } from '../shared/fixture.mjs';
+import { fixture as schedulerFixture, until } from '../shared/fixture.mjs';
+import { createBrowserAuthority } from '../../apps/server/dist/browser-authority.js';
+import { registerBrowserRoutes } from '../../apps/server/dist/routes/browsers.js';
+import { registerComputerUseRoutes } from '../../apps/server/dist/routes/computer-use.js';
+import { registerGuardedFixtureRoute } from '../../apps/server/dist/guarded-browser-fixture.js';
+import { registerGuardedFormRoute } from '../../apps/server/dist/guarded-browser-form.js';
+import { registerGuardedHostedSubmit } from '../../apps/server/dist/guarded-hosted-submit.js';
+import { LocalBrowserHub } from '../../apps/server/dist/local-browser-hub.js';
+
+const fastify = createRequire(new URL('../../apps/server/package.json', import.meta.url))('fastify');
 
 const options = { skip: process.platform === 'win32', timeout: 30_000 };
 
@@ -458,4 +470,204 @@ test('receipt retirement requires exclusive supported writer custody', options, 
   await f.startApp();
   await assert.rejects(readFile(checkpoint), { code: 'ENOENT' });
   assert.equal((await f.api('POST', '/api/deployment/resume')).leasingRuns, true);
+});
+
+test('managed browser off stays offline and preserves the unresolved checkpoint', options, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pbr-off-'));
+  const dataDir = path.join(root, 'data'), socket = path.join(root, 'stale.sock');
+  const store = new AgentStore(dataDir);
+  const traffic = [];
+  const broker = createHttpServer(async (request, response) => {
+    let raw = '';
+    for await (const chunk of request) raw += chunk;
+    const { operation, ownerProtocol } = JSON.parse(raw);
+    traffic.push(operation);
+    response.end(JSON.stringify({ result: { ownerProtocol, lease: 'inert-stale-lease', sessions: [] } }));
+  });
+  const authorities = [];
+  t.after(async () => {
+    try {
+      for (const authority of authorities) authority.browserProfiles.close();
+      store.close();
+      if (broker.listening) await new Promise(resolve => broker.close(resolve));
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  const context = {
+    dataDir, store, assets: {}, activeRuns: new Map(), publish() {}, logWarn() {},
+    managedBrowserPolicy: {mode: "off", source: "environment"},
+    assertRecoveredBeforeOpen() {}, async verifyManagedBrowserBroker() {},
+  };
+  const checkpointDir = path.join(dataDir, 'retained-browser-sessions');
+  await mkdir(checkpointDir, { recursive: true });
+  const checkpoint = path.join(checkpointDir, `${randomUUID()}.json`);
+  const retained = Buffer.from('{"fixture":"ambiguous retained custody"}');
+  await writeFile(checkpoint, retained, { mode: 0o600 });
+
+  for (const stale of [true, false]) {
+    if (stale) {
+      broker.listen(socket);
+      await once(broker, 'listening');
+    } else await new Promise(resolve => broker.close(resolve));
+    const authority = createBrowserAuthority({ ...context, browserServiceSocket: socket });
+    authorities.push(authority);
+    await authority.restoreSharedBrowsers();
+    assert.deepEqual(traffic, [], 'broker traffic while off');
+    assert.equal(authority.verifyBrowserBrokerLease, undefined);
+    assert.equal(await authority.verifyRetainedBrowserCustody(), false);
+    assert.deepEqual(await readFile(checkpoint), retained);
+  }
+});
+
+test('managed browser off fences exact stale action routes while keeping historical reads and Desktop cleanup', options, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pbr-routes-off-'));
+  const dataDir = path.join(root, 'data');
+  const store = new AgentStore(dataDir);
+  const project = store.createProject({ label: 'Synthetic scope', hostPath: root, defaultEngine: 'codex' });
+  const chat = store.createConversation(project.id, { title: 'Synthetic Chat' });
+  const owner = { version: 1, kind: 'chat', conversationId: chat.id };
+  const ownerKey = chatBrowserOwnerId(chat.id);
+  const agentId = 'inert-agent', runId = 'inert-run', sessionId = randomUUID();
+  const runScope = { owner, projectId: project.id, conversationId: chat.id, agentId, runId };
+  const scope = { ...runScope, agentId: ownerKey, runId: `chat:v1:${chat.id}` };
+  const savedScope = { ...scope, owner: { version: 1, kind: 'saved' }, agentId: 'project-browser:saved-browser' };
+  const token = 'k'.repeat(43);
+  const hash = createHash('sha256').update(token).digest('hex');
+  const extensionOrigin = `chrome-extension://${'a'.repeat(32)}`;
+  const fixtureEnv = {
+    PONDEROSA_GUARDED_FIXTURE_ORIGIN: 'http://127.0.0.1:1',
+    PONDEROSA_GUARDED_FORM_ORIGINS: 'http://127.0.0.1:1',
+    PONDEROSA_GUARDED_FIXTURE_SCOPE: `${project.id}:${chat.id}:${agentId}`,
+    PONDEROSA_GUARDED_FIXTURE_TOKEN_SHA256: hash,
+    PONDEROSA_GUARDED_HOSTED_SUBMIT_TOKEN_SHA256: hash,
+    PONDEROSA_CHROME_SHARING_EXTENSION_ORIGIN: extensionOrigin,
+  };
+  const savedEnv = Object.fromEntries(Object.keys(fixtureEnv).map(key => [key, process.env[key]]));
+  Object.assign(process.env, fixtureEnv);
+  const effects = [];
+  const attempt = async () => { effects.push('driver'); throw new Error('Synthetic driver refused launch'); };
+  const authority = createBrowserAuthority({
+    dataDir, store, assets: {}, activeRuns: new Map(), publish() {}, logWarn() {},
+    driverFactory: attempt, managedBrowserPolicy: {mode: "off", source: "environment"},
+    assertRecoveredBeforeOpen() {}, async verifyManagedBrowserBroker() {},
+  });
+  const { browserSessions, projectBrowserSessions, browserProfiles } = authority;
+  const app = fastify({ logger: false });
+  t.after(async () => {
+    try { await app.close(); await browserSessions.closeAll('fixture_done'); await projectBrowserSessions.closeAll('fixture_done'); }
+    finally {
+      browserProfiles.close();
+      store.close();
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  const profile = browserProfiles.createProfile(ownerKey, 'Retained fixture profile', project.id);
+  browserProfiles.promoteSavedBrowser(ownerKey, profile.id);
+  browserProfiles.setSavedBrowserAccess(project.id, agentId, true);
+  const hub = new LocalBrowserHub();
+  const pairing = hub.pairing(ownerKey, undefined, undefined, true);
+  const chrome = hub.claim(pairing.code, { url: 'about:blank', title: 'Fixture', instanceId: randomUUID() },
+    () => true);
+  registerBrowserRoutes(app, {
+    ...authority, localBrowserHub: hub, projectExists: () => true, agentExists: () => true,
+    projectDeletionInProgress: () => false, agentDeletionInProgress: () => false,
+    operatorBrowserScope: () => runScope,
+    browserOwnerForAgent: () => ownerKey,
+    projectBrowserScope: key => key === 'saved-browser' ? savedScope : scope,
+    liveSseClosures: new Set(), getProjectBrowserGrant: () => ({ agentId, runId, browser: 'chrome_with_pine_fallback' }),
+    setProjectBrowserGrant() { effects.push('grant'); }, deleteProjectBrowserGrant() { effects.push('revoke'); },
+    activeProjectBrowserController: () => ({ grant: { agentId, runId }, privateScope: () => runScope }),
+  });
+  assert.equal(app.server.listenerCount('upgrade'), 0, 'no hosted desktop upgrade handler while off');
+  const guardedScope = () => ({ ...scope, actorAgentId: agentId, actorRunId: runId });
+  registerGuardedFixtureRoute(app, dataDir, projectBrowserSessions, guardedScope);
+  registerGuardedFormRoute(app, dataDir, projectBrowserSessions, guardedScope, async () => {
+    effects.push('approval');
+    return () => true;
+  });
+  registerGuardedHostedSubmit(app, dataDir, projectBrowserSessions, guardedScope);
+
+  // Exercise the authority route with an inert authenticated Run. Desktop is
+  // represented by a controlled session, so neither macOS nor a window opens.
+  const run = { runId, messageCapability: token };
+  let desktop = { id: sessionId, app: 'browser' };
+  registerComputerUseRoutes(app, {
+    store: { sqlite: store.sqlite, getAgent: () => ({ id: agentId }) },
+    workspace: { getPreferences: () => ({ computerUseEnabled: true }) },
+    activeRuns: new Map([[agentId, run]]), capabilities: new Map([[token, { agentId }]]),
+    managedBrowserEnabled: false, ownsRun: () => true, browserProfiles,
+    available: () => { effects.push('Computer Use availability'); return true; },
+    sessions: {
+      statuses: () => [desktop], byAgent: () => desktop, byOperator: () => desktop,
+      frame: async () => { effects.push(desktop.app); return { png: Buffer.from('inert-frame'), view: {} }; },
+      stop: async () => { effects.push('explicit stop'); },
+    },
+  });
+
+  const chatBrowser = `/api/projects/${ownerKey}/browser`;
+  const savedBrowser = '/api/projects/saved-browser/browser';
+  const runBrowser = `/api/projects/${project.id}/agents/${agentId}/runs/${runId}/browser`;
+  const localBrowser = `/api/projects/${ownerKey}/local-browser`;
+  const body = { owner: 'agent', agentId, sessionId, expectedControlEpoch: 1 };
+  const headers = { authorization: `Bearer ${token}` };
+  const disabled = (status, json, label) => {
+    assert.equal(status, 503, label);
+    assert.equal(json.code, 'managed_browser_disabled', label);
+  };
+  for (const [method, url, payload, extraHeaders] of [
+    ['POST', chatBrowser, { url: 'https://fixture.invalid/', rememberSignIns: true }],
+    ['POST', savedBrowser, {}],
+    ['POST', runBrowser, {}],
+    ['POST', `${chatBrowser}/reconnect`, {}],
+    ['POST', `${chatBrowser}/manual`, { action: 'ticket', ...body }],
+    ['PUT', `${chatBrowser}/control`, { ...body, browser: 'chrome_with_pine_fallback', currentOrNext: true }],
+    ['PUT', `${savedBrowser}/control`, body],
+    ['POST', `${chatBrowser}/promote`, { ...body, confirmInstanceSharing: true }],
+    ['POST', `${localBrowser}/pair`, { mode: 'chrome' }],
+    ['POST', `${localBrowser}/${chrome.connection.id}/connect`, {}],
+    ['POST', '/api/local-browser/claim', { code: hub.pairing(ownerKey, undefined, undefined, true).code, url: 'about:blank',
+      title: 'Inert Chrome', protocolVersion: 5, paused: true, instanceId: randomUUID() }, { origin: extensionOrigin }],
+    ...['poll', 'result', 'state', 'detached'].map(action => ['POST', `/api/local-browser/connections/${chrome.connection.id}/${action}`,
+      { paused: false, epoch: 1, shareAllWindows: true, id: sessionId, failed: false }, { 'x-ponderosa-local-browser-token': chrome.token }]),
+    ['POST', `${runBrowser}/input`, { ...body, kind: 'click' }],
+    ['POST', `${chatBrowser}/upload`, { ...body, artifactId: 'inert-file' }],
+    ['GET', `${chatBrowser}/frame-stream`],
+    ['GET', `${runBrowser}/frame`],
+    ['POST', `${chatBrowser}/observations/recording/start`, body],
+    ['POST', `${runBrowser}/observations/recording/stop`, { ...body, recordingId: sessionId }],
+    ['POST', '/api/agent-computer-use', { operation: 'open', app: 'browser', url: 'https://fixture.invalid/' }, headers],
+    ['POST', '/api/agent-computer-use', { operation: 'inspect' }, headers],
+    ['GET', `/api/computer-use/frame?sessionId=${sessionId}`],
+  ]) {
+    const response = await app.inject({ method, url, payload, headers: extraHeaders });
+    disabled(response.statusCode, response.statusCode === 503 ? response.json() : {}, `${method} ${url}`);
+  }
+  const address = await app.listen({ host: '127.0.0.1', port: 0 });
+  const guardedPaths = ['/internal/guarded-browser-fixture', '/internal/guarded-hosted-submit'];
+  if (process.arch === 'x64' && existsSync('/usr/bin/setpriv')) {
+    guardedPaths.push('/internal/guarded-browser-form', '/internal/guarded-browser-form-admission');
+  }
+  if (process.platform === 'linux') for (const endpoint of guardedPaths) {
+    const authorization = endpoint.endsWith('-admission') ? 'j'.repeat(43) : token;
+    const response = await fetch(address + endpoint, {
+      method: 'POST', headers: { authorization: `Bearer ${authorization}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'capabilities', agentId, runId, conversationId: chat.id }),
+    });
+    disabled(response.status, response.status === 503 ? await response.json() : {}, endpoint);
+  }
+  assert.deepEqual(effects, []);
+  assert.deepEqual((await app.inject({ method: 'GET', url: `${localBrowser}/pair` })).json(), { enabled: false });
+  assert.equal((await app.inject({ method: 'GET', url: '/api/saved-browser' })).json().browser.profileId, profile.id);
+  assert.deepEqual((await app.inject({ method: 'GET', url: `/api/projects/${ownerKey}/saved-browser-access` })).json(), { agentIds: [agentId] });
+  assert.equal((await app.inject({ method: 'DELETE', url: runBrowser })).statusCode, 404);
+  assert.throws(() => browserSessions.open(runScope, undefined, 'agent', attempt), { code: 'managed_browser_disabled' });
+  await assert.rejects(projectBrowserSessions.restoreRetained([], attempt), { code: 'managed_browser_disabled' });
+  await assert.rejects(projectBrowserSessions.openRuntimeForm(scope, {}, hash), { code: 'managed_browser_disabled' });
+  assert.equal((await app.inject({ method: 'POST', url: '/api/computer-use/stop', payload: { sessionId } })).statusCode, 200);
+  desktop = { ...desktop, app: 'desktop' };
+  assert.equal((await app.inject({ method: 'POST', url: '/api/agent-computer-use', headers, payload: { operation: 'inspect' } })).statusCode, 200);
+  assert.deepEqual(effects, ['explicit stop', 'Computer Use availability', 'desktop']);
 });

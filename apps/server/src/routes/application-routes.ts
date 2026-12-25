@@ -20,6 +20,7 @@ import {
   BrowserSessionError,
   type BrowserScope,
 } from "../browser-session-manager.js";
+import { managedBrowserDisabled } from "../browser-security.js";
 import { BrowserProfileError } from "../browser-profile-authority.js";
 import { decisionPayloadError } from "../decision-payload.js";
 import { withDecisionAttachments } from "../decision-attachments.js";
@@ -896,6 +897,10 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
   }
   if (request.body?.skip && current.status === "resolved") {
     return reply.code(409).send({ error: "This question has already been answered" });
+  }
+  if (browserSessions.managedBrowserEnabled === false && current.approvalScope?.kind === "saved_browser" &&
+      (current.status === "pending" ? body.optionId === "approve" : current.response?.optionId === "approve")) {
+    return reply.code(503).send(managedBrowserDisabled);
   }
   if (current.status !== "pending") {
     if (current.status === "resolved" || (current.status === "cancelled" && current.response?.skipped)) {
