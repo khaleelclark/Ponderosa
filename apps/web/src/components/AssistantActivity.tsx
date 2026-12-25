@@ -13,6 +13,11 @@ function runLabel(run: AgentRunDto): string {
   return `Run · ${new Date(run.startedAt).toLocaleString()}`;
 }
 
+function taskActivitySummary(task: AssistantTaskSummary): string | undefined {
+  if ((task.publishedAt || task.state === "completed")) return task.result;
+  return task.waitingOn ?? task.progress ?? task.result;
+}
+
 function AssignmentActivity({ task, agentId, projectId, conversationId }: {
   task: AssistantTaskSummary;
   agentId: string;
@@ -30,10 +35,11 @@ function AssignmentActivity({ task, agentId, projectId, conversationId }: {
   const entries = useMemo(() => detail ? groupActivityByRun(buildActivityStream({
     activity: detail.activity, runOutput: detail.runOutput, runs: detail.runs, messages: detail.messages,
   })) : undefined, [detail]);
+  const summary = task.publishedAt || task.state === "completed" ? task.result : task.waitingOn;
   return <Stack spacing={.5} component="section">
     <Typography component="h3" variant="subtitle2" dir="auto" sx={{overflowWrap: "anywhere"}}>{assistantTaskTitle(task.outcome)}</Typography>
     <Typography variant="body2">{assistantTaskStatus(task)}</Typography>
-    {task.waitingOn && <Typography variant="body2">{task.waitingOn}</Typography>}
+    {summary && <Typography variant="body2">{summary}</Typography>}
     {query.isError && <Alert severity="warning">Assignment activity could not be refreshed.</Alert>}
     {query.isPending && <Typography variant="body2" role="status">Loading assignment activity…</Typography>}
     {runs?.slice().sort((a, b) => b.startedAt.localeCompare(a.startedAt)).map(run => <AgentWorkReceipt key={run.id} run={run} agentName="Assignment worker"
@@ -93,7 +99,7 @@ export function AssistantActivity({ agentId, agentName, projectId, conversationI
           : <Box component="section" key={task.id}>
             <Typography component="h3" variant="subtitle2" dir="auto" sx={{overflowWrap: "anywhere"}}>{assistantTaskTitle(task.outcome)}</Typography>
             <Typography variant="body2">{assistantTaskStatus(task)}</Typography>
-            {(task.waitingOn ?? task.progress ?? task.result) && <Typography variant="body2">{task.waitingOn ?? task.progress ?? task.result}</Typography>}
+            {taskActivitySummary(task) && <Typography variant="body2">{taskActivitySummary(task)}</Typography>}
           </Box>)}
       </Stack>
     </DialogContent>

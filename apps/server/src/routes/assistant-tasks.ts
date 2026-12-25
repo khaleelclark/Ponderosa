@@ -1,6 +1,6 @@
 import { correctionSelectionForAnswer, correctionExchangeForAnswer } from "../assistant-correction-choices.js";
 import {assistantForegroundControl, conflictsWithNamedCorrectionTarget} from "../assistant-message-intake.js";
-import { assistantProjectTitle, assistantTaskResultCoverage, assistantWorkLink, executionResultKey, commitAssistantTaskResult, reportedAssistantResult, requestResultKey, verifiedAssistantTaskResult } from "../assistant-result-delivery.js";
+import { assistantProjectTitle, assistantTaskReceiptPath, assistantTaskResultCoverage, assistantWorkLink, executionResultKey, commitAssistantTaskResult, reportedAssistantResult, requestResultKey, verifiedAssistantTaskResult } from "../assistant-result-delivery.js";
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { assistantWorkerAvailable, CapabilityPolicyStore, type AgentStore, type AssistantTaskStore, type CoordinationV3Store } from '@ponderosa/agents';
@@ -335,7 +335,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const saved = id ? coordination.runtimeCommunication(id) : undefined;
     const payload = saved?.payload as {
       communication?: CommunicationEvent;
-      assistantWatch?: {taskId: string; resultKey?: string; sourceKey?: string};
+      assistantWatch?: {taskId: string; resultKey?: string; sourceKey?: string; sourceEventId?: string; instructionRevision?: number};
       terminalResults?: Array<{requestId:string; version:number}>;
       assistantTaskResults?: Array<ReturnType<typeof assistantTaskResultCoverage>>;
       assistantResultText?: string;
@@ -343,11 +343,14 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const communication = payload?.communication;
     if (!id || saved?.projectId !== task.projectId || communication?.conversationId !== task.conversationId ||
         communication.sender.kind !== 'agent' || communication.sender.agentId !== task.agentId ||
-        communication.intent !== 'user_dm') return;
+        communication.intent !== 'user_dm' || communication.audience.kind !== 'user_agent' ||
+        communication.audience.agentId !== task.agentId) return;
     const covered = payload?.assistantTaskResults?.find(item => item.taskId === task.id && item.resultKey === key && item.sourceEventId === task.communicationEventId);
-    if (covered) return {sourceKey:key,communicationEventId:id,result:covered.result,sources:covered.sources};
+    const base = {sourceKey:key,communicationEventId:id,savedAt:communication.createdAt};
+    if (covered) return {...base,result:covered.result,sources:covered.sources,instructionRevision:covered.instructionRevision};
     const watch = payload?.assistantWatch;
-    if (watch && (watch.taskId !== task.id || watch.resultKey !== key || !watch.sourceKey)) return;
+    if (watch && (watch.taskId !== task.id || watch.resultKey !== key || !watch.sourceKey ||
+      (watch.sourceEventId && watch.sourceEventId !== task.communicationEventId))) return;
     const sources = watch?.sourceKey ? [watch.sourceKey]
       : payload?.terminalResults?.map(ref => requestResultKey(ref.requestId,ref.version));
     if (!sources?.length) return;
@@ -356,7 +359,10 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     if (result === undefined) {
       // Earlier receipts stored the rendered message. Remove only the host's publication wrapper.
       if (watch?.sourceKey) {
-        const body = communication.text;
+        const receiptLink = assistantTaskReceiptPath(task.id,key.slice(`task-result:${task.id}:`.length));
+        const suffix = `\n\n[Saved receipt](${receiptLink}) · Published ${communication.createdAt}`;
+        const body = watch.instructionRevision && communication.text.endsWith(suffix)
+          ? communication.text.slice(0,-suffix.length) : communication.text;
         result = watch.sourceKey.startsWith('request:')
           ? body.replace(/^\*\*[^\n]+\*\*\n\n/u,'').replace(/\n\n\[Delegated request\]\(\/[^\n]+\)$/u,'')
           : body.replace(/\n\n\[Workflow execution\]\(\/branches\?[^\n]+\)$/u,'');
@@ -371,7 +377,17 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         if (separator >= 0 && body.startsWith('[Verified result 1](')) result = body.slice(separator + 2);
       }
     }
-    return {sourceKey:key,communicationEventId:id,result:result || undefined,sources};
+    return {...base,result:result || undefined,sources,instructionRevision:watch?.instructionRevision};
+  }
+
+  function* finalDeliveries(task: AssistantTask) {
+    const rows = store.sqlite.prepare(`SELECT source_key key FROM assistant_report_sources
+      WHERE speaker_agent_id=? AND source_key>=? AND source_key<? ORDER BY reported_at DESC,source_key`);
+    const prefix = `task-result:${task.id}:`;
+    for (const {key} of rows.iterate(task.agentId,prefix,prefix+'~') as Iterable<{key:string}>) {
+      const saved = finalDelivery(task,key);
+      if (saved) yield saved;
+    }
   }
 
   function currentCompletionWatches(task: AssistantTask) {
@@ -469,6 +485,14 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const finalKey = tasks.verifiedResultKey(task);
     const finalId = finalKey && reportedAssistantResult(store,task.agentId,finalKey);
     const final = finalId ? coordination.runtimeCommunication(finalId) : undefined;
+    const publishedAt = final?.createdAt;
+    if (publishedAt) for (const evidence of task.evidence) {
+      if (evidence.recordedAt < publishedAt || evidence.state === 'pending' || evidence.state === 'waiting_for_decision') continue;
+      const watch = task.watches.find(item => item.id === evidence.watchId);
+      if (!watch || watch.target.kind === 'decision') continue;
+      const link = watchLink(watch.target,task.agentId);
+      if (link) links.set(link.href,`Historical watch evidence · ${evidence.recordedAt}`);
+    }
     const finalWatch = (final?.payload as {assistantWatch?: {watchId?: string}} | undefined)?.assistantWatch;
     const resultReady = !finalId && liveEvidence.some(evidence => evidence.state === 'completed' &&
       completionWatches.some(watch => watch.id === evidence.watchId));
@@ -478,15 +502,16 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const phase: AssistantTaskSummary['phase'] = state === 'completed' ? 'delivered'
       : state === 'paused' || state === 'cancelled' ? undefined
       : needsDecision ? 'decision'
+      : publishedAt ? 'delivered'
       : correction?.reviewState === 'pending' || pendingReview ? 'review'
       : resultReady ? 'result_ready'
       : working || workflowRunning || dispatch === 'working' ? 'running'
       : wait === 'capacity' || (dispatch === 'queued' && !context.availableCapacity()) ? 'capacity'
       : state === 'waiting' || wait || waitingOn || delivery === 'delivered_to_run' ? 'waiting' : 'saved';
     const ownerLabel = store.getAgent(task.agentId)?.title;
-    const projectStatus = (workerHold || (state === 'waiting' ? waitingOn : state === 'open' ? progress : undefined))
-      ?.trim().split(/\r?\n/u, 1)[0]?.slice(0, 96);
-    return {id, revision, state, phase, dispatch, workerAgentId, workerRunIds, ownerLabel, projectStatus, outcome, acceptanceCriteria, progress,
+    const projectStatus = !publishedAt ? (workerHold || (state === 'waiting' ? waitingOn : state === 'open' ? progress : undefined))
+      ?.trim().split(/\r?\n/u, 1)[0]?.slice(0, 96) : undefined;
+    return {id, revision, state, phase, dispatch, workerAgentId, workerRunIds, ownerLabel, projectStatus, publishedAt, outcome, acceptanceCriteria, progress,
       corrections:task.corrections, resultRevision:task.resultRevision,
       waitingOn: workerHold || waitingOn || (wait ? waitLabels[wait] : undefined), nextAction, result,
       scheduledWatches: task.watches.flatMap(watch => {
@@ -570,6 +595,31 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           AND t.state IN ('open','waiting') AND e.state IN ('accepted','running','waiting') LIMIT 1`)
         .get(current.agentId,current.conversationId,task.id) !== undefined;
     return reply.code(202).send({task:summary(task),otherWorkActive});
+  });
+
+  app.get<{Params: {id:string; receipt:string}}>(path + '/:id/receipts/:receipt', async (request,reply) => {
+    const current = owner();
+    const {id,receipt} = request.params;
+    const task = tasks.get(current,id);
+    if (!task || !/^[a-f0-9]{1,64}$/u.test(receipt) ||
+        policies.resolveForAgent(current.agentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead)) {
+      throw failure('Saved Task receipt unavailable.',404);
+    }
+    const saved = finalDelivery(task,`task-result:${id}:${receipt}`);
+    if (!saved?.result || !saved.sources.length || !saved.sources.every(source => task.watches.some(({target}) => {
+      if (target.kind === 'request') {
+        if (source.slice(0,source.lastIndexOf(':')) !== `request:${target.id}`) return false;
+        const request = coordination.getRequest(target.id);
+        return Boolean(request?.conversationId &&
+          !policies.resolveForChat(request.conversationId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead) &&
+          !policies.resolveForAgent(request.recipientAgentId).restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead));
+      }
+      return target.kind === 'execution' && source === executionResultKey(target.id,target.versionId,'completed');
+    }))) {
+      throw failure('Saved Task receipt unavailable.',404);
+    }
+    return reply.header('cache-control','no-store').type('text/plain; charset=utf-8')
+      .send(`Saved Task receipt ${receipt}\nPublished ${saved.savedAt}\n\n${saved.result}`);
   });
 
   app.get<{Params: {id: string; key: string}}>(path + '/:id/host/:key', async (request, reply) => {
@@ -960,15 +1010,16 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         return tasks.recordSuccessfulCheck(current,taskId,body.evidenceId,capability.v3SchedulerRunId);
       }
       if (operation === 'notify') {
-        if (task.state === 'paused' || task.state === 'cancelled') throw failure('The task is held.', 409);
-        const evidence = task.evidence.find(item => item.id === body.evidenceId);
-        const watch = evidence && task.watches.find(item => item.id === evidence.watchId);
-        if (!evidence || !watch || watch.needsConnection) throw failure('Exact current watch evidence is required.', 404);
         if (typeof body.text !== 'string' || !body.text.trim() || Buffer.byteLength(body.text) > 4096) {
           throw failure('A bounded watch update is required.', 400);
         }
         const notificationText = body.text.trim();
         const notification = store.sqlite.transaction(() => {
+          const task = tasks.get(current,taskId);
+          if (!task || task.state === 'paused' || task.state === 'cancelled') throw failure('The task is held.',409);
+          const evidence = task.evidence.find(item => item.id === body.evidenceId);
+          const watch = evidence && task.watches.find(item => item.id === evidence.watchId);
+          if (!evidence || !watch || watch.needsConnection) throw failure('Exact current watch evidence is required.',404);
           const checkpoint = evidence.state === 'native_check_due' && watch.target.kind === 'request'
             ? coordination.getRequest(watch.target.id) : undefined;
           if (evidence.state === 'native_check_due') {
@@ -991,17 +1042,15 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
               new Date().toISOString(),runAuthorization,steeringInjectionId ?? null);
             return {communicationEventId:delivered.communicationEventId,replayed:true};
           }
-          if (sourceKey && (!resultKey || delivered)) {
-            // A later verification can supersede the current receipt while an exact retry is in flight.
-            const history = store.sqlite.prepare(`SELECT source_key key FROM assistant_report_sources
-              WHERE speaker_agent_id=? AND source_key GLOB ? ORDER BY reported_at,source_key`)
-              .iterate(task.agentId,`task-result:${task.id}:*`) as Iterable<{key:string}>;
-            for (const {key} of history) {
-              if (key === verifiedKey) continue;
-              const prior = finalDelivery(task,key);
-              if (prior?.result === notificationText && prior.sources.includes(sourceKey)) {
-                return {communicationEventId:prior.communicationEventId,replayed:true};
-              }
+          let finalPublished = false;
+          const currentKey = tasks.verifiedResultKey(task);
+          for (const prior of finalDeliveries(task)) {
+            if (sourceKey && prior.sourceKey !== verifiedKey &&
+                prior.result === notificationText && prior.sources.includes(sourceKey)) {
+              return {communicationEventId:prior.communicationEventId,replayed:true};
+            }
+            if (prior.sourceKey === currentKey || prior.instructionRevision === (task.corrections?.at(-1)?.revision ?? task.instructionRevision ?? 1)) {
+              finalPublished = true;
             }
           }
           if (delivered && resultKey) {
@@ -1018,26 +1067,31 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           const eventId = resultKey ? `assistant-watch-${resultKey}` : `assistant-watch-update:${evidence.id}`;
           const existing = coordination.runtimeCommunication(eventId);
           if (existing) return {communicationEventId:eventId,replayed:true};
+          if (!resultKey && (finalPublished || task.state === 'completed') && !(watch.target.kind === 'decision' && evidence.state === 'pending')) {
+            throw failure('Updates after final publication remain available as historical watch evidence.',409);
+          }
           const link = watchLink(watch.target, current.agentId);
           const requestMilestone = watch.target.kind === 'request' &&
             (nativeResultKey(task,evidence) || (checkpoint && TERMINAL_REQUEST_STATES.has(checkpoint.state)));
           const title = requestMilestone ? assistantProjectTitle(task.outcome).replace(/[\\`*_[\]{}<>!#|]/gu, "\\$&") : undefined;
           const update = title ? `**${title}**\n\n${notificationText}` : notificationText;
-          const text = link ? `${update}
+          const savedAt = new Date().toISOString();
+          const receiptLink = resultKey && assistantTaskReceiptPath(taskId,resultKey.slice(`task-result:${taskId}:`.length));
+          const text = (link ? `${update}
 
-[${link.label}](${link.href})` : update;
+[${link.label}](${link.href})` : update) + (receiptLink ? `\n\n[Saved receipt](${receiptLink}) · Published ${savedAt}` : '');
           const communication: CommunicationEvent = {
             eventId, schemaVersion: 2, projectId: current.projectId, conversationId: current.conversationId,
             sender: {kind: 'agent', agentId: current.agentId, executionId: capability.runId},
             intent: 'user_dm', audience: {kind: 'user_agent', userId: 'local-operator', agentId: current.agentId},
-            text, createdAt: new Date().toISOString(),
+            text, createdAt: savedAt,
           };
           coordination.recordRuntimeCommunication({
             id: eventId, projectId: current.projectId, sender: communication.sender,
             intent: communication.intent, audience: communication.audience,
             payload: {communication, assistantWatch: {taskId, watchId: watch.id, evidenceId: evidence.id,
               ...(resultKey ? {resultKey, sourceKey, sourceEventId:task.communicationEventId,
-                verifiedRevision:task.resultVerification!.revision} : {})},
+                verifiedRevision:task.resultVerification!.revision, instructionRevision:task.corrections?.at(-1)?.revision ?? task.instructionRevision ?? 1} : {})},
               ...(resultKey ? {assistantResultText:notificationText} : {})},
             scopeKey: `conversation:${current.conversationId}`, runAuthorization, steeringInjectionId: steeringInjectionId ?? null,
           });

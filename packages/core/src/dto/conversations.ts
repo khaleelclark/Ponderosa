@@ -967,7 +967,7 @@ export interface AssistantTaskResultReference {
 type ImmediateAgentMessageRequest = AgentMessageRequestBase & (
   | { intent?: undefined; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}>; taskResults?: AssistantTaskResultReference[]; taskResultsReplySourceEventId?: string }
   | { intent: "broadcast"; recipientAgentIds?: never }
-  | { intent: "direct_to_user"; recipientAgentIds?: never; messagePurpose?: "progress"; terminalResults?: Array<{requestId: string; version: number}>; taskResults?: AssistantTaskResultReference[]; taskResultsReplySourceEventId?: string }
+  | { intent: "direct_to_user"; recipientAgentIds?: never; messagePurpose?: "progress"; taskProgress?: {taskId: string; instructionRevision: number; milestone: "queued"}; terminalResults?: Array<{requestId: string; version: number}>; taskResults?: AssistantTaskResultReference[]; taskResultsReplySourceEventId?: string }
   | {
       intent: "collaboration";
       /** Stable agent IDs; display handles are presentation only. Must be non-empty. */

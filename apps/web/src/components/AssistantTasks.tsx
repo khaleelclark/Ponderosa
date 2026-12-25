@@ -25,6 +25,7 @@ const phaseLabels: Record<NonNullable<TaskSummary['phase']>, string> = {
 };
 
 export function assistantTaskStatus(task: TaskSummary): string {
+  if (task.phase === 'delivered' && task.publishedAt && task.state !== 'completed') return 'Result published';
   if (task.phase) return phaseLabels[task.phase];
   if (task.dispatch === 'working') return phaseLabels.running;
   if (task.dispatch === 'queued') return phaseLabels.saved;
@@ -50,10 +51,11 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
   onCorrect(): void;
 }): JSX.Element {
   const outcomeId = useId();
+  const historical = task.state === 'completed' || Boolean(task.publishedAt);
   const fields = [
-    ['Progress', task.progress],
-    ['Waiting on', task.waitingOn],
-    ['Next action', task.nextAction],
+    [historical ? 'Earlier progress' : 'Progress', task.progress],
+    [historical ? 'Earlier blocker' : 'Waiting on', task.waitingOn],
+    [historical ? 'Earlier next action' : 'Next action', task.nextAction],
     [task.resultRevision === undefined ? 'Result' : `Result · Revision ${task.resultRevision}`, task.result],
   ] as const;
   const correction = task.corrections?.at(-1);

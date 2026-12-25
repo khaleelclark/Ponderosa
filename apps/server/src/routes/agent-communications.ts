@@ -3,7 +3,7 @@ import { acknowledgedInputSequence } from "../request-steering-evidence.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
 import { CAPABILITY_IDS } from "@ponderosa/core";
 import { activeChatResourceOwner, artifactInProduct } from "../product-scope.js";
-import { assistantWorkLink, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion, assistantRequestDeliveryKey, assistantTaskResultCoverage, commitAssistantTaskResult, assistantProjectTitle, verifiedAssistantTaskResult } from "../assistant-result-delivery.js";
+import { assistantTaskReceiptPath, assistantWorkLink, recordAssistantResult, reportedAssistantResult, requestResultKey, requestResultVersion, assistantRequestDeliveryKey, assistantTaskResultCoverage, commitAssistantTaskResult, assistantProjectTitle, verifiedAssistantTaskResult } from "../assistant-result-delivery.js";
 import { requestUpdateCommunicationEventId } from "../request-update-communication.js";
 import {textReplyPublicationCorrelation} from "../reply-stream-publication.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -100,7 +100,7 @@ const escapeChoiceText = (text: string) => text.replace(/[\x21-\x2f\x3a-\x40\x5b
 
 const AGENT_MESSAGE_FIELDS = new Set([
   "intent", "text", "artifactIds", "steeringInjectionId", "recipientAgentIds",
-  "urgency", "messagePurpose", "idempotencyKey", "document", "citations", "delivery", "expiresAt",
+  "urgency", "messagePurpose", "taskProgress", "idempotencyKey", "document", "citations", "delivery", "expiresAt",
   "taskDelivery", "terminalResults", "taskResults", "taskResultsReplySourceEventId", "assistantCorrectionSourceEventId", "assistantCorrectionChoices", "assistantCorrectionAnswerEventId",
 ]);
 
@@ -142,6 +142,19 @@ export function validateAgentMessageBodyShape(body: unknown): string | undefined
           /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(choice.label)) ||
         new Set(choices.map(choice => choice.taskId)).size !== choices.length) {
       return "Task-target clarification requires distinct exact task revisions and short single-line choice labels";
+    }
+  }
+  if (candidate.taskProgress !== undefined) {
+    const progress = candidate.taskProgress as Record<string, unknown> | null;
+    if (!progress || typeof progress !== "object" || Array.isArray(progress) ||
+        Object.keys(progress).length !== 3 || typeof progress.taskId !== "string" || !progress.taskId.trim() ||
+        progress.taskId.length > 200 || typeof progress.instructionRevision !== "number" ||
+        !Number.isSafeInteger(progress.instructionRevision) || progress.instructionRevision < 1 ||
+        progress.milestone !== "queued" || candidate.intent !== "direct_to_user" ||
+        candidate.messagePurpose !== "progress" || candidate.delivery !== undefined ||
+        candidate.idempotencyKey !== undefined || candidate.citations !== undefined ||
+        typeof candidate.text !== "string" || candidate.text.length > 1000) {
+      return "taskProgress requires short private progress with exact {taskId, instructionRevision, milestone: queued}";
     }
   }
   if (candidate.terminalResults !== undefined &&
@@ -306,6 +319,7 @@ export function registerAgentCommunicationRoutes(
     const v3Urgency = (request.body as SendAgentMessageRequest & { urgency?: "ordinary" | "urgent" })?.urgency;
     const messagePurpose = (request.body as SendAgentMessageRequest & { messagePurpose?: "instruction" | "question" | "progress" | "fyi" })?.messagePurpose;
     const currentAuthor = store.getAgent(capability.agentId);
+    const taskProgress = request.body && "taskProgress" in request.body ? request.body.taskProgress : undefined;
     if (request.body?.delivery === "next_run") {
       const suppliedSteeringFence = request.body.steeringInjectionId?.trim();
       const recipientAgentIds = request.body.recipientAgentIds;
@@ -765,9 +779,30 @@ export function registerAgentCommunicationRoutes(
         })
       : undefined);
     const receiptKey = idempotencyKey ? `${capability.runId}:${intent}:${idempotencyKey}` : undefined;
-    const communicationEventId = receiptKey
+    const progressOwner = currentAuthor && capability.conversationId
+      ? {agentId:capability.agentId,projectId:currentAuthor.projectId,conversationId:capability.conversationId}
+      : undefined;
+    const readTaskProgress = () => {
+      if (!taskProgress || !progressOwner ||
+          workspace.getPreferences().outputApps?.speakerAgentId !== progressOwner.agentId ||
+          new CapabilityPolicyStore(store.sqlite).resolveForAgent(progressOwner.agentId, capability.runId)
+            .restrictedCapabilityIds.includes(CAPABILITY_IDS.workspaceRead)) return;
+      const task = context.assistantTaskStore()?.get(progressOwner,taskProgress.taskId);
+      if (task && (task.corrections?.at(-1)?.revision ?? task.instructionRevision ?? 1) === taskProgress.instructionRevision) {
+        return task;
+      }
+    };
+    const progressTask = taskProgress ? readTaskProgress() : undefined;
+    if (taskProgress && !progressTask) {
+      return reply.code(409).send({error:"The Task progress revision is unavailable. Reload the current Task."});
+    }
+    const progressEventId = progressTask && taskProgress ? "assistant-task-progress-" + createHash("sha256")
+      .update(JSON.stringify([1, progressTask.projectId, progressTask.conversationId, progressTask.agentId,
+        progressTask.communicationEventId, progressTask.id, taskProgress.instructionRevision, taskProgress.milestone]))
+      .digest("hex") : undefined;
+    const communicationEventId = progressEventId ?? (receiptKey
       ? `runtime-${createHash("sha256").update(`${currentAuthor?.projectId ?? "unknown"}\0${receiptKey}`).digest("hex")}`
-      : randomUUID();
+      : randomUUID());
     const replay = requestedCommunicationEventId === communicationEventId
       ? requestedReplay
       : coordinationV3.runtimeCommunication(communicationEventId);
@@ -817,6 +852,7 @@ export function registerAgentCommunicationRoutes(
     if (leasedAgentIds.some(agentDeletionInProgress)) {
       return reply.code(409).send({ error: "Agent deletion is in progress" });
     }
+    const createdAt = replay?.createdAt ?? new Date().toISOString();
     const verifyTerminalResults = (): Array<{
       key: string; already?: string; replacesHandoff?: string; task?: AssistantTask; markdown: string;
     }> => {
@@ -838,8 +874,9 @@ export function registerAgentCommunicationRoutes(
         }
         const title = assistantProjectTitle(task.outcome).replace(/[\\`*_[\]{}<>!#|]/gu, "\\$&");
         const link = `/assistant#assistant-task=${encodeURIComponent(task.id)}`;
+        const receiptLink = assistantTaskReceiptPath(task.id,receipt);
         return {key:verified.key,task,already:verified.already,
-          markdown:`**${title}**\n\n${task.result}\n\n[Verified Task evidence](${link})`};
+          markdown:`**${title}**\n\n${task.result}\n\n[Verified Task evidence](${link}) · [Saved receipt](${receiptLink}) · Published ${createdAt}`};
       });
       return (terminalResults ?? []).map(({requestId, version}, index) => {
         const result = requestResultVersion(store, requestId, version);
@@ -893,8 +930,11 @@ export function registerAgentCommunicationRoutes(
       try {
         store.sqlite.transaction(() => {
           const current = verifyTerminalResults();
-          for (const entry of current) {
-            if (!entry.task || entry.already !== replayId) throw Error("Verified result coverage changed");
+          for (const [index, entry] of current.entries()) {
+            if (!entry.task || entry.already !== replayId ||
+                entry.task.revision !== verifiedResults[index]?.task?.revision) {
+              throw Error("Verified result coverage changed");
+            }
             commitAssistantTaskResult(store,coordinationV3,entry.task,entry.key,replayId,new Date().toISOString(),
               runAuthorization(capability),suppliedSteeringFence ?? null);
           }
@@ -947,7 +987,6 @@ export function registerAgentCommunicationRoutes(
     const preparedArtifacts: PreparedCommunicationArtifact[] = [];
     let artifactsCommitted = false;
     try {
-    const createdAt = replay?.createdAt ?? new Date().toISOString();
     const explicitDocumentMatchesMessage = Boolean(documentContent && documentContent === messageContent);
     let messageArtifact: PreparedCommunicationArtifact | undefined;
     let explicitDocumentArtifact: PreparedCommunicationArtifact | undefined;
@@ -1041,6 +1080,9 @@ export function registerAgentCommunicationRoutes(
             ...(assistantCorrectionSourceEventId ? {assistantCorrectionSourceEventId, assistantCorrectionChoices, assistantCorrectionAnswerEventId, assistantCorrectionPromptId} : {}),
             ...(taskDelivery ? { taskDelivery } : {}),
             ...(assistantProgress ? { messagePurpose:"progress" } : {}),
+            ...(taskProgress && progressTask ? {assistantTaskProgress:{
+              ...taskProgress, sourceEventId:progressTask.communicationEventId, version:1,
+            }} : {}),
             ...(!replay ? { requestFingerprint } : {}),
             ...(inferredReplyFingerprint && !taskResultPublication
               ? { requiredReplyFingerprint: inferredReplyFingerprint, requiredReplyRequestKey: publishedReplyKey, requiredReplySourceActivationIds: sourceIds }
@@ -1124,9 +1166,32 @@ export function registerAgentCommunicationRoutes(
               item.satisfiedCommunicationId === proposedCommunication.eventId);
           if (!bound) throw Error("Task-target clarification did not satisfy the exact human instruction");
           return receipt;
+        }).immediate() : taskProgress ? store.sqlite.transaction(() => {
+          coordinationV3.requireCurrentPromptInjection(runAuthorization(capability), suppliedSteeringFence ?? null);
+          const task = readTaskProgress();
+          if (!task || task.communicationEventId !== progressTask?.communicationEventId) {
+            throw Error("The Task progress revision changed before publication");
+          }
+          // Replay the canonical milestone without replacing authored text or announcing it twice.
+          if (coordinationV3.runtimeCommunication(proposedCommunication.eventId)) return {id:proposedCommunication.eventId,replayed:true};
+          const tasks = context.assistantTaskStore()!;
+          if (!["open","waiting"].includes(task.state) || tasks.verifiedResultKey(task)) {
+            throw Error("The current Task no longer has a queued milestone");
+          }
+          const builder = task.assignments?.filter(item => item.role === "builder").at(-1);
+          const correction = task.corrections?.at(-1);
+          const requestId = builder?.instructionRevision === taskProgress.instructionRevision ? builder.requestId
+            : correction ? correction.requestId : `assistant-assignment:${task.id}`;
+          const admitted = requestId && coordinationV3.getRequest(requestId);
+          if (!admitted || !task.watches.some(({event,commitment,target}) =>
+            event === "terminal" && commitment === "follow_through" && target.kind === "request" && target.id === requestId)) {
+            throw Error("A queued milestone requires committed Task admission");
+          }
+          return publishDirect();
         }).immediate() : (terminalResults || taskResults) ? store.sqlite.transaction(() => {
           const verified = verifyTerminalResults();
-          if (verified.some((result, index) => result.markdown !== verifiedResults[index]?.markdown || result.key !== verifiedResults[index]?.key)) {
+          if (verified.some((result, index) => result.markdown !== verifiedResults[index]?.markdown ||
+              result.key !== verifiedResults[index]?.key || result.task?.revision !== verifiedResults[index]?.task?.revision)) {
             throw Error("Terminal results changed before publication");
           }
           if (verified.some(result => result.already && result.already !== communicationEventId)) {

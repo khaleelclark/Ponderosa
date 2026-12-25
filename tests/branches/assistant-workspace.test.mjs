@@ -1806,6 +1806,10 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   const complete=(agent,text)=>f.plans.set(agent,[{output:false,run:async session=>
    f.ok(await f.tool(session,'ponderosa_update_request',{text}))}]);
   const rows=[];
+  const queuedText='Task queued for the worksheet.';
+  const queueMessage=(taskId,instructionRevision,text=queuedText)=>({
+   intent:'direct_to_user',messagePurpose:'progress',text,taskProgress:{taskId,instructionRevision,milestone:'queued'},
+  });
   for(const name of ['AMBER','INDIGO']){
    const chat=await f.createChat(name);
    let worker=name==='AMBER'?undefined:await f.createIdleAgent(chat,name+' builder');
@@ -1824,6 +1828,9 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
       ...(agent ? {agentId:agent.id} : {title:name+' builder',engine:'codex'}),
       ...(taskAssignment?{taskAssignment}:{}),
       text:(agent?.id===reviewer.id?'Review ':'Build ')+name,idempotencyKey:randomUUID()});
+     const premature=await f.tool(session,'ponderosa_message',queueMessage(task.id,1));
+     assert.equal(premature.status,409,'A saved Task alone is not proof of dispatch');
+     assert.match(premature.body.error,/committed Task admission/);
      const primary=f.ok(await start(worker,name==='AMBER'?{taskId:task.id,revision:task.revision,role:'builder'}:undefined));
      const review=f.ok(await start(reviewer,name==='INDIGO'?{taskId:task.id,revision:task.revision,role:'reviewer'}:undefined));
      if(name==='AMBER')assert.equal(primary.taskAssignment.instructionRevision,1);
@@ -1846,7 +1853,8 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
      assert.equal((await bind(review,'builder')).status,409);
      if(name==='INDIGO')f.ok(await bind(review,'reviewer'));
      assert.equal((await bind(primary,'reviewer')).status,409);
-     rows.push({taskId:task.id,worker,reviewer,chat,primary,review});
+     const queued=f.ok(await f.tool(session,'ponderosa_message',queueMessage(task.id,1)));
+     rows.push({taskId:task.id,worker,reviewer,chat,primary,review,queued:queued.eventId});
      f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Work assigned.'}));
     } catch(error){createError=error;}
     finally{created=true;}
@@ -1918,7 +1926,18 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    const {task}=await get(session,row);
    return call(session,{operation:'update',taskId:task.id,revision:task.revision,patch:data});
   };
-  let initialReview,correctedReview,earlierAmberReceipt;
+  let initialReview,correctedReview,earlierAmberReceipt,earlierAmberDetails;
+  await run(f,store,app,async session=>{
+   const duplicate=f.ok(await f.tool(session,'ponderosa_message',queueMessage(amber.taskId,1)));
+   assert.equal(duplicate.eventId,amber.queued);
+   assert.equal(duplicate.replayed,true);
+   assert.notEqual(amber.queued,indigo.queued,'Identical authored text can describe distinct Task milestones');
+   const stale=await f.tool(session,'ponderosa_message',queueMessage(indigo.taskId,1));
+   assert.equal(stale.status,409,'An archived instruction cannot acquire new progress');
+   const next=f.ok(await f.tool(session,'ponderosa_message',queueMessage(indigo.taskId,receipt.revision)));
+   assert.notEqual(next.eventId,indigo.queued,'A distinct instruction revision has its own milestone');
+   indigo.correctedQueue=next.eventId;
+  });
   complete(indigo.reviewer.id,JSON.stringify({accepted:false,reason:'Retain the original total in the evidence.'}));
   await run(f,store,app,async session=>{
    assert.equal((await patch(session,indigo,{resultEvidence:{requestId:receipt.requestId,version:builderVersion}})).status,409,
@@ -1929,6 +1948,8 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    const saved=f.ok(await patch(session,amber,{resultEvidence:{requestId:amber.primary.requestId,version:request(amber.primary.requestId).version}})).task;
    assert.equal(saved.resultVerification.sources.length,1,'builder-only verification existed before the human required review');
    earlierAmberReceipt=saved.resultVerification.receiptId;
+   earlierAmberDetails=store.sqlite.prepare('SELECT details_json FROM assistant_tasks WHERE id=?')
+    .get(amber.taskId).details_json;
    assert.ok(earlierAmberReceipt);
    const blocked = await f.tool(session,'ponderosa_message',{
     intent:'direct_to_user',text:'Both totals are ready.',taskResults:[
@@ -2044,6 +2065,19 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
     {text,idempotencyKey:randomUUID()}));
    return done.promise;
   }
+  const lateText='Late support result: the worksheet is still open.';
+  const support=await f.createIdleAgent(amber.chat,'Late supporting worker');
+  f.plans.set(support.id,[{hold:true}]);
+  const supportRequest=await run(f,store,app,async session=>{
+   const work=f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+    chatId:amber.chat.id,agentId:support.id,text:'Send supporting notes later.',idempotencyKey:randomUUID(),
+   }));
+   f.ok(await call(session,{operation:'watch',taskId:amber.taskId,watch:{
+    target:{kind:'request',id:work.requestId},event:'terminal',commitment:'notify',
+   }}));
+   return work.requestId;
+  });
+  let pendingDecision;
   const published=await humanReply('Publish one combined report for AMBER and INDIGO.',async(session,input)=>{
    const report=sentReport={intent:'direct_to_user',text:reportText,taskResults,taskResultsReplySourceEventId:input.communicationEventId};
    const obligation=()=>store.sqlite.prepare(`SELECT state,satisfied_communication_id
@@ -2077,6 +2111,11 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    const progressReplay=f.ok(await message(progressBody));
    assert.equal(progressReplay.eventId,progress.eventId);
    assert.equal(progressReplay.replayed,true);
+   const question={mode:'text',question:'Which format should be used for the next sample?',blocking:false,
+    idempotencyKey:'unrelated-format-question'};
+   pendingDecision=f.ok(await f.tool(session,'ponderosa_decision',question));
+   assert.equal(f.ok(await f.tool(session,'ponderosa_decision',question)).id,pendingDecision.id);
+
    assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
    const policyPath='/api/conversations/'+indigo.chat.id+'/capabilities';
    await restrict(f,policyPath,[CAPABILITY_IDS.workspaceRead]);
@@ -2094,12 +2133,100 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    }
    assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
    t.diagnostic(JSON.stringify({wrongField:refusals[0],wrongShape,wrongRoute,stale,wrongSource,progress:progress.eventId}));
+   // Advance the selected Task's version after the outer receipt read but before commit.
+   const originalVerify=AssistantTaskStore.prototype.verifiedResultKey;
+   let advanced=false;
+   AssistantTaskStore.prototype.verifiedResultKey=function(task, source) {
+    const key=originalVerify.call(this,task,source);
+    if (!advanced && task.id===indigo.taskId && key && !store.sqlite.inTransaction) {
+     advanced=true;
+     this.update({agentId:task.agentId,projectId:task.projectId,conversationId:task.conversationId},
+      task.id,task.revision,{progress:'Independent review completed before publication.'});
+    }
+    return key;
+   };
+   try {
+    const stale=await message(report);
+    assert.ok(advanced);
+    assert.equal(stale.status,409);
+    assert.match(stale.body.error,/changed before publication/);
+    assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
+   } finally {
+    AssistantTaskStore.prototype.verifiedResultKey=originalVerify;
+   }
+   // Stage two genuine Task snapshots already written by the fixture's native tools.
+   // The older one was accepted before the operator requested independent review.
+   const selectAmber=()=>store.sqlite.prepare('SELECT revision,details_json FROM assistant_tasks WHERE id=?').get(amber.taskId);
+   const latestAmber=selectAmber();
+   const swap=store.sqlite.prepare('UPDATE assistant_tasks SET details_json=?,revision=revision+1 WHERE id=? AND revision=?');
+   assert.equal(swap.run(earlierAmberDetails,amber.taskId,latestAmber.revision).changes,1);
+   const oldRef=(await get(session,amber)).taskResultRef;
+   assert.deepEqual(oldRef,{taskId:amber.taskId,receipt:earlierAmberReceipt});
+   const original=AssistantTaskStore.prototype.verifiedResultKey;
+   let readBeforeCommit;
+   AssistantTaskStore.prototype.verifiedResultKey=function(task,source){
+    const key=original.call(this,task,source);
+    if (!readBeforeCommit && task.id===amber.taskId && key && !store.sqlite.inTransaction) {
+     assert.equal(task.resultVerification.receiptId,earlierAmberReceipt);
+     assert.equal(swap.run(latestAmber.details_json,task.id,task.revision).changes,1);
+     readBeforeCommit={oldVersion:task.revision,newVersion:selectAmber().revision};
+    }
+    return key;
+   };
+   let raced;
+   try {
+    raced=await message({...report,taskResults:[oldRef,taskResults[1]]});
+   } finally {
+    AssistantTaskStore.prototype.verifiedResultKey=original;
+    if (!readBeforeCommit) swap.run(latestAmber.details_json,amber.taskId,selectAmber().revision);
+   }
+   assert.ok(readBeforeCommit,'Both real receipts crossed the outer-selection / immediate-transaction boundary');
+   assert.equal(readBeforeCommit.newVersion,readBeforeCommit.oldVersion+1);
+   assert.equal(raced.status,409);
+   assert.match(raced.body.error,/receipt changed/u);
+   assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
+   const coverage=(...refs)=>store.sqlite.prepare(
+    'SELECT COUNT(*) AS count FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key IN (SELECT value FROM json_each(?))',
+   ).get(app.agentId,JSON.stringify(refs.map(({taskId,receipt})=>'task-result:'+taskId+':'+receipt))).count;
+   assert.equal(coverage(oldRef,...taskResults),0);
+   const newest=await get(session,amber);
+   assert.deepEqual(newest.taskResultRef,taskResults[0]);
+   assert.ok(newest.task.resultVerification.sources.length>=2,'Newest result includes independent review evidence');
+   assert.equal(request(amber.primary.requestId).state,'completed','Original builder evidence remains readable');
+   t.diagnostic(JSON.stringify({receiptRace:true,oldRef,newRef:newest.taskResultRef,
+    ...readBeforeCommit,reply:obligation().state,staleCoverage:coverage(oldRef),status:raced.status}));
+
    const first=f.ok(await f.tool(session,'ponderosa_message',report));
    const replay=f.ok(await f.tool(session,'ponderosa_message',{...report,text:'Retry the same exact receipts.'}));
    assert.equal(replay.eventId,first.eventId);
    assert.equal(replay.replayed,true);
    assert.deepEqual(obligation(),{state:'satisfied',satisfied_communication_id:first.eventId});
    return first;
+  });
+  const archivePaths=taskResults.map(({taskId,receipt})=>route+'/'+encodeURIComponent(taskId)+'/receipts/'+encodeURIComponent(receipt));
+  const oldReceiptText=f.ok(await f.api('GET',archivePaths[1]));
+  assert.equal((await f.api('GET',route+'/'+encodeURIComponent(amber.taskId)+'/receipts/'+taskResults[1].receipt)).status,404);
+  await restrict(f,'/api/conversations/'+indigo.chat.id+'/capabilities',[CAPABILITY_IDS.workspaceRead]);
+  try { assert.equal((await f.api('GET',archivePaths[1])).status,404); }
+  finally { await restrict(f,'/api/conversations/'+indigo.chat.id+'/capabilities',[]); }
+  const lateSession=await until(()=>f.sessions.get(support.id),'held support worker');
+  f.ok(await f.tool(lateSession,'ponderosa_update_request',{text:lateText}));
+  lateSession.finish();
+  await until(()=>request(supportRequest)?.state==='completed','separate late native worker result');
+  await until(async()=>(await load()).some(task=>task.id===amber.taskId &&
+   task.evidenceLinks.some(link=>link.label.startsWith('Historical watch evidence'))),'late native evidence projection');
+  await run(f,store,app,async session=>{
+   const {task}=await get(session,amber);
+   assert.ok(['open','waiting'].includes(task.state),'window before Task closure');
+   const evidence=task.evidence.find(item=>item.referenceId===supportRequest && item.state==='completed');
+   assert.ok(evidence);
+   const refused=await call(session,{operation:'notify',taskId:task.id,evidenceId:evidence.id,text:lateText});
+   assert.equal(refused.status,409);
+   assert.match(refused.body.error,/historical watch evidence/);
+   const exact=task.evidence.find(item=>item.referenceId===amber.primary.requestId&&item.state==='completed');
+   const replay=f.ok(await call(session,{operation:'notify',taskId:task.id,evidenceId:exact.id,text:task.result}));
+   assert.equal(replay.communicationEventId,published.eventId);
+   assert.equal(replay.replayed,true);
   });
   await run(f,store,app,async session=>{
    for(const {row,ver} of verified){
@@ -2116,6 +2243,10 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   });
   await f.reopen();
   const recap=await humanReply('Please summarize those results again.',async(session,input)=>{
+   const late=f.ok(await f.tool(session,'ponderosa_message',
+    queueMessage(amber.taskId,1,'The worksheet is still open.')));
+   assert.equal(late.eventId,amber.queued);
+   assert.equal(late.replayed,true,'A final cannot be followed by a replacement of the canonical queued milestone');
    const reopened=f.ok(await f.tool(session,'ponderosa_message',sentReport));
    assert.equal(reopened.eventId,published.eventId);
    assert.equal(reopened.replayed,true);
@@ -2143,8 +2274,20 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   for(const {row} of verified)assert.ok(report[0].text.includes('#assistant-task='+row.taskId));
   assert.equal(detail.messages.filter(item=>item.text==='Recap: AMBER and INDIGO are complete.').length,1);
   assert.equal(detail.messages.filter(item=>item.text==='I am preparing the combined report.').length,1);
+  assert.deepEqual(detail.messages.filter(item=>item.text===queuedText).map(item=>item.communicationEventId).sort(),
+   [amber.queued,indigo.queued,indigo.correctedQueue].sort());
+  assert.equal(detail.messages.some(item=>item.text==='The worksheet is still open.'),false);
   t.diagnostic(JSON.stringify({report:published.eventId,recap:recap.eventId,
    tasks:verified.map(({row,ver})=>({task:row.taskId,sources:ver.sources,revision:ver.instructionRevision}))}));
+  assert.equal(detail.messages.some(item=>item.text.includes(lateText)),false);
+  assert.ok((await load()).find(item=>item.id===amber.taskId).evidenceLinks.some(link=>link.label.startsWith('Historical watch evidence')));
+  const later=(await load()).find(item=>item.id===indigo.taskId);
+  const amended=f.ok(await f.api('POST',endpoint,{
+   text:'For INDIGO only, recheck the total against the new sheet.',idempotencyKey:'indigo-new-sheet',revision:later.revision,
+  },headers)).task;
+  assert.ok(amended.corrections.at(-1).revision>receipt.revision);
+  await f.reopen();
+  assert.deepEqual(f.ok(await f.api('GET',archivePaths[1])),oldReceiptText,'saved receipt stays exact after revision and reopen');
   if(webDist){
    const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
    const origin=await f.listen();
@@ -2153,12 +2296,56 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
     const context=await browser.newContext({serviceWorkers:'block',
      viewport:{width:Number(process.env.TEST_WIDTH??1365),height:800}});
     await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
-    const page=await context.newPage();
-    await page.goto(origin+'/assistant');
-    const message=page.locator('.chat-message-frame').filter({hasText:reportText});
-    await message.waitFor({timeout:8000});
-    assert.equal(await message.count(),1);
-    assert.equal(await message.getByRole('link',{name:'Verified Task evidence'}).count(),2);
+    const tabs=await Promise.all([context.newPage(),context.newPage()]);
+    const question=tab=>tab.getByRole('region',{name:'Chat Questions',exact:true})
+     .locator('details[id="decision:'+pendingDecision.id+'"]');
+    const check=async tab=>{
+     const message=tab.locator('.chat-message-frame').filter({hasText:reportText});
+     await message.waitFor({timeout:8000});
+     await tab.locator('.chat-scroll-region:not([aria-busy=true])').waitFor({timeout:8000});
+     assert.equal(await message.count(),1);
+     assert.equal(await message.getByRole('link',{name:'Verified Task evidence'}).count(),2);
+     const milestones=tab.locator('.chat-message-frame').filter({hasText:queuedText});
+     const older=tab.getByRole('button',{name:/Load Older (Messages|History)/u});
+     if (await milestones.count()<3 && await older.isVisible()) await older.click();
+     await milestones.nth(2).waitFor({state:'attached',timeout:8000});
+     assert.equal(await milestones.count(),3);
+     assert.equal(await tab.locator('.chat-message-frame').filter({hasText:'The worksheet is still open.'}).count(),0);
+     const row=question(tab);
+     await row.waitFor();
+     assert.equal(await row.count(),1);
+     assert.equal(await row.getByRole('button',{name:'Answer',exact:true}).isEnabled(),true);
+    };
+    await Promise.all(tabs.map(tab=>tab.goto(origin+'/assistant')));
+    await Promise.all(tabs.map(check));
+    await tabs[0].reload();
+    await check(tabs[0]);
+    const archived=tabs[0].locator('.chat-message-frame').filter({hasText:reportText})
+     .getByRole('link',{name:'Saved receipt',exact:true}).nth(1);
+    assert.equal(await archived.getAttribute('href'),archivePaths[1]);
+    const receiptPage=tabs[0];
+    await Promise.all([receiptPage.waitForURL(origin+archivePaths[1]),archived.click()]);
+    const renderedReceipt=await receiptPage.locator('body').innerText();
+    assert.match(renderedReceipt,/Published \d{4}-\d{2}-\d{2}T/u);
+    assert.equal(renderedReceipt,oldReceiptText);
+    await receiptPage.goBack();
+    await check(receiptPage);
+
+    await question(tabs[1]).getByRole('button',{name:'Answer',exact:true}).click();
+    await question(tabs[1]).getByRole('textbox',{name:'Your Answer',exact:true}).fill('Use the same worksheet format.');
+    await question(tabs[1]).getByRole('button',{name:'Send Response',exact:true}).click();
+    await until(async()=>f.ok(await f.api('GET','/api/branches/engine/decisions?id='+pendingDecision.id))[0]?.status==='resolved',
+     'one canonical Decision answer');
+    const answers=store.sqlite.prepare('SELECT count(*) AS n FROM agent_activations WHERE dedupe_key=?')
+     .get('message:decision:'+pendingDecision.id+':response').n;
+    assert.equal(answers,1);
+    await tabs[0].goto(origin+'/assistant#assistant-task='+encodeURIComponent(amber.taskId));
+    const historical=tabs[0].getByRole('link',{name:/Historical watch evidence/u});
+    await historical.waitFor();
+    assert.equal(new URL(await historical.getAttribute('href'),origin).searchParams.get('focus'),'request:'+supportRequest);
+    t.diagnostic(JSON.stringify({oldReceiptAfterCorrection:true,lateNativeEvidenceAfterReopen:true,tabs:2,reload:1,canonicalMilestones:3,oneFinal:true,
+     decisionId:pendingDecision.id,decisionAnswers:answers}));
+
    } finally { await browser.close(); }
   }
  },{webDist,storeFactory:directory=>store=new AgentStore(directory),

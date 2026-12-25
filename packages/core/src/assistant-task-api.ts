@@ -11,6 +11,7 @@ export type AssistantTaskSummary = Pick<AssistantTask,
   workerRunIds?: string[];
   ownerLabel?: string;
   projectStatus?: string;
+  publishedAt?: string;
   scheduledWatches?: Array<{id:string;nextCheckAt:string;timezone?:string}>;
   watchDetails?: Array<{id:string; label:string; lastCheckedAt?:string; lastNotificationAt?:string}>;
   evidenceLinks: Array<{label: string; href: string}>;

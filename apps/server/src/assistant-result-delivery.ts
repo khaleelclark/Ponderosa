@@ -27,9 +27,13 @@ export function recordAssistantResult(store: AgentStore, speaker: string, key: s
   store.sqlite.prepare("INSERT INTO assistant_report_sources VALUES(?,?,?,?)").run(speaker, key, communicationId, at);
 }
 
+export function assistantTaskReceiptPath(taskId: string, receipt: string): string {
+  return `/api/branches/assistant/tasks/${encodeURIComponent(taskId)}/receipts/${encodeURIComponent(receipt)}`;
+}
+
 export function assistantTaskResultCoverage(task: AssistantTask, key: string) {
   return {taskId:task.id, resultKey:key, sourceEventId:task.communicationEventId,
-    verifiedRevision:task.resultVerification!.revision, sources:task.resultVerification!.sources, result:task.result!};
+    verifiedRevision:task.resultVerification!.revision, instructionRevision:task.corrections?.at(-1)?.revision ?? task.instructionRevision ?? 1, sources:task.resultVerification!.sources, result:task.result!};
 }
 
 export function commitAssistantTaskResult(store: AgentStore, coordination: CoordinationV3Store,

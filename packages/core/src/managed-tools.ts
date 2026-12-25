@@ -344,6 +344,9 @@ export const PONDEROSA_MESSAGE_TOOL: RuntimeDynamicToolSpec = {
         description: "Stable Agent IDs, required even for one collaboration/next_run recipient. Immediate recipients require intent:collaboration; next_run omits intent.",
       },
       messagePurpose: { type: "string", enum: ["instruction", "question", "progress", "fyi"], description: "Collaboration: instruction/question steers; progress/fyi is visible without interruption. Omission steers. Private Assistant progress keeps the human reply pending." },
+      taskProgress: { type: "object", additionalProperties: false, required: ["taskId", "instructionRevision", "milestone"],
+        properties: { taskId: {type:"string"}, instructionRevision: {type:"integer", minimum:1}, milestone: {const:"queued"} },
+        description: "Queued Task progress: use direct_to_user, messagePurpose progress and the current Task instruction revision. Omit idempotencyKey." },
       urgency: { type: "string", enum: ["ordinary", "urgent"] },
       expiresAt: {
         type: "string", minLength: 1, maxLength: 100, format: "date-time",

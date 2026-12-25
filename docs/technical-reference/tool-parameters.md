@@ -1429,6 +1429,28 @@ Send immediately, or delivery:next_run for one-way information to explicit recip
       ],
       "description": "Collaboration: instruction/question steers; progress/fyi is visible without interruption. Omission steers. Private Assistant progress keeps the human reply pending."
     },
+    "taskProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "taskId",
+        "instructionRevision",
+        "milestone"
+      ],
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "instructionRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "milestone": {
+          "const": "queued"
+        }
+      },
+      "description": "Queued Task progress: use direct_to_user, messagePurpose progress and the current Task instruction revision. Omit idempotencyKey."
+    },
     "urgency": {
       "type": "string",
       "enum": [
