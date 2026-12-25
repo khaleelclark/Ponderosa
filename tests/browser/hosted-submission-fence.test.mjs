@@ -126,7 +126,7 @@ test('the manager blocks direct mutating calls before transport on a hosted fina
   assert.deepEqual(calls, ['#submit']);
 });
 
-for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) test(
+for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [false, false]]) test(
   `approved hosted final click stays consumed after app restart (brokered: ${brokered}, lost acknowledgement: ${loseAck})`, {
   skip: process.platform === 'win32' || !findBrowserExecutable(), timeout: 60_000,
 }, async t => {
@@ -163,7 +163,10 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
       await new Promise(resolve => site.close(resolve));
     }
   });
-  if (browserServiceSocket) broker = await startBrowserService(browserServiceSocket, dataDir, chromeBrowserDriverFactory(dataDir));
+  const contained = process.platform === 'linux' && process.env.PONDEROSA_TEST_BROWSER_CGROUP === '1';
+  if (browserServiceSocket) {
+    broker = await startBrowserService(browserServiceSocket, dataDir, chromeBrowserDriverFactory(dataDir, undefined, contained));
+  }
   f = await fixture({ suppliedRoot: root, browserServiceSocket, storeFactory: dir => (store = new AgentStore(dir)) });
   const chat = await f.createChat('Hosted submission fixture');
   const agent = await f.createIdleAgent(chat, 'Synthetic application agent');
@@ -184,30 +187,85 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
   });
 
   const prepare = async (restarting = false) => {
-    const session = f.ok(await f.api('POST', path, { url, rememberSignIns: false }));
-    assert.equal(session.capabilities.multiPage, true);
-    const runtime = await f.hold(agent.id);
-    const scope = { owner: 'agent', agentId: agent.id, expectedControlEpoch: session.controlEpoch };
-    const activeRun = () => store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')").get(agent.id).id;
-    const hostedSubmission = {
-      attemptId, approvalId, packetSha256, sessionId: session.id, pageId: session.activePageId, runId: activeRun(), url,
+    const open = async () => {
+      const session = f.ok(await f.api('POST', path, { url, rememberSignIns: false }));
+      assert.equal(session.capabilities.multiPage, true);
+      return session;
     };
+    let session = await open();
+    let runtime, runId;
+    const startRun = async () => {
+      runtime = await f.hold(agent.id);
+      ({ id: runId } = store.sqlite.prepare(
+        "SELECT id FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')",
+      ).get(agent.id));
+    };
+    const runtimeAct = (pageId, args) => f.tool(runtime, 'ponderosa_browser_act', {
+      action: 'click', selector: '#submit', page_id: pageId, consequence: 'submission', attempt_id: attemptId, ...args,
+    });
+    await startRun();
+    const scope = () => ({ owner: 'agent', agentId: agent.id, expectedControlEpoch: session.controlEpoch });
+    const hostedSubmission = () => ({
+      attemptId, approvalId, packetSha256, sessionId: session.id, pageId: session.activePageId, runId, url,
+    });
+    const grantControl = async () => f.ok(await f.api('PUT', path + '/control', {
+      ...scope(), hostedSubmission: hostedSubmission(),
+    }));
     // A caller cannot put an approval on another page or Run.
     assert.equal((await f.api('PUT', path + '/control', {
-      ...scope, hostedSubmission: { ...hostedSubmission, runId: randomUUID() },
+      ...scope(), hostedSubmission: { ...hostedSubmission(), runId: randomUUID() },
     })).status, 409);
     if (restarting) {
-      const prior = await f.api('PUT', path + '/control', { ...scope, hostedSubmission });
+      const prior = await f.api('PUT', path + '/control', { ...scope(), hostedSubmission: hostedSubmission() });
       assert.equal(prior.body.code, 'submission_attempt_consumed');
-      assert.equal((await f.api('PUT', path + '/control', scope)).status, 409);
-      return { runtime, session, runId: hostedSubmission.runId };
+      assert.equal((await f.api('PUT', path + '/control', scope())).status, 409);
+      return { runtime, session, runId };
     }
-    const grant = f.ok(await f.api('PUT', path + '/control', { ...scope, hostedSubmission }));
+    if (!loseAck) {
+      const assertNoDispatch = async (stage, status, code, pageId) => {
+        const response = await runtimeAct(pageId);
+        assert.equal(response.status, status, stage + ': ' + JSON.stringify(response.body));
+        assert.equal(response.body.code, code, stage);
+        assert.equal(employerPosts, 0, stage);
+        assert.deepEqual(rows(), [], stage);
+        t.diagnostic(JSON.stringify({ stage, status, code, posts: employerPosts, dispatches: rows().length }));
+      };
+      assert.equal(session.controlOwner, 'operator');
+      await assertNoDispatch('before approval', 404, undefined, session.activePageId);
+
+      const revocable = await grantControl();
+      session = f.ok(await f.api('PUT', path + '/control', {
+        owner: 'operator', expectedControlEpoch: revocable.controlEpoch,
+      }));
+      assert.equal(session.id, revocable.id);
+      assert.equal(session.controlOwner, 'operator');
+      await assertNoDispatch('after revocation', 409, 'hosted_submission_final_only', revocable.activePageId);
+      runtime.finish();
+      await f.settled(agent.id);
+      await startRun();
+
+      if (!brokered || contained) {
+        const closable = await grantControl();
+        const closed = f.ok(await f.api('POST', path + '/close', {
+          sessionId: closable.id, expectedControlEpoch: closable.controlEpoch,
+        }));
+        assert.equal(closed.id, closable.id);
+        assert.equal(closed.status, 'closed');
+        await assertNoDispatch('after closure', 409, 'hosted_submission_final_only', closable.activePageId);
+        runtime.finish();
+        await f.settled(agent.id);
+        session = await open();
+        assert.notEqual(session.id, closed.id);
+        await startRun();
+      } else {
+        t.diagnostic('Brokered closure requires delegated browser containment.');
+      }
+    }
+    const grant = await grantControl();
     assert.equal(grant.hostedSubmissionAttemptId, attemptId);
-    assert.equal(grant.controllerRunId, hostedSubmission.runId);
+    assert.equal(grant.controllerRunId, runId);
     assert.equal(grant.controlEpoch, session.controlEpoch + 1);
-    const action = { action: 'click', selector: '#submit', page_id: grant.activePageId, consequence: 'submission', attempt_id: attemptId };
-    const act = args => f.tool(runtime, 'ponderosa_browser_act', { ...action, ...args });
+    const act = args => runtimeAct(grant.activePageId, args);
     assert.equal((await act({ attempt_id: randomUUID() })).body.code, 'hosted_submission_final_only');
     assert.equal((await act({ page_id: 'wrong' })).body.code, 'submission_grant_mismatch');
     const blocked = [
@@ -262,6 +320,24 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
     'hosted_submission_final_only');
   first.runtime.finish();
   await f.settled(agent.id);
+  let reconnected;
+  if (released.manualControl) {
+    const paused = f.ok(await f.api('POST', path + '/manual', {
+      action: 'pause', sessionId: released.id, expectedControlEpoch: released.controlEpoch,
+    }));
+    assert.equal(paused.manualControl, 'manual');
+    reconnected = f.ok(await f.api('POST', path + '/manual', {
+      action: 'resume', sessionId: paused.id, expectedControlEpoch: paused.controlEpoch,
+    }));
+    assert.equal(reconnected.manualControl, 'automation');
+  } else {
+    reconnected = f.ok(await f.api('POST', path + '/reconnect'));
+  }
+  assert.equal(reconnected.id, released.id);
+  assert.equal(reconnected.status, 'ready');
+  assert.ok(reconnected.controlEpoch > released.controlEpoch);
+  assert.equal(employerPosts, 1);
+  t.diagnostic(JSON.stringify({ stage: 'after reconnect', posts: employerPosts }));
   await f.shutdownProduct();
   await f.restartAfterProductShutdown();
 
@@ -271,7 +347,9 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false]]) 
   assert.equal((await f.tool(restarted.runtime, 'ponderosa_browser_open', {})).body.code,
     'hosted_submission_final_only');
   assert.equal(employerPosts, 1);
-  assert.equal(rows().filter(event => event.action === 'submission_dispatch').length, 1);
+  const dispatches = rows().filter(event => event.action === 'submission_dispatch').length;
+  assert.equal(dispatches, 1);
+  t.diagnostic(JSON.stringify({ stage: 'after restart', posts: employerPosts, dispatches }));
   restarted.runtime.finish();
   await f.settled(agent.id);
 });

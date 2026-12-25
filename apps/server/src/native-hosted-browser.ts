@@ -36,6 +36,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
   let approval: AbortController | undefined;
   let returnPage: ReturnType<ChromeCdpDriver["activePageIdentity"]>;
   let connectionFailure: string | undefined;
+  let fixtureSealedAtDisconnect = false;
   let pages: BrowserPagesInfo = { activePageId: "manual", pages: [{ pageId: "manual", url: "about:blank", title: "Manual browser", active: true, isNew: false, closable: false }] };
   let display: Awaited<ReturnType<typeof spawnHostedDisplay>> | undefined;
   const pause = async () => {
@@ -43,6 +44,8 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     const previousApproval = approval; approval = undefined; previousApproval?.abort();
     const previousDriver = driver, previousConnection = connection;
     returnPage = previousDriver?.activePageIdentity() ?? returnPage;
+    // The broker must still be able to check the seal while CDP is detached.
+    fixtureSealedAtDisconnect ||= previousDriver?.fixturePreparationSealed() === true;
     driver = undefined; connection = undefined;
     previousDriver?.detachMechanics(); previousConnection?.disconnect();
   };
@@ -139,6 +142,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     diagnostics?.finish("startup-complete");
     const own: Partial<BrowserDriver> = {
       verifyContainedTermination,
+      fixturePreparationSealed: () => fixtureSealedAtDisconnect || driver?.fixturePreparationSealed() === true,
       terminationAuthority: authority, processIdentity: runtimeProcessIdentity(chrome),
       isAlive: () => processGroupAlive(chrome) && processGroupAlive(vnc) && processGroupAlive(viewer) && Boolean(display && processGroupAlive(display.child)), close,
       manualState: () => state,
