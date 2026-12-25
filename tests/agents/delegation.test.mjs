@@ -69,7 +69,8 @@ for (const [mode, required] of [['all', 3], ['any', 1], ['quorum', 2]]) test(`ch
   } }]);
   session.finish(); await until(() => integrated, 'threshold result consumed'); await ended(f, manager.id);
   assert.equal(joinActivations(await f.detail(manager.id)).filter(x => x.kind === 'coordination_join_satisfied' && x.state === 'consumed').length, 1);
-}));
+// The held manager and three workers need four slots beside the reserved Assistant slot.
+}, { schedulerMaxConcurrentRuns: 5 }));
 
 for (const wakePolicy of ['each_result', 'final_only']) test(`check 48: ${wakePolicy} delivers the first result at the intended point and one terminal wake`, options, t => withFixture(t, async f => {
   const chat = await f.createChat('Join wake policy'), manager = await f.createAgent(chat, 'Manager');
