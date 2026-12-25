@@ -2066,15 +2066,18 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    return done.promise;
   }
   const lateText='Late support result: the worksheet is still open.';
-  const support=await f.createIdleAgent(amber.chat,'Late supporting worker');
+  const supportRow=ordinaryCorrection?amber:indigo;
+  const supportRevision=ordinaryCorrection?1:verified[1].ver.instructionRevision;
+  const supportChat=await f.createChat('Late supporting work');
+  const support=await f.createIdleAgent(supportChat,'Late supporting worker');
   f.plans.set(support.id,[{hold:true}]);
   const supportRequest=await run(f,store,app,async session=>{
+   const {task}=await get(session,supportRow);
    const work=f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
-    chatId:amber.chat.id,agentId:support.id,text:'Send supporting notes later.',idempotencyKey:randomUUID(),
+    chatId:supportChat.id,agentId:support.id,text:'Send supporting notes later.',idempotencyKey:randomUUID(),
+    taskAssignment:{taskId:task.id,revision:task.revision,role:'support'},
    }));
-   f.ok(await call(session,{operation:'watch',taskId:amber.taskId,watch:{
-    target:{kind:'request',id:work.requestId},event:'terminal',commitment:'notify',
-   }}));
+   assert.equal(work.taskAssignment.instructionRevision,supportRevision);
    return work.requestId;
   });
   let pendingDecision;
@@ -2209,25 +2212,35 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   await restrict(f,'/api/conversations/'+indigo.chat.id+'/capabilities',[CAPABILITY_IDS.workspaceRead]);
   try { assert.equal((await f.api('GET',archivePaths[1])).status,404); }
   finally { await restrict(f,'/api/conversations/'+indigo.chat.id+'/capabilities',[]); }
-  const lateSession=await until(()=>f.sessions.get(support.id),'held support worker');
-  f.ok(await f.tool(lateSession,'ponderosa_update_request',{text:lateText}));
-  lateSession.finish();
-  await until(()=>request(supportRequest)?.state==='completed','separate late native worker result');
-  await until(async()=>(await load()).some(task=>task.id===amber.taskId &&
-   task.evidenceLinks.some(link=>link.label.startsWith('Historical watch evidence'))),'late native evidence projection');
-  await run(f,store,app,async session=>{
-   const {task}=await get(session,amber);
-   assert.ok(['open','waiting'].includes(task.state),'window before Task closure');
-   const evidence=task.evidence.find(item=>item.referenceId===supportRequest && item.state==='completed');
-   assert.ok(evidence);
-   const refused=await call(session,{operation:'notify',taskId:task.id,evidenceId:evidence.id,text:lateText});
-   assert.equal(refused.status,409);
-   assert.match(refused.body.error,/historical watch evidence/);
-   const exact=task.evidence.find(item=>item.referenceId===amber.primary.requestId&&item.state==='completed');
-   const replay=f.ok(await call(session,{operation:'notify',taskId:task.id,evidenceId:exact.id,text:task.result}));
-   assert.equal(replay.communicationEventId,published.eventId);
-   assert.equal(replay.replayed,true);
-  });
+  async function rejectLateSupport(currentRevision) {
+   const lateSession=await until(()=>f.sessions.get(support.id),'held support worker');
+   f.ok(await f.tool(lateSession,'ponderosa_update_request',{text:lateText}));
+   lateSession.finish();
+   await until(()=>request(supportRequest)?.state==='completed','separate late native worker result');
+   await run(f,store,app,async session=>{
+    const {task}=await get(session,supportRow);
+    assert.ok(['open','waiting'].includes(task.state),'window before Task closure');
+    assert.equal(task.instructionRevision,currentRevision);
+    assert.equal(task.assignments.find(row=>row.requestId===supportRequest).instructionRevision,supportRevision);
+    const evidence=task.evidence.find(item=>item.referenceId===supportRequest && item.state==='completed');
+    assert.ok(evidence);
+    const eventId='assistant-watch-update:'+evidence.id;
+    const communication=()=>new CoordinationV3Store(store.sqlite).runtimeCommunication(eventId);
+    assert.equal(communication(),undefined);
+    const refused=await call(session,{operation:'notify',taskId:task.id,evidenceId:evidence.id,text:lateText});
+    assert.equal(refused.status,409);
+    assert.match(refused.body.error,/historical watch evidence/);
+    assert.equal(communication(),undefined,'late update must not enter the canonical outbox');
+    t.diagnostic(JSON.stringify({supportRequest,supportRevision,currentRevision,noticeStatus:refused.status,newCommunication:0}));
+    if(ordinaryCorrection){
+     const exact=task.evidence.find(item=>item.referenceId===amber.primary.requestId&&item.state==='completed');
+     const replay=f.ok(await call(session,{operation:'notify',taskId:task.id,evidenceId:exact.id,text:task.result}));
+     assert.equal(replay.communicationEventId,published.eventId);
+     assert.equal(replay.replayed,true);
+    }
+   });
+  }
+  if(ordinaryCorrection)await rejectLateSupport(supportRevision);
   await run(f,store,app,async session=>{
    for(const {row,ver} of verified){
     const {task,deliveries,taskResultRef}=await get(session,row);
@@ -2241,7 +2254,7 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
    assert.equal(retired.workerAgentId,amber.worker.id);
    assert.equal(request(amber.primary.requestId).state,'completed','retirement retains native result history');
   });
-  await f.reopen();
+  if(ordinaryCorrection)await f.reopen();
   const recap=await humanReply('Please summarize those results again.',async(session,input)=>{
    const late=f.ok(await f.tool(session,'ponderosa_message',
     queueMessage(amber.taskId,1,'The worksheet is still open.')));
@@ -2280,13 +2293,17 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
   t.diagnostic(JSON.stringify({report:published.eventId,recap:recap.eventId,
    tasks:verified.map(({row,ver})=>({task:row.taskId,sources:ver.sources,revision:ver.instructionRevision}))}));
   assert.equal(detail.messages.some(item=>item.text.includes(lateText)),false);
-  assert.ok((await load()).find(item=>item.id===amber.taskId).evidenceLinks.some(link=>link.label.startsWith('Historical watch evidence')));
   const later=(await load()).find(item=>item.id===indigo.taskId);
   const amended=f.ok(await f.api('POST',endpoint,{
    text:'For INDIGO only, recheck the total against the new sheet.',idempotencyKey:'indigo-new-sheet',revision:later.revision,
   },headers)).task;
-  assert.ok(amended.corrections.at(-1).revision>receipt.revision);
+  const currentRevision=amended.corrections.at(-1).revision;
+  assert.ok(currentRevision>receipt.revision);
+  if(!ordinaryCorrection)await rejectLateSupport(currentRevision);
   await f.reopen();
+  const historical=(await load()).find(item=>item.id===supportRow.taskId).evidenceLinks.find(link=>
+   link.label.startsWith('Historical watch evidence') && new URL(link.href,'http://localhost').searchParams.get('focus')==='request:'+supportRequest);
+  assert.ok(historical,'the exact historic Request stays inspectable after reopen');
   assert.deepEqual(f.ok(await f.api('GET',archivePaths[1])),oldReceiptText,'saved receipt stays exact after revision and reopen');
   if(webDist){
    const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
@@ -2339,15 +2356,26 @@ test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correct
     const answers=store.sqlite.prepare('SELECT count(*) AS n FROM agent_activations WHERE dedupe_key=?')
      .get('message:decision:'+pendingDecision.id+':response').n;
     assert.equal(answers,1);
-    await tabs[0].goto(origin+'/assistant#assistant-task='+encodeURIComponent(amber.taskId));
-    const historical=tabs[0].getByRole('link',{name:/Historical watch evidence/u});
+    await tabs[0].goto(origin+'/assistant#assistant-task='+encodeURIComponent(supportRow.taskId));
+    const historical=tabs[0].getByRole('link',{name:/Historical watch evidence/u})
+     .and(tabs[0].locator(`a[href*="${encodeURIComponent(supportRequest)}"]`));
     await historical.waitFor();
-    assert.equal(new URL(await historical.getAttribute('href'),origin).searchParams.get('focus'),'request:'+supportRequest);
+    const destination=new URL(await historical.getAttribute('href'),origin);
+    assert.equal(destination.searchParams.get('focus'),'request:'+supportRequest);
+    const [trace]=await Promise.all([tabs[0].waitForEvent('popup'),historical.click()]);
+    await trace.waitForURL(destination.href,{timeout:8000});
+    await trace.close();
     t.diagnostic(JSON.stringify({oldReceiptAfterCorrection:true,lateNativeEvidenceAfterReopen:true,tabs:2,reload:1,canonicalMilestones:3,oneFinal:true,
      decisionId:pendingDecision.id,decisionAnswers:answers}));
 
    } finally { await browser.close(); }
   }
+  if(!ordinaryCorrection)await run(f,store,app,async session=>{
+   const milestone=queueMessage(indigo.taskId,currentRevision,'Current INDIGO revision queued.');
+   const notice=f.ok(await f.tool(session,'ponderosa_message',milestone));
+   assert.equal(f.ok(await f.tool(session,'ponderosa_message',milestone)).eventId,notice.eventId);
+   t.diagnostic(JSON.stringify({currentMilestone:notice.eventId,currentRevision}));
+  });
  },{webDist,storeFactory:directory=>store=new AgentStore(directory),
   providerRunPlan:({agentId,input})=>{
    if(agentId!==assistantId){
@@ -2478,6 +2506,10 @@ test(`a pending Task worker preserves exact custody across restart and ${edit}`,
      assert.equal(request(pending.actionId),undefined);
      assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,0);
     }finally{db.exec('DROP TRIGGER fixture_interrupt_new_watch');}
+    const milestone=await f.tool(session,'ponderosa_message',{intent:'direct_to_user',messagePurpose:'progress',
+     text:'Worksheet worker dispatched.',taskProgress:{taskId:task.id,instructionRevision:task.instructionRevision??1,milestone:'queued'}});
+    assert.equal(milestone.status,409);
+    assert.match(milestone.body.error,/committed Task admission/);
     f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Worksheet worker is awaiting attachment.'}));
    }catch(e){error=e;}finally{done=true;}
   }}]);

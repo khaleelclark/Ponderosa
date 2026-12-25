@@ -390,6 +390,13 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     }
   }
 
+  function supersededWorkspaceWatch(task: AssistantTask, target: AssistantTaskWatchTarget): boolean {
+    if (target.kind !== 'request') return false;
+    const binding = task.assignments?.find(item => item.requestId === target.id);
+    const revision = task.corrections?.at(-1)?.revision ?? task.instructionRevision ?? 1;
+    return binding !== undefined && binding.instructionRevision !== revision;
+  }
+
   function currentCompletionWatches(task: AssistantTask) {
     const correction = task.corrections?.at(-1);
     const builder = task.assignments?.filter(item=>item.role === 'builder').at(-1);
@@ -486,10 +493,11 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const finalId = finalKey && reportedAssistantResult(store,task.agentId,finalKey);
     const final = finalId ? coordination.runtimeCommunication(finalId) : undefined;
     const publishedAt = final?.createdAt;
-    if (publishedAt) for (const evidence of task.evidence) {
-      if (evidence.recordedAt < publishedAt || evidence.state === 'pending' || evidence.state === 'waiting_for_decision') continue;
+    for (const evidence of task.evidence) {
+      if (evidence.state === 'pending' || evidence.state === 'waiting_for_decision') continue;
       const watch = task.watches.find(item => item.id === evidence.watchId);
-      if (!watch || watch.target.kind === 'decision') continue;
+      if (!watch || watch.target.kind === 'decision' ||
+          (!supersededWorkspaceWatch(task,watch.target) && (!publishedAt || evidence.recordedAt < publishedAt))) continue;
       const link = watchLink(watch.target,task.agentId);
       if (link) links.set(link.href,`Historical watch evidence · ${evidence.recordedAt}`);
     }
@@ -1067,6 +1075,9 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           const eventId = resultKey ? `assistant-watch-${resultKey}` : `assistant-watch-update:${evidence.id}`;
           const existing = coordination.runtimeCommunication(eventId);
           if (existing) return {communicationEventId:eventId,replayed:true};
+          if (supersededWorkspaceWatch(task,watch.target)) {
+            throw failure('Updates from an earlier Task instruction remain available as historical watch evidence.',409);
+          }
           if (!resultKey && (finalPublished || task.state === 'completed') && !(watch.target.kind === 'decision' && evidence.state === 'pending')) {
             throw failure('Updates after final publication remain available as historical watch evidence.',409);
           }
