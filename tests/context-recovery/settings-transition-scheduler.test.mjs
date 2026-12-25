@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { inertCodex } from '../shared/inert-codex.mjs';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -158,3 +160,175 @@ for(const persistent of [false,true])test(persistent?'repeated contract returns 
   assert.ok(store.sqlite.prepare("SELECT 1 FROM agent_activations WHERE id=? AND state='consumed'").get(before.id));
  },{storeFactory:dataDir=>(store=new ControlledStore(dataDir))});
 });
+
+for (const scenario of ['alone', 'with peer traffic', 'after an abandoned lease', 'cancelled before transfer', 'changed policy', 'lost accepted replacement']) {
+  test(`settings transition handles an unanswered reply ${scenario}`, { timeout: 45_000 }, async t => {
+    let store, native;
+    await withFixture(t, async f => {
+      const chat = await f.createChat('Reply transfer');
+      const agent = await f.createIdleAgent(chat, 'Reply owner');
+      const objective = 'Report the synthetic inventory.';
+      const reply = 'The synthetic inventory is ready.';
+      const peer = scenario === 'with peer traffic' ? await f.createIdleAgent(chat, 'Peer') : undefined;
+      let peerThread;
+      const turns = async () => (await native.requests())
+        .filter(row => row.method === 'turn/start' && row.params.threadId !== peerThread);
+      if (peer) {
+        await f.send(peer.id, 'Send one status update to the reply owner.');
+        peerThread = (await until(async () => (await turns())[0], 'peer provider turn')).params.threadId;
+      }
+      f.ok(await f.api('PATCH', '/api/workspace/preferences', { contextRolloverEnabled: false }));
+      const accepted = f.ok(await f.api('POST', `/api/conversations/${chat.id}/messages`, {
+        text: `#${agent.handle} ${objective}`,
+        idempotencyKey: randomUUID(),
+        recipientAgentMentions: [{ agentId: agent.id, projectId: chat.projectId, handle: agent.handle, currentHandle: agent.handle, currentTitle: agent.title }],
+      }));
+      const initial = await until(async () => (await turns())[0], 'initial provider turn');
+      const original = await until(() => store.sqlite.prepare(
+        "SELECT id,fencing_token FROM scheduler_runs WHERE agent_id=? AND prompt_injection_state='injected'",
+      ).get(agent.id), 'acknowledged original input');
+      f.ok(await f.api('PATCH', `/api/conversations/${chat.id}`, { instructions: 'Use the new synthetic operating instructions.' }));
+      // Finish the turn without publishing a reply or giving the fallback a final answer.
+      await native.sendTool('ponderosa_history', { action: 'search', query: 'synthetic inventory' }, { threadId: initial.params.threadId });
+      const handoff = await until(async () => (await turns())[1], 'settings handoff in the original session');
+      assert.equal(handoff.params.threadId, initial.params.threadId);
+      const rollover = store.sqlite.prepare('SELECT id,source_run_id FROM context_rollovers WHERE agent_id=?').get(agent.id);
+      assert.equal(rollover.source_run_id, original.id);
+      const predecessor = store.sqlite.prepare(
+        'SELECT source_activation_id,attempt_count,recovery_activation_id FROM required_reply_obligations WHERE run_id=?',
+      ).get(original.id);
+      assert.ok(predecessor.recovery_activation_id);
+      let peerActivation;
+      if (peer) {
+        const text = 'One peer status for the reply owner.';
+        await native.sendTool('ponderosa_message', {
+          intent: 'collaboration', recipientAgentIds: [agent.id], idempotencyKey: randomUUID(), text,
+        }, { threadId: peerThread, keepTurnOpen: true });
+        peerActivation = await until(() => store.sqlite.prepare(
+          "SELECT id,state FROM agent_activations WHERE kind='ordinary_message' AND agent_id=? AND instr(payload_json,?)>0",
+        ).get(agent.id, text), 'peer communication queued independently');
+        assert.equal(peerActivation.state, 'pending');
+        await native.sendTool('ponderosa_message', { text: 'Peer update sent.' }, { threadId: peerThread });
+        await f.settled(peer.id);
+      }
+      if (scenario === 'changed policy') {
+        f.ok(await f.api('PATCH', `/api/conversations/${chat.id}`, { instructions: 'A later policy invalidates the handoff.' }));
+      }
+
+      let abandoned;
+      if (scenario === 'after an abandoned lease' || scenario === 'cancelled before transfer') {
+        const leaseNextRun = CoordinationV3Store.prototype.leaseNextRun;
+        let cancelled = false;
+        CoordinationV3Store.prototype.leaseNextRun = function (input) {
+          if (scenario === 'cancelled before transfer' && !cancelled && store.sqlite.prepare(
+            "SELECT 1 FROM context_rollovers WHERE id=? AND state='continuation_ready'",
+          ).get(rollover.id)) {
+            cancelled = this.cancelPendingActivation({
+              activationId: predecessor.recovery_activation_id, projectId: chat.projectId, idempotencyKey: randomUUID(),
+            }).cancelled;
+            assert.equal(cancelled, true);
+          }
+          const lease = leaseNextRun.call(this, input);
+          if (scenario !== 'after an abandoned lease' || lease?.agentId !== agent.id ||
+              !lease.activations.some(a => a.kind === 'context_rollover_continuation')) return lease;
+          abandoned = lease.runId;
+          // The lease and reply move committed, but the old process never dispatched.
+        };
+        try {
+          await native.sendAnswer('The inventory is the outstanding objective.', handoff.params.threadId);
+          if (scenario === 'cancelled before transfer') {
+            await until(() => cancelled, 'genuine cancellation before the successor lease');
+          } else {
+            await until(() => abandoned, 'durable abandoned continuation lease');
+            assert.equal(store.sqlite.prepare('SELECT state FROM required_reply_obligations WHERE run_id=?').get(abandoned).state, 'pending');
+            assert.equal((await turns()).length, 2);
+          }
+        } finally {
+          CoordinationV3Store.prototype.leaseNextRun = leaseNextRun;
+        }
+        if (abandoned) await f.reopen();
+      } else {
+        await native.sendAnswer('The inventory is the outstanding objective.', handoff.params.threadId);
+      }
+
+      if (scenario === 'cancelled before transfer' || scenario === 'changed policy') {
+        const expected = scenario === 'cancelled before transfer' ? 'failed' : 'outcome_unknown';
+        const held = () => store.sqlite.prepare('SELECT 1 FROM context_rollovers WHERE id=? AND state=?').get(rollover.id, expected);
+        await until(held, 'exact rollover held');
+        assert.equal((await turns()).length, 2, 'neither stale policy nor genuine cancellation authorizes replacement input');
+        assert.equal(store.resumeSessionId(agent.id), initial.params.threadId);
+        await f.reopen();
+        assert.ok(held());
+        assert.equal((await turns()).length, 2);
+        return;
+      }
+
+      const replacement = await until(async () => {
+        const turn = (await turns())[2];
+        if (turn) return turn;
+        const row = store.sqlite.prepare('SELECT state,last_error FROM context_rollovers WHERE id=?').get(rollover.id);
+        assert.ok(!['failed', 'outcome_unknown'].includes(row.state), `Replacement stopped: ${row.state}: ${row.last_error}`);
+      }, 'replacement provider turn');
+      assert.notEqual(replacement.params.threadId, initial.params.threadId);
+      if (abandoned) assert.equal(store.sqlite.prepare('SELECT state FROM required_reply_obligations WHERE run_id=?').get(abandoned).state, 'superseded');
+      const current = store.sqlite.prepare("SELECT run_id,attempt_count FROM required_reply_obligations WHERE source_activation_id=? AND state='pending'").all(predecessor.source_activation_id);
+      assert.equal(current.length, 1);
+      assert.equal(current[0].attempt_count, predecessor.attempt_count);
+      assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(predecessor.recovery_activation_id).state, 'cancelled');
+      assert.equal(store.sqlite.prepare('SELECT state FROM required_reply_obligations WHERE run_id=?').get(original.id).state, 'superseded');
+      assert.ok(JSON.stringify(replacement.params.input).includes(objective), 'fresh packet preserves the canonical objective');
+
+      await until(() => store.sqlite.prepare(`
+        SELECT 1 FROM context_rollovers rollover JOIN scheduler_runs run ON run.id=rollover.replacement_run_id
+        WHERE rollover.id=? AND run.id=? AND rollover.replacement_session_id=? AND run.prompt_injection_state='injected'
+      `).get(rollover.id, current[0].run_id, replacement.params.threadId), 'bound replacement injection acknowledged');
+      assert.throws(() => new CoordinationV3Store(store.sqlite).recordRuntimeCommunication({
+        id: randomUUID(), projectId: chat.projectId, scopeKey: `conversation:${chat.id}`,
+        sender: { kind: 'agent', agentId: agent.id }, intent: 'broadcast',
+        audience: { kind: 'organization', organizationId: chat.projectId },
+        payload: { text: 'Late output from the former owner.' },
+        runAuthorization: { runId: original.id, agentId: agent.id, fencingToken: original.fencing_token },
+      }), /run is no longer authoritative/, 'late output from the predecessor cannot publish');
+      if (scenario === 'lost accepted replacement') {
+        assert.equal(new CoordinationV3Store(store.sqlite).recoverOrphanedRuns('replacement-worker').outcomeUnknown, 1);
+        await f.reopen();
+        assert.equal(store.sqlite.prepare('SELECT state FROM context_rollovers WHERE id=?').get(rollover.id).state, 'outcome_unknown');
+        assert.equal(store.resumeSessionId(agent.id), initial.params.threadId);
+        assert.equal(store.sqlite.prepare('SELECT state FROM required_reply_obligations WHERE run_id=?').get(current[0].run_id).state, 'pending');
+        assert.equal((await turns()).length, 3, 'unknown replacement is not replayed');
+        return;
+      }
+
+      await native.sendWorkResult('Verification used the synthetic inventory.', replacement.params.threadId);
+      await until(() => store.sqlite.prepare(
+        "SELECT 1 FROM context_rollovers WHERE id=? AND state='completed' AND completion_reason='replacement_verified'",
+      ).get(rollover.id), 'replacement accepted before publication');
+      await native.sendTool('ponderosa_message', { text: reply }, { threadId: replacement.params.threadId });
+      const satisfied = await until(() => store.sqlite.prepare(
+        "SELECT satisfied_communication_id FROM required_reply_obligations WHERE run_id=? AND state='satisfied' AND satisfied_communication_id IS NOT NULL",
+      ).get(current[0].run_id), 'exact reply satisfied');
+      await until(() => store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE id=? AND status='completed'").get(current[0].run_id), 'successor settled');
+      const timeline = f.ok(await f.api('GET', `/api/conversations/${chat.id}?limit=100`));
+      assert.deepEqual(timeline.messages.filter(message => message.text === reply).map(message => message.communicationEventId), [satisfied.satisfied_communication_id]);
+      const delivery = f.ok(await f.api('POST', `/api/conversations/${chat.id}/message-delivery-receipts`, {
+        communicationEventIds: [accepted.communicationEventId], activationIds: [],
+      }));
+      assert.deepEqual(delivery.items.map(item => item.communicationEventId), [accepted.communicationEventId]);
+      const receipt = delivery.items[0].deliveryReceipts.find(row => row.targetAgentId === agent.id);
+      assert.equal(receipt.activationId, predecessor.source_activation_id);
+      assert.equal(receipt.state, 'processed');
+      if (peerActivation) {
+        await until(async () => (await turns())[3], 'separate peer turn');
+        await native.sendTool('ponderosa_history', { action: 'search', query: 'synthetic inventory' }, { threadId: replacement.params.threadId });
+        await until(() => store.sqlite.prepare("SELECT 1 FROM agent_activations WHERE id=? AND state='consumed'").get(peerActivation.id), 'peer communication consumed');
+        assert.equal(store.sqlite.prepare('SELECT count(*) AS n FROM scheduler_run_activations WHERE activation_id=?').get(peerActivation.id).n, 1);
+      }
+      assert.equal((await turns()).length, peer ? 4 : 3);
+      await f.reopen();
+      assert.equal((await turns()).length, peer ? 4 : 3);
+    }, {
+      storeFactory: root => (store = new AgentStore(root)),
+      nativeAdapterForEngine: async root => (native = await inertCodex(root, { advertiseModels: true, uniqueThreads: true })).adapter,
+    });
+  });
+}

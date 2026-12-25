@@ -1038,9 +1038,64 @@ export async function prepareAgentRun(
       throw new Error('Access changed during context transition; the original work remains queued.');
     assertRetainedContextPolicy();
     const current=store.getAgent(agent.id),currentProject=current?store.getChatContext(current.conversationId):undefined;
-    const saved=store.resumeSessionState(agent.id),row=store.sqlite.prepare(
+    const saved=store.resumeSessionState(agent.id);
+    let row=store.sqlite.prepare(
       "SELECT scope_key,payload_json FROM agent_activations WHERE id=? AND agent_id=? AND project_id=? AND state IN ('pending','retry_pending','attached')"
     ).get(settingsTransition.activationId,agent.id,project.id) as {scope_key:string;payload_json:string}|undefined;
+    if (!row && rolloverContinuationHandoff && preflightContinuationRollover && transitionActivation?.kind === 'context_rollover_continuation') {
+      // A retry that triggered a handoff is retired by the scheduler's reply
+      // transfer. Only the exact continuation that inherited its root can use
+      // the retired activation as historical settings evidence.
+      row=store.sqlite.prepare(`
+        SELECT trigger.scope_key,trigger.payload_json
+        FROM context_rollovers rollover
+        JOIN scheduler_runs predecessor ON predecessor.id=rollover.source_run_id
+          AND predecessor.project_id=rollover.project_id AND predecessor.agent_id=rollover.agent_id
+          AND predecessor.scope_key=rollover.scope_key AND predecessor.provider_session_id=rollover.old_provider_session_id
+        JOIN scheduler_runs successor ON successor.id=@runId
+          AND successor.project_id=rollover.project_id AND successor.agent_id=rollover.agent_id
+          AND successor.scope_key=rollover.scope_key
+        JOIN scheduler_run_activations attached ON attached.run_id=successor.id
+          AND attached.activation_id=rollover.continuation_activation_id
+        JOIN required_reply_obligations original ON original.run_id=rollover.source_run_id
+          AND original.project_id=rollover.project_id AND original.agent_id=rollover.agent_id AND original.scope_key=rollover.scope_key
+        JOIN agent_activations trigger ON trigger.id=original.recovery_activation_id
+          AND trigger.project_id=original.project_id AND trigger.agent_id=original.agent_id AND trigger.scope_key=original.scope_key
+        JOIN activation_sources reply_source ON reply_source.activation_id=trigger.id AND reply_source.source_kind='required_reply'
+          AND reply_source.source_id=original.run_id||':'||original.source_activation_id
+        JOIN required_reply_obligations inherited ON inherited.run_id=successor.id
+          AND inherited.source_activation_id=original.source_activation_id
+          AND inherited.project_id=original.project_id AND inherited.agent_id=original.agent_id AND inherited.scope_key=original.scope_key
+        WHERE rollover.id=@rolloverId AND rollover.continuation_activation_id=@continuationId
+          AND rollover.source_run_id=@sourceRunId AND rollover.old_provider_session_id=@sessionId
+          AND rollover.provider_session_generation=@sessionId AND rollover.handoff_event_id=@handoffEventId
+          AND (rollover.state='continuation_ready' OR rollover.state='completed' AND rollover.completion_reason='replacement_verified')
+          AND (rollover.replacement_run_id IS NULL OR rollover.replacement_run_id=successor.id)
+          AND predecessor.status IN ('completed','failed') AND predecessor.fencing_token=@sourceFence
+          AND successor.status IN ('leased','running') AND successor.fencing_token=@fencingToken
+          AND successor.lease_expires_at>@now AND successor.side_effects_fenced_at IS NULL
+          AND trigger.id=@triggerId AND trigger.kind='required_reply_recovery' AND trigger.state='cancelled'
+          AND trigger.terminal_at=original.terminal_at AND original.state='superseded'
+          AND json_extract(trigger.payload_json,'$.requiredReplyRecovery.sourceRunId')=original.run_id
+          AND json_extract(trigger.payload_json,'$.requiredReplyRecovery.sourceActivationId')=original.source_activation_id
+          AND json_extract(trigger.payload_json,'$.requiredReplyRecovery.attempt')=original.attempt_count+1
+          AND inherited.reply_authority_json=original.reply_authority_json AND inherited.attempt_count=original.attempt_count
+          AND inherited.delivery_phase=original.delivery_phase AND inherited.state IN ('pending','satisfied')
+          AND inherited.recovery_activation_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM scheduler_run_activations retry
+            WHERE retry.activation_id=trigger.id)
+          AND NOT EXISTS(SELECT 1 FROM required_reply_obligations competing
+            JOIN scheduler_runs owner ON owner.id=competing.run_id
+            WHERE competing.source_activation_id=original.source_activation_id AND competing.agent_id=original.agent_id
+              AND competing.project_id=original.project_id AND competing.scope_key=original.scope_key
+              AND owner.rowid>successor.rowid)
+      `).get({
+        runId, rolloverId:preflightContinuationRollover.id, continuationId:transitionActivation.id,
+        sourceRunId:settingsTransition.sourceRunId, sourceFence:settingsTransition.sourceFence, sessionId:settingsTransition.oldSessionId,
+        handoffEventId:preflightContinuationRollover.handoffEventId!, fencingToken:v3FencingToken!,
+        now:new Date().toISOString(), triggerId:settingsTransition.activationId,
+      }) as typeof row;
+    }
     const source=store.sqlite.prepare('SELECT fencing_token FROM scheduler_runs WHERE id=? AND agent_id=?').get(settingsTransition.sourceRunId,agent.id) as {fencing_token:number}|undefined;
     const origin=store.providerSessionOriginRunId(agent.id,settingsTransition.oldSessionId);
     // Verified replacements carry memory authorization ancestry only when
