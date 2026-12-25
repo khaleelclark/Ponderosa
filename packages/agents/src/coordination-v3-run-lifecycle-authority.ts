@@ -79,12 +79,71 @@ export class CoordinationV3RunLifecycleAuthority {
     `, [now, now, runId, fence]);
   }
 
+  deferAssetMaintenanceRun(input: {
+    runId: string; fencingToken: number; workerId: string; injectionId: string;
+    projectId: string; agentId: string; now?: string;
+  }): "returned" | "ownership_changed" | "unsafe" {
+    const now = input.now ?? new Date().toISOString();
+    return this.sqlite.transaction(() => {
+      const run = this.sqlite.prepare(`
+        SELECT scope_key, status, started_at, prompt_injection_state, provider_session_id
+        FROM scheduler_runs WHERE id=? AND fencing_token=? AND lease_owner=?
+          AND project_id=? AND agent_id=? AND lease_expires_at>? AND side_effects_fenced_at IS NULL
+          AND status IN ('leased','running')
+      `).get(input.runId, input.fencingToken, input.workerId, input.projectId, input.agentId, now) as {
+        scope_key: string; status: string; started_at: string | null;
+        prompt_injection_state: string; provider_session_id: string | null;
+      } | undefined;
+      if (!run) return "ownership_changed";
+      if (run.status !== "leased" || run.started_at !== null || run.provider_session_id !== null ||
+          run.prompt_injection_state !== "not_injected" || this.sqlite.prepare(`
+          SELECT 1 FROM provider_inputs WHERE scheduler_run_id=?
+          UNION ALL SELECT 1 FROM provider_process_authority WHERE run_id=?
+          UNION ALL SELECT 1 FROM scheduler_prompt_injections WHERE run_id=?
+            AND (id<>? OR kind<>'turn' OR state<>'pending' OR submitted_at IS NOT NULL
+              OR acknowledged_at IS NOT NULL OR provider_turn_id IS NOT NULL)
+          LIMIT 1`).get(input.runId, input.runId, input.runId, input.injectionId)) return "unsafe";
+
+      const injection = this.sqlite.prepare(`
+        SELECT activation_ids_json FROM scheduler_prompt_injections WHERE id=? AND run_id=?
+      `).get(input.injectionId, input.runId) as {activation_ids_json:string} | undefined;
+      const members = this.sqlite.prepare(`
+        SELECT a.id, json_extract(a.payload_json,'$.assetMaintenanceWait.since') AS since,
+          json_extract(a.payload_json,'$.assetMaintenanceWait.attempt') AS attempt
+        FROM scheduler_run_activations link JOIN agent_activations a ON a.id=link.activation_id
+        WHERE link.run_id=? AND link.consumed_at IS NULL AND a.state='attached'
+          AND a.agent_id=? AND a.project_id=? AND a.scope_key=?
+      `).all(input.runId, input.agentId, input.projectId, run.scope_key) as {
+        id:string; since:string | null; attempt:number | null;
+      }[];
+      const memberIds = new Set(injection ? JSON.parse(injection.activation_ids_json) as string[] : []);
+      if (!members.length || members.length !== memberIds.size ||
+          !members.every(member => memberIds.has(member.id)) ||
+          this.sqlite.prepare("SELECT count(*) AS n FROM scheduler_run_activations WHERE run_id=?")
+            .pluck().get(input.runId) !== members.length) return "unsafe";
+
+      this.deferUninjectedRun(input.runId, input.fencingToken, now, undefined, false, members);
+      return "returned";
+    }).immediate();
+  }
+
+  releaseAssetMaintenanceWaits(projectId: string, agentId: string, now = new Date().toISOString()): void {
+    this.sqlite.prepare(`
+      UPDATE agent_activations
+      SET available_at=min(available_at,?), updated_at=?,
+        payload_json=json_remove(payload_json,'$.assetMaintenanceWait')
+      WHERE agent_id=? AND project_id=? AND state IN ('pending','retry_pending')
+        AND available_at=json_extract(payload_json,'$.assetMaintenanceWait.nextCheck')
+    `).run(now, now, agentId, projectId);
+  }
+
   /** Return the exact activations and keep their retry budgets when admission
    * changes before submission. Prepared packets require the exact host worker
    * and an attributable continuation or moderator reminder. */
   deferUninjectedRun(runId: string, fencingToken: number, now = new Date().toISOString(),
-    preparedWorkerId?: string, moderatorReminder = false): void {
-    if(preparedWorkerId === undefined && this.containPauseRecoveryFailure(runId,fencingToken,'Recovery admission deferred by host resources or provider selection; original work remains paused'))return;
+    preparedWorkerId?: string, moderatorReminder = false,
+    maintenance?: ReadonlyArray<{id:string; since:string | null; attempt:number | null}>): void {
+    if(!maintenance && preparedWorkerId === undefined && this.containPauseRecoveryFailure(runId,fencingToken,'Recovery admission deferred by host resources or provider selection; original work remains paused'))return;
     this.sqlite.transaction(() => {
       const run = this.support.getFencedRun(runId, fencingToken);
       const packet = this.sqlite.prepare("SELECT 1 FROM provider_inputs WHERE scheduler_run_id=? LIMIT 1").get(runId);
@@ -127,27 +186,41 @@ export class CoordinationV3RunLifecycleAuthority {
           SELECT activation_id,?,run_id FROM scheduler_run_activations WHERE run_id=?`)
           .run(moderatorReminder ? "moderator_prompt_admission_deferred" : "retained_prompt_admission_deferred",runId);
       }
-      const activationAttempts = this.sqlite.prepare(`SELECT current.activation_id, (
-        SELECT count(*) FROM (
-          SELECT 1 FROM scheduler_run_activations previous JOIN scheduler_runs prior ON prior.id = previous.run_id
-          WHERE previous.activation_id = current.activation_id AND prior.status = 'cancelled'
-            AND prior.prompt_injection_state = 'not_injected'
-            AND (prior.started_at IS NULL OR EXISTS (SELECT 1 FROM activation_sources receipt
-              WHERE receipt.activation_id=current.activation_id
-                AND receipt.source_kind IN ('retained_prompt_admission_deferred','moderator_prompt_admission_deferred')
-                AND receipt.source_id=prior.id))
-          LIMIT 8
-        )
-      ) AS returns FROM scheduler_run_activations current WHERE current.run_id = ?`)
-        .all(runId) as Array<{ activation_id: string; returns: number }>;
-      const release = this.sqlite.prepare(`UPDATE agent_activations
-        SET state = CASE WHEN ? OR delivery_failures > 0 THEN 'retry_pending' ELSE 'pending' END, available_at = ?, updated_at = ?
-        WHERE id = ? AND state = 'attached'`);
-      // Keep the delivery budget untouched. Back off repeated claim returns
-      // using the durable attachment history, including across restart.
-      for (const activation of activationAttempts) {
-        const delay = activation.returns < 2 ? 0 : Math.min(30_000, 500 * 2 ** (activation.returns - 2));
-        release.run(prepared ? 1 : 0, new Date(Date.parse(now) + delay).toISOString(), now, activation.activation_id);
+      if (maintenance) {
+        const wait = this.sqlite.prepare(`
+          UPDATE agent_activations SET state=CASE WHEN delivery_failures>0 THEN 'retry_pending' ELSE 'pending' END,
+            available_at=?, updated_at=?, payload_json=json_set(payload_json,'$.assetMaintenanceWait',json(?))
+          WHERE id=? AND state='attached'
+        `);
+        for (const member of maintenance) {
+          const attempt = Math.min(7, (member.attempt ?? 0) + 1);
+          const backoff = Math.min(30_000, 500 * 2 ** (attempt - 1));
+          const nextCheck = new Date(Date.parse(now) + Math.min(30_000, Math.round(backoff * (1 + Math.random() * 0.2)))).toISOString();
+          wait.run(nextCheck, now, JSON.stringify({since:member.since ?? now, attempt, nextCheck}), member.id);
+        }
+      } else {
+        const activationAttempts = this.sqlite.prepare(`SELECT current.activation_id, (
+          SELECT count(*) FROM (
+            SELECT 1 FROM scheduler_run_activations previous JOIN scheduler_runs prior ON prior.id = previous.run_id
+            WHERE previous.activation_id = current.activation_id AND prior.status = 'cancelled'
+              AND prior.prompt_injection_state = 'not_injected'
+              AND (prior.started_at IS NULL OR EXISTS (SELECT 1 FROM activation_sources receipt
+                WHERE receipt.activation_id=current.activation_id
+                  AND receipt.source_kind IN ('retained_prompt_admission_deferred','moderator_prompt_admission_deferred')
+                  AND receipt.source_id=prior.id))
+            LIMIT 8
+          )
+        ) AS returns FROM scheduler_run_activations current WHERE current.run_id = ?`)
+          .all(runId) as Array<{ activation_id: string; returns: number }>;
+        const release = this.sqlite.prepare(`UPDATE agent_activations
+          SET state = CASE WHEN ? OR delivery_failures > 0 THEN 'retry_pending' ELSE 'pending' END, available_at = ?, updated_at = ?
+          WHERE id = ? AND state = 'attached'`);
+        // Keep the delivery budget untouched. Back off repeated claim returns
+        // using the durable attachment history, including across restart.
+        for (const activation of activationAttempts) {
+          const delay = activation.returns < 2 ? 0 : Math.min(30_000, 500 * 2 ** (activation.returns - 2));
+          release.run(prepared ? 1 : 0, new Date(Date.parse(now) + delay).toISOString(), now, activation.activation_id);
+        }
       }
       this.sqlite.prepare("UPDATE scheduler_prompt_injections SET state = 'cancelled', updated_at = ?, terminal_at = ? WHERE run_id = ? AND state = 'pending'").run(now, now, runId);
       if (prepared) this.settleRetriedRequiredReply(runId, now);

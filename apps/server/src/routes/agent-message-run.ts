@@ -191,6 +191,7 @@ export type AgentMessageRunContext =
     conversationDeliveryLeases: Map<string, number>;
     agentDeliveryLeases: Map<string, number>;
     assetReconciliationInProgress(agentId: string): boolean;
+    onAssetMaintenanceWait(agentId: string, projectId: string): void;
     coordinationV3WorkerId: string;
     v3DispatchKey: string;
     deploymentDraining(): boolean;
@@ -252,6 +253,7 @@ export function registerAgentMessageRunRoute(
     conversationDeliveryLeases,
     agentDeliveryLeases,
     assetReconciliationInProgress,
+    onAssetMaintenanceWait,
     coordinationV3WorkerId,
     v3DispatchKey,
     leaseExpiry,
@@ -524,11 +526,29 @@ export function registerAgentMessageRunRoute(
       // Defaults, capability discovery and workspace checks must use the same
       // owner as run preparation, including queued and scheduler dispatches.
       project = chatContext;
-      if (assetReconciliationInProgress(agent.id)) {
-        return reply.code(409).send({ error: "Agent asset maintenance is in progress; retry safely" });
-      }
       const internalV3Dispatch = typeof request.headers["x-ponderosa-v3-dispatch"] === "string" &&
         secretEqual(request.headers["x-ponderosa-v3-dispatch"], v3DispatchKey);
+      if (assetReconciliationInProgress(agent.id)) {
+        const { v3SchedulerRunId, v3FencingToken, v3InjectionId } = request.body;
+        if (internalV3Dispatch && v3SchedulerRunId && v3FencingToken !== undefined && v3InjectionId) {
+          const disposition = coordinationV3.deferAssetMaintenanceRun({
+            runId:v3SchedulerRunId, fencingToken:v3FencingToken, injectionId:v3InjectionId,
+            workerId:coordinationV3WorkerId, agentId:agent.id, projectId:project.id,
+          });
+          if (disposition === "returned") {
+            onAssetMaintenanceWait(agent.id, project.id);
+            return reply.code(409).send({
+              code:"asset_maintenance_wait", disposition,
+            });
+          }
+          if (disposition === "ownership_changed") {
+            return reply.code(409).send({
+              code:"asset_maintenance_wait", disposition,
+            });
+          }
+        }
+        return reply.code(409).send({ error: "Agent asset maintenance is in progress; retry safely" });
+      }
       const assistantDirectInput = !internalV3Dispatch && !request.body.sourceChannel &&
         runContext.isAssistantChatAgent(agent.id, agent.conversationId);
       const tasks = assistantDirectInput ? runContext.assistantTaskStore() : undefined;

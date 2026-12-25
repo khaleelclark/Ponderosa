@@ -54,6 +54,7 @@ interface ReadModelContext {
   runtimeCleanupFailed?(agentId: string): boolean;
   admissionBlocker?(agent: AgentDto): import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined;
   foregroundReservationOwner?(): string | undefined;
+  assetMaintenanceInProgress?(agentId: string): boolean;
   schedulerWait?(): "deployment_drain" | "scheduler_capacity" | undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
@@ -132,7 +133,7 @@ export function createServerReadModels(context: ReadModelContext) {
     return (agent: AgentDto, engine = agent.activeEngine) => {
       const key = agent.id + "\0" + engine;
       if (!current.has(key)) current.set(key, context.admissionBlocker?.({ ...agent, activeEngine: engine }));
-      return { provider: current.get(key), schedulerWait: schedulerWait ??
+      return { provider: current.get(key), schedulerWait: (context.assetMaintenanceInProgress?.(agent.id) ? "asset_maintenance" as const : undefined) ?? schedulerWait ??
         (reservedOwner && reservedOwner !== agent.id ? "scheduler_capacity" as const : undefined) };
     };
   }
@@ -193,6 +194,7 @@ export function createServerReadModels(context: ReadModelContext) {
       const queueWaitReason = waiting(receipt) && !hasContextHold
         ? target.run ? "current_run"
           : target.blocked?.activationIds.includes(receipt.activationId) ? "provider_retry"
+          : receipt.eligibility?.reason === "asset_maintenance" ? "asset_maintenance"
           : provider?.kind ?? schedulerWait
         : undefined;
       return { ...receipt, ...(eligibility ? { eligibility } : {}), ...(queueWaitReason ? { queueWaitReason } : {}) };

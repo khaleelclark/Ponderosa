@@ -1452,6 +1452,14 @@ export class CoordinationV3Store {
     this.runLifecycleAuthority.deferUninjectedRun(runId, fence, now);
   }
 
+  deferAssetMaintenanceRun(input: Parameters<CoordinationV3RunLifecycleAuthority["deferAssetMaintenanceRun"]>[0]) {
+    return this.runLifecycleAuthority.deferAssetMaintenanceRun(input);
+  }
+
+  releaseAssetMaintenanceWaits(projectId: string, agentId: string): void {
+    this.runLifecycleAuthority.releaseAssetMaintenanceWaits(projectId, agentId);
+  }
+
   deferUnsubmittedContinuation(runId: string, fence: number, workerId: string): void {
     this.runLifecycleAuthority.deferUninjectedRun(runId, fence, new Date().toISOString(), workerId);
   }

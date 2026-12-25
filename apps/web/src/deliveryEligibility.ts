@@ -5,6 +5,7 @@ const reasons: Record<NonNullable<DeliveryEligibilityDto["reason"]>, string> = {
   scope_paused: "Chat paused",
   current_run: "Waiting for the current Run",
   recovery_required: "Recovery review required",
+  asset_maintenance: "Cleaning up attachments",
   scheduler_hold: "Scheduler hold",
   deployment_drain: "Run leasing paused",
   scheduler_capacity: "Waiting for a Run slot",

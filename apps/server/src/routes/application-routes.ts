@@ -726,6 +726,7 @@ registerAgentMessageRunRoute(app, {
     deletingAttachmentKeys.has(attachmentDeletionKey(agentId, attachmentId)),
   conversationDeliveryLeases,
   agentDeliveryLeases,
+  onAssetMaintenanceWait: context.onAssetMaintenanceWait,
   assetReconciliationInProgress: agentId => reconcilingAssetAgentIds.has(agentId),
   coordinationV3WorkerId, v3DispatchKey, deploymentDraining: isDeploymentDraining,
   isClosed: isClosed, providerEnabled, resourceAdmissionHeld, moderatorDispatchBlocked, leaseExpiry, reusableRuntime, openingRuntime,

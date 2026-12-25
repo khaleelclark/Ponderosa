@@ -598,6 +598,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const agentDeliveryLeases = new Map<string, number>();
   const deletingAttachmentKeys = new Set<string>();
   const reconcilingAssetAgentIds = new Set<string>();
+  const assetMaintenanceDispatchWaits = new Map<string, string>();
+  const observedAssetMaintenance = new Map<string, {sinceMs: number; reported: boolean}>();
   const contextCursors = new ContextCursorStore(opts.dataDir);
   const {
     browserScopeForRun,
@@ -899,6 +901,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
       const registration = engines.get(agent.activeEngine);
       return registration ? runtimeAdmissionBlocker(agent.activeEngine, registration) : { kind: "provider_unavailable", providerId: agent.activeEngine.slice(0, 128) };
     },
+    assetMaintenanceInProgress: agentId => reconcilingAssetAgentIds.has(agentId),
     foregroundReservationOwner: () => coordinationV3.assistantForegroundReservationOwner(),
     schedulerWait: () => {
       if (!coordinationV3Scheduler.isLeasingRuns()) return "deployment_drain";
@@ -1293,6 +1296,20 @@ app.server.on("upgrade", linkPreviewUpgrade);
     contextRecoveryMaintenance,
     runtimeAuthorities,
     deletingAgentIds,
+    reconcilingAssetAgentIds,
+    observeAssetMaintenance: (agentId, now) => {
+      let wait = observedAssetMaintenance.get(agentId);
+      if (!wait) {
+        wait = {sinceMs:now, reported:false};
+        observedAssetMaintenance.set(agentId, wait);
+      }
+      const durationMs = now - wait.sinceMs;
+      if (!wait.reported && durationMs >= 120_000) {
+        wait.reported = true;
+        app.log.warn({agentId, durationMs, nextCheckMs:opts.communicationV3?.pollMs ?? 250},
+          "Attachment cleanup continues to hold Agent dispatch");
+      }
+    },
     engines,
     engineAuthStatuses,
     createOperationalNotification,
@@ -1470,6 +1487,14 @@ app.server.on("upgrade", linkPreviewUpgrade);
     attachmentDeletionInProgress: agentId => [...deletingAttachmentKeys]
       .some((key) => key.startsWith(`${agentId}\0`)),
     reconcilingAssetAgentIds,
+    onAssetMaintenanceRelease: ownerId => {
+      const observed = observedAssetMaintenance.delete(ownerId);
+      const projectId = assetMaintenanceDispatchWaits.get(ownerId);
+      assetMaintenanceDispatchWaits.delete(ownerId);
+      if (closed) return;
+      if (projectId) coordinationV3.releaseAssetMaintenanceWaits(projectId, ownerId);
+      if (projectId || observed) coordinationV3Scheduler.notify();
+    },
     projectBrowserGrants,
     browserProfiles,
     browserSessions,
@@ -1708,6 +1733,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     agentDeliveryLeases,
     deletingAttachmentKeys,
     reconcilingAssetAgentIds,
+    onAssetMaintenanceWait: (agentId, projectId) => { assetMaintenanceDispatchWaits.set(agentId, projectId); },
     agentAttachmentDeletionInProgress: agentId => [...deletingAttachmentKeys]
       .some((key) => key.startsWith(`${agentId}\0`)),
     projectDeletionInFlightIds,

@@ -250,6 +250,7 @@ type ServerLifecycleContext =
     initialAgentCreations: Array<{id:string; projectId:string; agentIds:string[]}>;
     attachmentDeletionInProgress(agentId: string): boolean;
     reconcilingAssetAgentIds: Set<string>;
+    onAssetMaintenanceRelease(ownerId: string): void;
     projectBrowserGrants: Map<string, unknown>;
     browserProfiles: BrowserProfileAuthority;
     browserSessions: BrowserSessionManager;
@@ -319,6 +320,7 @@ export function registerServerLifecycle(
     initialAgentCreations,
     attachmentDeletionInProgress,
     reconcilingAssetAgentIds,
+    onAssetMaintenanceRelease,
     projectBrowserGrants,
     browserSessions,
     projectBrowserSessions,
@@ -943,11 +945,21 @@ export function registerServerLifecycle(
       }
       return uploadsByOwner.get(ownerId) ?? empty;
     };
-    const acquireAssetLease = (ownerId: string, chat: boolean) => leaseAgentAssetReconciliation(
-      chat ? conversationDeliveryLeases : agentDeliveryLeases,
-      chat ? deletingConversationIds : deletingAgentIds,
-      attachmentDeletionInProgress, reconcilingAssetAgentIds, ownerId,
-    );
+    const acquireAssetLease = (ownerId: string, chat: boolean) => {
+      const release = leaseAgentAssetReconciliation(
+        chat ? conversationDeliveryLeases : agentDeliveryLeases,
+        chat ? deletingConversationIds : deletingAgentIds,
+        attachmentDeletionInProgress, reconcilingAssetAgentIds, ownerId,
+      );
+      if (!release || chat) return release;
+      return () => {
+        release();
+        try { onAssetMaintenanceRelease(ownerId); }
+        catch (error) {
+          app.log.warn({ err:error, agentId:ownerId }, "Asset maintenance wake deferred to scheduler reconciliation");
+        }
+      };
+    };
     const associatedIds = (ownerId: string, chat: boolean) => chat
       ? store.getConversationAttachmentIds(ownerId)
       : store.getMessageAttachmentIds(ownerId);

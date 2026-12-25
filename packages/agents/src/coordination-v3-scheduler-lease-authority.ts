@@ -178,6 +178,9 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
     SELECT a.id, a.agent_id, a.scope_key, a.state, a.updated_at, a.available_at,
       ${hasCanonicalRefreshReviewSql("a")} AS canonical_review,
       json_extract(a.payload_json,'$.dispatch.engine') AS engine,
+      CASE WHEN a.available_at>@now AND
+        a.available_at=json_extract(a.payload_json,'$.assetMaintenanceWait.nextCheck')
+        THEN json_extract(a.payload_json,'$.assetMaintenanceWait.since') END AS maintenance_since,
       (SELECT COALESCE(json_extract(runtime.payload_json,'$.communication.eventId'), runtime.id)
        FROM activation_sources source JOIN runtime_communications runtime ON runtime.id=source.source_id
        WHERE source.activation_id=a.id AND source.source_kind='communication' AND runtime.project_id=a.project_id
@@ -209,7 +212,7 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
     now, projectId: input.projectId, scopeKey: input.scopeKey,
     agentIds: JSON.stringify(input.agentIds ?? []), activationIds: JSON.stringify(input.activationIds ?? []),
   }) as { id: string; agent_id: string; scope_key: string; state: string; updated_at: string; available_at: string;
-    canonical_review: number; engine: string | null; delivery_key: string | null; reason: DeliveryEligibilityDto["reason"] | null }[];
+    maintenance_since: string | null; canonical_review: number; engine: string | null; delivery_key: string | null; reason: DeliveryEligibilityDto["reason"] | null }[];
   const scope = new CoordinationV3RuntimeScopeAuthority(sqlite);
   // A consumed successor settles only its exact latest steering mapping.
   const settled = settledSteering ?? settledSteeringDeliveries(sqlite, rows
@@ -235,7 +238,8 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
         since: row.updated_at,
         ...(row.state === "attached" ? { state: "attached" as const }
           : reason ? { state: "held" as const, reason }
-          : row.available_at > now ? { state: "timed" as const, nextAt: row.available_at }
+          : row.available_at > now ? { state: "timed" as const, nextAt: row.available_at,
+            ...(row.maintenance_since ? {reason:"asset_maintenance" as const, since:row.maintenance_since} : {}) }
           : { state: "ready" as const }),
       },
     };

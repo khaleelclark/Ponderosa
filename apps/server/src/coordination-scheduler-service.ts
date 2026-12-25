@@ -229,6 +229,8 @@ interface CoordinationSchedulerContext {
   activeRuns: Map<string, ActiveRun>;
   runtimeAuthorities: Map<string, AgentRuntimeAuthority>;
   deletingAgentIds: ReadonlySet<string>;
+  reconcilingAssetAgentIds: ReadonlySet<string>;
+  observeAssetMaintenance(agentId:string, now:number): void;
   engines: ReadonlyMap<string, EngineRegistration>;
   engineAuthStatuses: EngineAuthStatusCache;
   createOperationalNotification:ReturnType<typeof createOperationalNotifications>["createOperationalNotification"];
@@ -292,6 +294,8 @@ export function createCoordinationScheduler(
     activeRuns,
     runtimeAuthorities,
     deletingAgentIds,
+    reconcilingAssetAgentIds,
+    observeAssetMaintenance,
     engines,
     runtimeStatus,
     agentMessageCapabilities,
@@ -488,7 +492,13 @@ export function createCoordinationScheduler(
     const accepted = response.statusCode >= 200 && response.statusCode < 300;
     const retryable = response.statusCode === 409 || response.statusCode === 429 || response.statusCode >= 500;
     if (response.statusCode === 409 && response.headers["content-type"]?.includes("application/json")) {
-      const result = response.json<{ claimReturned?: boolean; claimOwnershipChanged?: boolean }>();
+      const result = response.json<{
+        code?: string; disposition?: string; claimReturned?: boolean; claimOwnershipChanged?: boolean;
+      }>();
+      if (result.code === "asset_maintenance_wait") {
+        if (result.disposition === "returned") return { accepted:false, claimReturned:true, error:response.body };
+        if (result.disposition === "ownership_changed") return { accepted:false, claimOwnershipChanged:true, error:response.body };
+      }
       if (result.claimReturned === true || result.claimOwnershipChanged === true) {
         return { accepted: false, claimReturned: result.claimReturned, claimOwnershipChanged: result.claimOwnershipChanged, error: response.body };
       }
@@ -905,6 +915,10 @@ export function createCoordinationScheduler(
         }
       })));
       if (atHostCapacity() || ![...intake.values()].includes(true)) return null;
+      if (reconcilingAssetAgentIds.size) {
+        const now = performance.now();
+        for (const owner of reconcilingAssetAgentIds) observeAssetMaintenance(owner, now);
+      }
       const blocked = [...new Set([
         ...store.listAgentEngineAssignments()
           .filter((candidate) => intake.get(candidate.activeEngine) !== true)
@@ -913,6 +927,7 @@ export function createCoordinationScheduler(
           authority.opening || authority.closing || authority.oneShots.size > 0 ? [agentId] : []),
         ...activeRuns.keys(),
         ...deletingAgentIds,
+        ...reconcilingAssetAgentIds,
       ])];
       return blocked;
     },
