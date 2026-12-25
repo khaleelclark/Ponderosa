@@ -94,7 +94,7 @@ export class CoordinationV3RunLifecycleAuthority {
         scope_key: string; status: string; started_at: string | null;
         prompt_injection_state: string; provider_session_id: string | null;
       } | undefined;
-      if (!run) return {disposition:"ownership_changed"};
+      if (!run) return {disposition:"ownership_changed"} as const;
       if (run.status !== "leased" || run.started_at !== null || run.provider_session_id !== null ||
           run.prompt_injection_state !== "not_injected" || this.sqlite.prepare(`
           SELECT 1 FROM provider_inputs WHERE scheduler_run_id=?
@@ -102,7 +102,7 @@ export class CoordinationV3RunLifecycleAuthority {
           UNION ALL SELECT 1 FROM scheduler_prompt_injections WHERE run_id=?
             AND (id<>? OR kind<>'turn' OR state<>'pending' OR submitted_at IS NOT NULL
               OR acknowledged_at IS NOT NULL OR provider_turn_id IS NOT NULL)
-          LIMIT 1`).get(input.runId, input.runId, input.runId, input.injectionId)) return {disposition:"unsafe"};
+          LIMIT 1`).get(input.runId, input.runId, input.runId, input.injectionId)) return {disposition:"unsafe"} as const;
 
       const injection = this.sqlite.prepare(`
         SELECT activation_ids_json FROM scheduler_prompt_injections WHERE id=? AND run_id=?
@@ -120,10 +120,10 @@ export class CoordinationV3RunLifecycleAuthority {
       if (!members.length || members.length !== memberIds.size ||
           !members.every(member => memberIds.has(member.id)) ||
           this.sqlite.prepare("SELECT count(*) AS n FROM scheduler_run_activations WHERE run_id=?")
-            .pluck().get(input.runId) !== members.length) return {disposition:"unsafe"};
+            .pluck().get(input.runId) !== members.length) return {disposition:"unsafe"} as const;
 
       this.deferUninjectedRun(input.runId, input.fencingToken, now, undefined, false, members);
-      return {disposition:"returned", activationIds:members.map(member => member.id)};
+      return {disposition:"returned", activationIds:members.map(member => member.id)} as const;
     }).immediate();
   }
 
