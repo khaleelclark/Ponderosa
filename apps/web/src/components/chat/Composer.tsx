@@ -166,7 +166,7 @@ import { composerSurfaceSx } from "./Composer.styles";
 import { ConversationChromeContext } from "../ConversationChromeContext";
 import { DictationControls } from "../speech/DictationControls";
 import { insertSpeechText } from "../speech/speechText";
-import { CapturedSubmissionOrderError, removeRejectedCapturedSubmission, capturedSubmissionRunning, capturedSubmissionRetired, readCapturedSubmissions, runCapturedSubmission, saveCapturedSubmission, removeCapturedSubmission, type CapturedSubmission } from "./submissionOutbox";
+import { CapturedSubmissionOrderError, capturedSubmissionFeedbackKey, removeRejectedCapturedSubmission, capturedSubmissionRunning, capturedSubmissionRetired, readCapturedSubmissions, runCapturedSubmission, saveCapturedSubmission, removeCapturedSubmission, type CapturedSubmission } from "./submissionOutbox";
 import { persistCapturedDraftSubmission, readCapturedSendReceipt, reconcileAcceptedCapture, withCapturedDraftSubmissions } from "./capturedDraftSubmissions";
 import { useOutgoingMessage } from "./OutgoingMessage";
 
@@ -2295,7 +2295,7 @@ export function Composer({
       const error = assistantSubmissionError(item.text, item.action === "queue" || item.pending.request?.runtime.activeRunDelivery === "queue");
       if (error) { setSendError(error); return; }
     }
-    const feedbackKey=JSON.stringify([productApiPath("/api/conversations"),item.scope,item.ownerId,"submit",item.pending.idempotencyKey]);
+    const feedbackKey=capturedSubmissionFeedbackKey(item);
     const feedbackAttempt=createClientId("submission-feedback-");
     let previouslyDispatched = item.dispatchStarted === true;
     let loadedUnderLock = false;

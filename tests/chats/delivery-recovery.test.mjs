@@ -416,6 +416,7 @@ test('ordinary outgoing Chat identity works without Web Crypto and matches serve
     '../../api': { api: {} },
     '../../queryKeys': { queryKeys },
     './submissionOutbox': { readCapturedSubmissions: () => [] },
+    '../MutationNotifications': { useOptionalMutationNotification: () => undefined },
     react: h.react,
     '../../clientId': { createClientId: () => 'sending-fixture' },
     '../idempotentAttempt': { sha256Bytes },

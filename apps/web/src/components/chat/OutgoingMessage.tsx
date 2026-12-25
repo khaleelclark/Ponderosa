@@ -1,5 +1,6 @@
 import { AssistantIntakeCheck } from "../MessageDeliveryStatus";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
+import { useOptionalMutationNotification } from "../MutationNotifications";
 import {CopyMessageButton} from "../CopyMessageButton";
 import {ChatAttachments} from "./ChatAttachments";
 import {useQuery} from "@tanstack/react-query";
@@ -13,7 +14,7 @@ import { createClientId } from "../../clientId";
 import { sha256Bytes } from "../idempotentAttempt";
 import { ChatMessageFrame } from "./ChatMessageFrame";
 import { ChatMessageBody } from "./ChatMessages";
-import { capturedSubmissionActivity, earlierCapturedSubmission, readCapturedSubmissions, saveCapturedSubmission, submissionOutboxEvent, type CapturedSubmission } from "./submissionOutbox";
+import { capturedSubmissionActivity, capturedSubmissionFeedbackKey, earlierCapturedSubmission, readCapturedSubmissions, saveCapturedSubmission, submissionOutboxEvent, type CapturedSubmission } from "./submissionOutbox";
 
 type OutgoingMessage = { id:string; scope:string; text:string; fileNames:string[]; createdAt:string; createdAgent?:AgentDto; communicationId?:string; accepted?:boolean; reconciled?:boolean; captured?:CapturedSubmission; files?:File[] };
 export interface OutgoingCanonicalRow {
@@ -60,6 +61,7 @@ function adoptionRow(message:OutgoingMessage,rows:readonly Pick<OutgoingCanonica
  * canonical query data or Agent context. Accepted anchors last only while their
  * exact canonical row is in this view; they contain no second message history. */
 export function OutgoingMessageProvider({children,profile,scope="new-chat",draftScope=scope,onOpenAgent}:{children:ReactNode;profile?:OperatorProfileDto;scope?:string;draftScope?:string;onOpenAgent?(agentId:string,projectId:string):void}) {
+  const notify = useOptionalMutationNotification();
   const [messages,setMessages]=useState<OutgoingMessage[]>([]),[outboxRevision,refresh]=useState(0);
   useEffect(()=>{
     const changed=()=>refresh(value=>value+1);
@@ -81,7 +83,9 @@ export function OutgoingMessageProvider({children,profile,scope="new-chat",draft
       // A compound creation plus other recipients still needs its exact-key
       // reconciliation; an opening alone cannot settle the remaining work.
       const compound=item.newAgentRequested&&Boolean(item.pending.request?.recipientAgentIds.length);
-      if(item.status!=="accepted"&&!compound){
+      if (compound) continue;
+      notify?.({key:capturedSubmissionFeedbackKey(item),message:"",dismiss:true});
+      if(item.status!=="accepted"){
         const confirmed={...item,status:"accepted" as const,communicationId:row.communicationEventId};
         try{saveCapturedSubmission(confirmed);}catch{/* Exact canonical acceptance still owns this presentation. */}
         // Passive receipt observation leaves server journal retirement to
@@ -98,7 +102,7 @@ export function OutgoingMessageProvider({children,profile,scope="new-chat",draft
       for(const {item,row} of observed)if(!next.some(message=>message.id===item.pending.idempotencyKey)){changed=true;next.push({...projection(item.newAgentRequested&&item.pending.request?.recipientAgentIds.length?item:{...item,status:"accepted"},scope),reconciled:true,accepted:true,communicationId:row.communicationEventId,text:"",fileNames:[]});}
       return changed?next:current;
     });
-  },[draftScope,scope]);
+  },[draftScope,scope,notify]);
   const visibleMessages=useMemo(()=>{
     const captures=readCapturedSubmissions(draftScope).filter(isTimelineCapture),ids=new Set(captures.map(item=>item.pending.idempotencyKey));
     const byId=new Map(messages.filter(message=>message.scope===scope&&(!message.captured||ids.has(message.id)||message.accepted||message.reconciled)).map(message=>[message.id,message.captured&&!ids.has(message.id)?{...message,captured:undefined}:message]));

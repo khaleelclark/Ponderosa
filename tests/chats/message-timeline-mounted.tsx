@@ -65,13 +65,16 @@ async function messageTimelineRecovery(canonicalWhileUncertain: boolean):Promise
    await attempts[0].context.beforeDispatch?.({prefix:'timeline',seed:'exact-operation'});
    attempts[0].reject(new ApiRequestError(503,'Lost response after actual dispatch'));
    await until(()=>node.textContent?.includes('Delivery Not Confirmed')===true,'Message uncertainty is visible before canonical arrival');
+   const uncertaintyAlert=()=>[...document.querySelectorAll('[role="alert"]')].find(alert=>
+     alert.textContent?.includes('Delivery Not Confirmed'));
+   await until(()=>Boolean(uncertaintyAlert()),'Shared uncertainty is visible before canonical arrival');
    const id='timeline-'+await sha256Bytes(new TextEncoder().encode('exact-operation'));
    rows=[canonical(id,attempts[0].text)];
    render();
    await until(()=>host.querySelectorAll('article').length===1
      && host.querySelector('#'+anchor)?.textContent?.includes('Delivery Not Confirmed')===false,
      'One canonical row clears the visible uncertainty at the same anchor');
-   await settle();
+   await until(()=>!uncertaintyAlert(),'Exact canonical arrival clears the Send alert');
    assert(attempts.length===1,'Canonical arrival did not send again');
    assert(!host.querySelector('#'+anchor+' button'),'Canonical row has no obsolete recovery action');
    return;

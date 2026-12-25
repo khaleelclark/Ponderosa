@@ -1,4 +1,5 @@
 import type { AgentMentionBindingDto, DraftPendingSubmissionDto } from "@ponderosa/core";
+import { productApiPath } from "../../api/productScope";
 import { readChatState, readChatStateEntries, writeChatState } from "../../chatState.js";
 
 /** Captured browser intents, never accepted queue authority. Each operation has
@@ -33,9 +34,14 @@ export interface CapturedSubmission {
 const prefix = "ponderosa.submission.v1.";
 const keyFor = (id: string) => `${prefix}${id}`;
 const retiredKeyFor=(id:string)=>`${prefix}retired.${id}`;
+type CaptureIdentity=Pick<CapturedSubmission,"scope"|"ownerId"|"apiNamespace"|"pending">;
+export function capturedSubmissionFeedbackKey(item: CaptureIdentity): string {
+  const namespace = item.apiNamespace ?? productApiPath("/api/conversations");
+  return JSON.stringify([namespace, item.scope, item.ownerId, "submit", item.pending.idempotencyKey]);
+}
+
 /** A mirror of verified canonical retirement, never delivery or acceptance authority. */
-type RetirementIdentity=Pick<CapturedSubmission,"scope"|"ownerId"|"apiNamespace"|"pending">;
-export function capturedSubmissionRetired(id:string,identity?:RetirementIdentity):boolean {
+export function capturedSubmissionRetired(id:string,identity?:CaptureIdentity):boolean {
   try{
     const marker=JSON.parse(readChatState(retiredKeyFor(id))??'null');
     const item=identity??JSON.parse(readChatState(keyFor(id))??'null');
@@ -77,7 +83,7 @@ export function saveCapturedSubmission(item: CapturedSubmission): void {
   globalThis.window?.dispatchEvent(new Event(submissionOutboxEvent));
 }
 export class CapturedRetirementStorageError extends Error {}
-export function removeCapturedSubmission(id: string,identity?:RetirementIdentity): void {
+export function removeCapturedSubmission(id: string,identity?:CaptureIdentity): void {
   const item=identity??readCapturedSubmissions().find(item=>item.pending.idempotencyKey===id);
   if(!item)return;
   // Commit the canonical tombstone projection first. A stale tab may still
