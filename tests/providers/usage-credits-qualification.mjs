@@ -17,7 +17,7 @@ const {chromium}=createRequire(new URL('../../apps/server/package.json',import.m
 const root=await mkdtemp(path.join(tmpdir(),'ponderosa-credit-qualification-'));
 const reads={codex:0,claude:0};
 let turns=0, usedPercent=100, account='fixture-a', failure=false, balance='1234.5678', unlimited=false, identityKnown=true;
-let accountReads=0, identityHold;
+let accountReads=0, identityHold, usageHold;
 let proactiveProbe;
 const accountLabel=()=>account+'@example.invalid';
 const accountIdentity=()=>({fingerprint:account,accountLabel:accountLabel()});
@@ -42,7 +42,9 @@ const codex={
     const bucket={limitId:'codex',secondary:{
       usedPercent,windowDurationMins:10080,resetsAt:Math.floor(Date.now()/1000)+600,
     },credits:{hasCredits:true,unlimited,balance},rateLimitReachedType:usedPercent===100?'rate_limit_reached':null};
-    return {identity,usage:normalizeCodexProviderUsage({account:{email:accountLabel()}},{rateLimitsByLimitId:{codex:bucket}})};
+    const usage=normalizeCodexProviderUsage({account:{email:accountLabel()}},{rateLimitsByLimitId:{codex:bucket}});
+    if(usageHold)await usageHold.promise;
+    return {identity,usage};
   },
 };
 const claude={
@@ -346,6 +348,38 @@ try {
         await page.getByText('Unlimited',{exact:true}).waitFor();
         await page.getByText(/eligible additional Codex usage/).waitFor();
         console.log(JSON.stringify({sameAccountStale:true,staleCreditExpiry:true,changedAccountCleared:true,zeroAndNegative:true,unlimited:true}));
+        const cutoffBeforeDisable=(await codexState()).creditsObservation;
+        const oldUsage=Promise.withResolvers();
+        const beforeOldUsage=reads.codex;
+        usageHold=oldUsage;
+        try {
+          await api('POST','/api/provider-usage/codex/refresh');
+          await until(()=>reads.codex===beforeOldUsage+1,'pre-disable usage collection');
+          await api('PATCH','/api/engines/codex',{enabled:false});
+          await page.getByText('Unlimited',{exact:true}).waitFor({state:'hidden',timeout:5_000});
+          assert.equal(await creditLabel.count(),0);
+          await api('PATCH','/api/engines/codex',{enabled:true});
+        } finally {
+          usageHold=undefined;
+          oldUsage.resolve();
+        }
+        const afterOldUsage=await until(async()=>{
+          const state=await codexState();
+          return !state.refreshing&&state;
+        },'pre-disable usage settles');
+        assert.equal(afterOldUsage.data?.credits,undefined,'old usage cannot reappear after re-enable');
+        assert.equal(afterOldUsage.data?.rateLimitReachedType,undefined);
+        assert.equal(await page.getByText('Unlimited',{exact:true}).count(),0);
+        unlimited=false; balance='15.25';
+        await prime('codex');
+        const freshUsage=await codexState();
+        assert.equal(freshUsage.data.credits.balance,'15.25');
+        assert.equal(freshUsage.creditsObservation.scope,cutoffBeforeDisable.scope);
+        assert.ok(freshUsage.creditsObservation.order>cutoffBeforeDisable.order);
+        await reconnect();
+        await page.getByText('15.25',{exact:true}).waitFor();
+        console.log(JSON.stringify({disableClearedMountedProof:true,oldUsageRejectedAfterReenable:true,freshSameAccountProof:true}));
+
       }
       assert.deepEqual(errors,[]);
       assert.equal(turns,0);

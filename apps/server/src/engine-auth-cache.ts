@@ -7,6 +7,7 @@ interface CachedStatus {
   expiresAt: number;
   value?: EngineAuthStatus;
   pending?: Promise<EngineAuthStatus>;
+  observationFenced?: true;
   error?: unknown;
   observedAt?: number;
   refreshAttempted?: boolean;
@@ -55,7 +56,13 @@ export class EngineAuthStatusCache {
       if (publishProbe) publishProbe(outcome?.authenticated === true && outcome.status !== "unknown", outcome?.billingMode);
       else this.changed(id);
     };
-    const failed = (error: unknown): never => {
+    const settleFenced = (): EngineAuthStatus => {
+      this.entries.set(id, { expiresAt: 0, lastKnown });
+      this.changed(id);
+      return { status: "unknown", authenticated: false, reason: "probe_pending" };
+    };
+    const failed = (error: unknown): EngineAuthStatus => {
+      if (entry.observationFenced) return settleFenced();
       if (this.entries.get(id) === entry) {
         const failedAt = Date.now();
         this.entries.set(id, entry.value && entry.expiresAt > failedAt
@@ -67,6 +74,7 @@ export class EngineAuthStatusCache {
     };
     const pending = Promise.resolve().then(load).then(
       (rawValue) => {
+        if (entry.observationFenced) return settleFenced();
         let value: EngineAuthStatus;
         try {
           value = projectProviderAuthStatus(rawValue);
@@ -153,19 +161,13 @@ export class EngineAuthStatusCache {
    * owns its slot until it settles, and its result cannot authorize intake. */
   resetObservation(id: string): void {
     const current = this.entries.get(id);
-    if (!current || current.expiresAt === 0) return;
-    const reset: CachedStatus = { expiresAt: 0, lastKnown: current.lastKnown };
+    if (!current) return;
     if (current.pending) {
-      const settled = (): EngineAuthStatus => {
-        if (this.entries.get(id) === reset) {
-          reset.pending = undefined;
-          this.changed(id);
-        }
-        return { status: "unknown", authenticated: false, reason: "probe_pending" };
-      };
-      reset.pending = current.pending.then(settled, settled);
+      current.observationFenced = true;
+      current.expiresAt = 0;
+    } else {
+      this.entries.set(id, { expiresAt: 0, lastKnown: current.lastKnown });
     }
-    this.entries.set(id, reset);
   }
 
   invalidate(id: string): void {

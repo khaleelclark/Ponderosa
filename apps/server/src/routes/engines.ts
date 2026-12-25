@@ -50,6 +50,7 @@ interface EngineRoutesContext {
     registration: EngineRegistration,
     refresh: "none" | "stale" | "force",
   ): Promise<ProviderUsageStateDto>;
+  invalidateDisabledProviderUsage(id: string): void;
   publishWorkspaceSince(cursor: number): void;
   notifyScheduler(): void;
   authStatuses: Pick<EngineAuthStatusCache, "invalidate" | "get" | "resetObservation">;
@@ -97,6 +98,7 @@ export function registerEngineRoutes(
     engineDto,
     providerUsageCenter,
     providerUsageState,
+    invalidateDisabledProviderUsage,
     publishWorkspaceSince,
     notifyScheduler,
     authStatuses,
@@ -176,6 +178,7 @@ export function registerEngineRoutes(
       });
       if (request.body.enabled && wasDisabled) authStatuses.resetObservation(request.params.id);
       publishWorkspaceSince(cursor);
+      if (!request.body.enabled && !wasDisabled) invalidateDisabledProviderUsage(request.params.id);
       if (request.body.enabled && wasDisabled) notifyScheduler();
       allowProviderWait(request);
       return engineDto(registration);
@@ -202,7 +205,9 @@ export function registerEngineRoutes(
       } catch {
         return engineDto(registration);
       }
-      if (!auth.authenticated || auth.diagnosticFailure) return engineDto(registration);
+      if (!auth.authenticated || auth.diagnosticFailure || workspace.getPreferences().providerAvailability[request.params.id] === false) {
+        return engineDto(registration);
+      }
       if (!registration.availabilityProbe) {
         const refreshed = await engineDto(registration, true);
         if (refreshed.intakeReady) {

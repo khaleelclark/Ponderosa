@@ -160,7 +160,7 @@ test('absent or disabled provider discovery/recheck creates no helpers; reinstal
     updatePreferences(value) { enabled = value.providerAvailability.claude; } };
   const store = { getProject: id => id === project.id ? project : undefined, listAgents: () => [] };
   const plane = createEngineControlPlane({ engines, store, workspace, engineAuthStatuses: auth, engineAvailability: availability, providerUsage: {}, providerEnabled: () => enabled, applyOperatorModelOptions() {}, publishWorkspaceSince() {}, appendWorkspace() {}, activeRuns: new Map(), app, deletingProjectIds: new Set(), isClosed: () => false, providerProcessAuthority: { count:()=>0, register() { assert.fail('Unexpected provider process'); } } });
-  registerEngineRoutes(app, { engines, store, workspace, engineDto: plane.engineDto, authStatuses: auth, availability, discoverModelCatalog: plane.discoverEngineModelCatalog, validateModel: plane.validateEngineModel, discoverCapabilities: plane.discoverEngineCapabilities, readCapabilities: plane.readEngineCapabilities, projectDeletionInProgress: () => false, publishWorkspaceSince() {}, notifyScheduler() {}, createOperationalNotification() {}, resolveOperationalNotification() {} });
+  registerEngineRoutes(app, { engines, store, workspace, engineDto: plane.engineDto, invalidateDisabledProviderUsage: plane.invalidateDisabledProviderUsage, authStatuses: auth, availability, discoverModelCatalog: plane.discoverEngineModelCatalog, validateModel: plane.validateEngineModel, discoverCapabilities: plane.discoverEngineCapabilities, readCapabilities: plane.readEngineCapabilities, projectDeletionInProgress: () => false, publishWorkspaceSince() {}, notifyScheduler() {}, createOperationalNotification() {}, resolveOperationalNotification() {} });
   try {
     for (const scenario of ['absent', 'disabled']) {
       installed = scenario === 'disabled'; enabled = scenario !== 'disabled';
@@ -1175,6 +1175,57 @@ test('provider enable retains historical sign-in and fences a pending pre-enable
  assert.equal(cache.snapshot('codex').state,'unknown');
  assert.equal((await cache.get('codex',async()=>({authenticated:false}))).authenticated,false);
  assert.equal(cache.snapshot('codex').authenticated,false);
+});
+
+test('Recheck followed by disable and re-enable holds the same activation until fresh sign-in', { timeout: 30_000 }, async t => {
+  const old = Promise.withResolvers();
+  const fresh = Promise.withResolvers();
+  let invalidated = false;
+  const originalInvalidate = EngineAuthStatusCache.prototype.invalidate;
+  t.mock.method(EngineAuthStatusCache.prototype, 'invalidate', function (id) {
+    originalInvalidate.call(this, id);
+    if (id === 'codex') invalidated = true;
+  });
+  const healthy = { authenticated: true, billingMode: 'subscription', source: 'cli_status' };
+  let store, held = false, starts = 0;
+  const pending = [old, fresh];
+  await withFixture(t, async f => {
+    const agent = await f.createIdleAgent(await f.createChat('Provider toggle race'), 'Worker');
+    const toggle = async enabled => f.ok(await f.api('PATCH', '/api/engines/codex', { enabled }));
+    const queued = () => store.sqlite.prepare("SELECT id FROM agent_activations WHERE agent_id=? AND state='pending'").get(agent.id);
+    await toggle(false);
+    await f.send(agent.id, 'One queued delivery.');
+    const activation = await until(queued, 'queued activation');
+    held = true;
+    try {
+      const enabling = toggle(true);
+      await until(() => starts === 1, 'pre-disable auth probe');
+      const recheck = f.api('POST', '/api/engines/codex/recheck');
+      await until(() => invalidated, 'Recheck invalidation');
+      assert.equal((await toggle(false)).admissionBlocker.reason, 'disabled');
+      assert.equal((await toggle(true)).admissionBlocker.reason, 'probe_pending');
+      assert.equal(starts, 1, 'old diagnostic retains ownership while pending');
+      old.resolve(healthy);
+      await enabling;
+      f.ok(await recheck);
+      assert.deepEqual(f.providerProbes, [], 'Recheck cannot use the fenced auth result');
+      await until(() => starts === 2, 'fresh auth probe');
+      assert.equal(queued()?.id, activation.id);
+      assert.equal(f.turns.length, 0);
+      fresh.resolve(healthy);
+      await f.settled(agent.id);
+      assert.deepEqual(store.sqlite.prepare("SELECT status FROM scheduler_runs WHERE agent_id=?").all(agent.id)
+        .map(row => row.status), ['completed']);
+      assert.equal(f.turns.length, 1);
+    } finally {
+      held = false;
+      old.resolve(healthy);
+      fresh.resolve(healthy);
+    }
+  }, {
+    storeFactory: directory => (store = new AgentStore(directory)),
+    providerAuthStatus: () => held && starts < pending.length ? pending[starts++].promise : healthy,
+  });
 });
 
 test('UI035: provider status changes wake once per settled probe and never grant admission from an unknown snapshot', async () => {

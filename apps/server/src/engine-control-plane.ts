@@ -357,39 +357,49 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       throw new ProviderAdapterBoundaryError(adapter.id, "read engine configuration", error);
     }
   };
-  const providerUsageTarget = async (registration: EngineRegistration): Promise<ProviderUsageTarget> => {
-    const enabled = providerEnabled(registration.adapter.id);
-    const auth = !providerDiscoveryEnabled(registration.adapter.id) ? { authenticated: false } : registration.authStatus
-      ? await engineAuthStatuses.get(registration.adapter.id, registration.authStatus)
+  let codexUsageDisableGeneration = 0;
+  const invalidateDisabledProviderUsage = (id: string): void => {
+    if (id !== "codex") return;
+    codexUsageDisableGeneration++;
+    providerUsage.invalidateUnavailable(id);
+  };
+  const withProviderUsageTarget = async <T>(
+    registration: EngineRegistration,
+    read: (target: ProviderUsageTarget) => T,
+  ): Promise<T> => {
+    const { adapter } = registration;
+    const id = adapter.id;
+    const enabled = providerEnabled(id);
+    const generation = codexUsageDisableGeneration;
+    const auth = !providerDiscoveryEnabled(id) ? { authenticated: false } : registration.authStatus
+      ? await engineAuthStatuses.get(id, registration.authStatus)
       : { authenticated: true, detail: "authenticated provider" };
-    if (!enabled || !auth.authenticated) {
-      // The auth probe already fenced an unknown observation against the
-      // credit proof it began under. A late waiter must not clear newer data.
-      if (registration.adapter.id !== "codex" || auth.status !== "unknown") {
-        providerUsage.invalidateUnavailable(registration.adapter.id);
+    const disabledDuringRead = id === "codex" && generation !== codexUsageDisableGeneration;
+    if (!enabled || disabledDuringRead || !auth.authenticated) {
+      // A late auth waiter must not start collection or invalidate newer data.
+      if (!disabledDuringRead && (id !== "codex" || (enabled && auth.status !== "unknown"))) {
+        providerUsage.invalidateUnavailable(id);
       }
-      return {
-        adapter: registration.adapter,
-        displayName: registration.adapter.displayName,
-        enabled,
-        authenticated: auth.authenticated,
-        accountKey: !enabled ? "disabled" : auth.status === "unknown" ? "authentication_unknown" : "unauthenticated",
-      };
+      return read({
+        adapter,
+        displayName: adapter.displayName,
+        enabled: enabled && providerEnabled(id),
+        authenticated: false,
+        accountKey: "unavailable",
+      });
     }
     const detail = auth.detail?.trim();
     const accountKey = detail
-      ? createHash("sha256").update(`${registration.adapter.id}\0${detail}`, "utf8").digest("hex")
+      ? createHash("sha256").update(`${id}\0${detail}`, "utf8").digest("hex")
       : "authenticated";
-    return {
-      adapter: registration.adapter,
-      displayName: registration.adapter.displayName,
+    return read({
+      adapter,
+      displayName: adapter.displayName,
       enabled,
-      authenticated: auth.authenticated,
+      authenticated: true,
       accountKey,
-      ...(registration.adapter.id === "codex"
-          ? { accountLabel: "ChatGPT account" }
-          : {}),
-    };
+      ...(id === "codex" ? { accountLabel: "ChatGPT account" } : {}),
+    });
   };
   const providerUsageState = async (
     registration: EngineRegistration,
@@ -397,8 +407,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
   ): Promise<ProviderUsageStateDto> => {
     const revoke = registration.adapter.id === "codex" ? providerUsage.captureCreditRevocation() : undefined;
     try {
-      const target = await providerUsageTarget(registration);
-      return await providerUsage.read(target, refresh);
+      return await withProviderUsageTarget(registration, target => providerUsage.read(target, refresh));
     } catch (error) {
       revoke?.();
       const target: ProviderUsageTarget = {
@@ -426,8 +435,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     if (isClosed()) return;
     const registration = engines.get(engineId);
     if (!registration?.adapter.readProviderUsage) return;
-    void providerUsageTarget(registration)
-      .then(target => providerUsage.refresh(target))
+    void withProviderUsageTarget(registration, target => providerUsage.refresh(target))
       .catch((error) => {
         app.log.warn({
           providerError: restrictedProviderExceptionLogDetail(error),
@@ -1038,6 +1046,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     markEngineModelUnavailable,
     providerUsageCenter,
     providerUsageState,
+    invalidateDisabledProviderUsage,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
     reportProviderAccountChanged,
