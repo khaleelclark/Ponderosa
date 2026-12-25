@@ -112,6 +112,7 @@ for (const [stage, cause] of [
   ['interpretation', 'host_pressure'],
   ['interpretation', 'provider_cli_unavailable'],
   ['interpretation', 'provider_refusal'],
+  ['interpretation', 'provider_refusal_at_spawn'],
   ['final_admission', 'host_pressure'],
   ['final_admission', 'provider_refusal'],
 ]) {
@@ -129,7 +130,7 @@ for (const [stage, cause] of [
     let activationId, agentId, store, availability, resources;
     let installed = true, pressured = false, armed = false, injected = false;
     let pendingSample, oracleCalls = 0, nativeOpens = 0, injectedRefusal;
-    const refusalDuringInterpretation = stage === 'interpretation' && cause === 'provider_refusal';
+    const refusalAtSpawn = cause === 'provider_refusal_at_spawn';
     let clock = Date.now() - 20_000;
     const record = (boundary, decision, details = {}) => {
       const previous = transitions.findLast(entry => entry.boundary === boundary);
@@ -171,7 +172,12 @@ for (const [stage, cause] of [
       availability = this;
       const evidence = originalDenial.call(this, id);
       const trace = scope.getStore();
-      if (trace && id === 'codex') trace.refusal = evidence;
+      if (trace && id === 'codex') {
+        trace.refusal = evidence;
+        if (trace.boundary === 'interpretation' && evidence) {
+          record('interpretation', 'held', { reason: 'provider_refusal', observationAt: evidence.observedAt });
+        }
+      }
       return evidence;
     });
     t.mock.method(CoordinationV3Scheduler.prototype, 'drainOnce', function () {
@@ -229,8 +235,8 @@ for (const [stage, cause] of [
           }
           injected = true;
           if (cause === 'provider_cli_unavailable') installed = false;
-          else if (refusalDuringInterpretation) injectedRefusal = denial(false);
-          else {
+          else if (cause === 'provider_refusal') injectedRefusal = denial(false);
+          else if (cause === 'host_pressure') {
             pressured = true;
             clock += 2_100;
           }
@@ -241,7 +247,7 @@ for (const [stage, cause] of [
               SELECT json_extract(payload_json,'$.assistantClassification') evidence
               FROM agent_activations WHERE id=?`).get(activationId).evidence;
             const evidence = JSON.parse(classification);
-            assert.equal(evidence.reason, refusalDuringInterpretation ? undefined : 'provider_unavailable');
+            assert.equal(evidence.reason, 'provider_unavailable');
             record('interpretation', 'reservation_released', { classification: evidence });
           });
         };
@@ -254,12 +260,17 @@ for (const [stage, cause] of [
     });
 
     const heldAt = (boundary, reason) => transitions.find(event => event.boundary === boundary && event.decision === 'held' && event.reason === reason);
-    const assertHeld = (f, expectedOracleCalls = 0) => {
+    const interpreterAdmissions = () => store.sqlite.prepare(`
+      SELECT count(*) n FROM host_lifecycle_commits WHERE kind='provider-start-admission'
+        AND json_extract(receipt_json,'$.agentId')=? AND json_extract(receipt_json,'$.operation')='assistant-intake'
+    `).get(agentId).n;
+    const assertHeld = f => {
       assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(activationId).state, 'pending');
       assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(activationId).n, 0);
       assert.equal(f.turns.length, 0);
       assert.equal(nativeOpens, 0);
-      assert.equal(oracleCalls, expectedOracleCalls);
+      assert.equal(oracleCalls, 0, 'a refused interpreter must not start');
+      assert.equal(interpreterAdmissions(), 0, 'a refused interpreter must not claim a provider start');
     };
 
     await withFixture(t, async f => {
@@ -289,18 +300,17 @@ for (const [stage, cause] of [
         }
         const holdReason = cause === 'provider_cli_unavailable' ? 'cli_missing'
           : cause === 'host_pressure' ? 'host_pressure' : 'provider_refusal';
-        const holdingBoundary = refusalDuringInterpretation ? 'intake_readiness' : stage;
-        const blocked = await until(() => heldAt(holdingBoundary, holdReason), 'exact transition hold');
-        const expectedOracleCalls = refusalDuringInterpretation ? 1 : 0;
-        assertHeld(f, expectedOracleCalls);
-        if (cause !== 'provider_cli_unavailable') assert.ok(blocked.observationAt);
+        const blocked = await until(() => heldAt(stage, holdReason) || oracleCalls > 0, 'exact transition hold');
+        assertHeld(f);
+        assert.ok(blocked.observationAt || holdReason === 'cli_missing');
+        if (injectedRefusal) assert.equal(blocked.observationAt, injectedRefusal.observedAt);
         if (!assistant) {
           const priorIntake = transitions.findLast(entry => entry.boundary === 'intake_readiness' && entry.monotonicMs < blocked.monotonicMs);
           assert.equal(priorIntake?.decision, 'allowed', 'intake passed before readiness changed at the final check');
         }
         if (assistant) {
           await until(() => transitions.some(event => event.boundary === 'interpretation' && event.decision === 'reservation_released'), 'classification reservation released');
-          assertHeld(f, expectedOracleCalls);
+          assertHeld(f);
         }
         if (cause === 'host_pressure') {
           await until(() => heldAt('intake_readiness', 'host_capacity'), 'next pass recognizes pressure');
@@ -332,13 +342,11 @@ for (const [stage, cause] of [
         assert.equal(f.turns[0].agentId, agentId);
         assert.match(f.turns[0].input.prompt, /Calculate the synthetic rail budget/);
         assert.equal(f.providerProbes.length, 0);
-        assert.equal(oracleCalls, expectedOracleCalls);
-        if (refusalDuringInterpretation) {
-          // A stored service refusal and an unavailable CLI are distinct inputs to this boundary.
-          const attempt = transitions.find(event => event.boundary === 'interpretation' && event.decision === 'oracle_started');
-          assert.equal(attempt.observationAt, blocked.observationAt);
-          assert.ok(attempt.monotonicMs <= blocked.monotonicMs);
-        }
+        assert.equal(oracleCalls, 0);
+        assert.equal(interpreterAdmissions(), 0);
+        const replay = await send('Calculate the synthetic rail budget.', 'combined-activation');
+        assert.equal(replay.deliveryId, activationId);
+        assert.equal(replay.communicationEventId, accepted.communicationEventId);
       } finally {
         pendingSample?.resolve(sample());
       }
@@ -360,7 +368,12 @@ for (const [stage, cause] of [
         });
         return { hold: true, output: false };
       },
-      assistantIntakeOracle: async () => {
+      assistantIntakeOracle: async ({ beforeRuntimeSpawn }) => {
+        if (refusalAtSpawn) {
+          await Promise.resolve();
+          injectedRefusal = denial(false);
+          beforeRuntimeSpawn();
+        }
         oracleCalls++;
         record('interpretation', 'oracle_started', { observationAt: injectedRefusal?.observedAt });
         return '{"kind":"conversation"}';

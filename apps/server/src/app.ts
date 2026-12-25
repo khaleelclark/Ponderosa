@@ -1949,8 +1949,18 @@ app.server.on("upgrade", linkPreviewUpgrade);
     interpret: async (engineId, input) => {
       if (!assignmentProviderAvailable(engineId) || (await resourceAdmission.observe()).state === "held" ||
           closed || !coordinationV3Scheduler.isLeasingRuns()) return;
-      input.assertCurrent();
-      return engines.get(engineId)?.adapter.interpretAssistantIntake?.({...input, onRuntimeSpawned:() => {}});
+      const refused = new Error("Assistant intake provider is unavailable");
+      const assertCurrent = () => {
+        input.assertCurrent();
+        if (engineAvailability.denial(engineId)) throw refused;
+      };
+      try {
+        // The adapter may await setup before ProviderStartAuthority invokes this guard at spawn.
+        assertCurrent();
+        return await engines.get(engineId)?.adapter.interpretAssistantIntake?.({...input, assertCurrent, onRuntimeSpawned:() => {}});
+      } catch (error) {
+        if (error !== refused) throw error;
+      }
     },
     changed: agentId => {
       publishMessageDeliveryChanged(agentId);
