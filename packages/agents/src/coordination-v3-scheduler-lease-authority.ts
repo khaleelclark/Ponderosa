@@ -71,6 +71,16 @@ const noActiveRunSql = `NOT EXISTS (
               AND r.status IN ('leased', 'running')
           )`;
 
+// A lost release wake keeps the original input in front of later input in
+// the same scope until its persisted maintenance check becomes due.
+const earlierAssetMaintenanceWaitSql = `EXISTS (
+  SELECT 1 FROM agent_activations waiting
+  WHERE waiting.agent_id=a.agent_id AND waiting.scope_key=a.scope_key AND waiting.project_id=a.project_id
+    AND waiting.state IN ('pending','retry_pending') AND waiting.available_at>@now
+    AND waiting.available_at=json_extract(waiting.payload_json,'$.assetMaintenanceWait.nextCheck')
+    AND (waiting.created_at<a.created_at OR (waiting.created_at=a.created_at AND waiting.rowid<a.rowid))
+)`;
+
 // The lease selector and read-side classifications use the same durable
 // predicate. Previewing does not run asynchronous provider preflight.
 function runnableActivationSql(sqlite: Database.Database): string {
@@ -81,6 +91,7 @@ function runnableActivationSql(sqlite: Database.Database): string {
   return `
           AND NOT (a.kind='coordination_request' AND json_type(a.payload_json,'$.resultRepair') IS NOT NULL)
           AND NOT ${chatArchiveActivationSql('a')}
+          AND NOT ${earlierAssetMaintenanceWaitSql}
           AND NOT EXISTS (SELECT 1 FROM assistant_worker_retirements retired WHERE retired.agent_id=a.agent_id)
           AND ${assistantTaskWakeEligible('a')}
           AND NOT ${branchAdmissionHoldActivationSql(sqlite, "a")}
@@ -191,6 +202,7 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
         WHEN a.state='outcome_unknown' OR ${unresolvedSteeringForActivationSql('a.id')} THEN 'recovery_required'
         WHEN ${pausedActivationSql} THEN 'scope_paused'
         WHEN NOT (${noActiveRunSql}) THEN 'current_run'
+        WHEN ${earlierAssetMaintenanceWaitSql} THEN 'asset_maintenance'
         WHEN (1=1 ${runnableActivationSql(sqlite)}) THEN NULL
         ELSE 'scheduler_hold'
       END AS reason

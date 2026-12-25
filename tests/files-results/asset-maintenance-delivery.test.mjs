@@ -28,8 +28,9 @@ for (const action of ['release', 'cancel', 'delete', 'restart', 'possible-write'
     const asset = await attached.stage({ projectId: chat.projectId, agentId: owner.id, body: Buffer.from('expired fixture'), name: 'expiry.txt' });
     attached.close();
     await f.send(owner.id, 'Retain the exact scheduled message', { activeRunDelivery: 'queue' });
+    if (action === 'restart') await f.send(owner.id, 'A later input for the same owner', { activeRunDelivery:'queue' });
     await f.send(other.id, 'Independent progress', { activeRunDelivery: 'queue' });
-    const find = agentId => store.sqlite.prepare("SELECT id,state,delivery_failures,available_at FROM agent_activations WHERE agent_id=? AND kind='human_message'").get(agentId);
+    const find = agentId => store.sqlite.prepare("SELECT id,state,delivery_failures,available_at,updated_at FROM agent_activations WHERE agent_id=? AND kind='human_message' ORDER BY rowid LIMIT 1").get(agentId);
     const source = find(owner.id);
     assert.ok(source);
     AssetStore.prototype.reconcile = async function (projectId, ownerId, reachability, now, ...rest) {
@@ -100,6 +101,10 @@ for (const action of ['release', 'cancel', 'delete', 'restart', 'possible-write'
     if (action === 'restart') {
       CoordinationV3Store.prototype.releaseAssetMaintenanceWaits = () => {};
       f.ok(await f.api('POST', '/api/deployment/drain'));
+      const coordination = new CoordinationV3Store(store.sqlite);
+      const returnedAt = find(owner.id).updated_at;
+      assert.equal(coordination.peekNextRunnable({now:returnedAt, excludedAgentIds:[other.id]}), undefined,
+        'later input cannot overtake the persisted maintenance wait');
     }
     release.resolve();
     await settledSweep.promise;
@@ -122,7 +127,17 @@ for (const action of ['release', 'cancel', 'delete', 'restart', 'possible-write'
     await until(() => find(owner.id).state === 'consumed', 'exact source after cleanup release');
     assert.equal(find(owner.id).id, source.id);
     assert.equal(find(owner.id).delivery_failures, 0);
-    assert.equal(f.turns.filter(turn => turn.agentId === owner.id).length, 1);
+    if (action === 'restart') {
+      await until(() => f.turns.filter(turn => turn.agentId === owner.id).length === 2, 'the later source also progresses');
+      const order = store.sqlite.prepare(`
+        SELECT a.id FROM agent_activations a
+        JOIN scheduler_run_activations link ON link.activation_id=a.id
+        JOIN scheduler_runs run ON link.run_id=run.id AND run.status='completed'
+        WHERE a.agent_id=? AND a.kind='human_message' ORDER BY run.created_at, run.rowid
+      `).all(owner.id);
+      await until(() => store.sqlite.prepare("SELECT count(*) AS n FROM agent_activations WHERE agent_id=? AND kind='human_message' AND state='consumed'").get(owner.id).n === 2, 'both sources settled');
+      assert.equal(order[0].id, source.id);
+    } else assert.equal(f.turns.filter(turn => turn.agentId === owner.id).length, 1);
   });
 }
 
