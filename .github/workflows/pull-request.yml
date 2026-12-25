@@ -116,6 +116,44 @@ jobs:
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/qualification/install.log"
           pnpm build 2>&1 | tee "$RUNNER_TEMP/qualification/build.log"
+      - name: Verify native desktop startup
+        if: matrix.shard == 'server-2' || matrix.shard == 'server-7'
+        timeout-minutes: 2
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d /tmp/ponderosa-ci.XXXXXX)
+          log="$RUNNER_TEMP/qualification/desktop-preflight.log"
+          mkdir -m 700 "$work/home"
+          {
+            printf 'image=%s version=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            uname -srmo
+            id -u
+            dpkg-query -W -f='${Package} ${Version}\n' \
+              xvfb x11vnc xdotool x11-xserver-utils bubblewrap python3 python3-tk google-chrome-stable apparmor 2>/dev/null || true
+            awk '/^(NoNewPrivs|Seccomp):/' /proc/self/status
+            if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+              printf 'apparmor_restrict_unprivileged_userns=%s\n' "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+            fi
+          } > "$log"
+          cc -std=c11 -Wall -Wextra -Werror tests/shared/qualification-process.c -o "$work/supervisor"
+          status=0
+          env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work" LANG=C.UTF-8 \
+            PONDEROSA_TEST_DESKTOP_STARTUP_DIAGNOSTICS=1 \
+            timeout --kill-after=10s 40s bash -c '"$1" "$$" "${@:2}"; status=$?; exit "$status"' \
+              preflight "$work/supervisor" "$(command -v node)" tests/shared/qualify-desktop-startup.mjs "$SHARD" \
+              >> "$log" 2>&1 || status=$?
+          printf 'preflight_exit=%s\n' "$status" >> "$log"
+          case "$status" in
+            0|1)
+              printf 'owned_processes=verified\n' >> "$log"
+              rm -r -- "$work"
+              ;;
+            *) printf 'owned_processes=unverified\n' >> "$log" ;;
+          esac
+          cat "$log"
+          exit "$status"
       - name: Provision disposable test memory
         if: startsWith(matrix.shard, 'server-')
         timeout-minutes: 8
