@@ -267,6 +267,7 @@ type ServerLifecycleContext =
       allowQuarantinedAgentIds?: ReadonlySet<string>;
     }, options?: {
       yieldEvery?: number;
+      deferUnavailableProjects?: boolean;
       onProgress?(phase: "passive_requests" | "runtime_delivery", scanned: number, repaired: number): void;
       shouldContinue?(): boolean;
     }): Promise<number>;
@@ -395,6 +396,7 @@ export function registerServerLifecycle(
         };
         const repaired = await reconcileRuntimeCommunicationProjections(undefined, {
           yieldEvery: 1,
+          deferUnavailableProjects: true,
           shouldContinue: () => !isClosed(),
           onProgress: (phase, count, repaired) => { scanned = count; progress(phase, repaired); },
         });

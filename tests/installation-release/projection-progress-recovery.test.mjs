@@ -391,7 +391,7 @@ test('startup surfaces a quarantined Project and resolves the notice after verif
   } finally { await app?.close(); }
 });
 
-test('cold startup preserves failed delivery beside a quarantined Project across reopen', async t => {
+test('cold startup preserves failed delivery beside a quarantined Project across reopen', { timeout: 30_000 }, async t => {
   const f = fixture(t);
   const healthy = f.store.createProject({ label: 'Healthy neighbor', hostPath: f.root, defaultEngine: 'codex' });
   const chatId = healthy.lastConversationId;
@@ -425,7 +425,20 @@ test('cold startup preserves failed delivery beside a quarantined Project across
     failDelivery(f.project, f.agent, '2026-10-24T00:00:04.000Z'),
     failDelivery(f.project, f.agent, '2026-10-24T00:00:03.000Z'),
   ];
-  const healthyFailure = failDelivery(healthy, agent, '2026-10-24T00:00:01.000Z');
+  const healthyFailure = failDelivery(healthy, agent, '2026-10-24T00:00:05.000Z');
+  function retainRuntimePlacement(project, text, time) {
+    const event = { ...communication(f, text), projectId: project.id, conversationId: project.lastConversationId,
+      audience: { kind: 'organization', organizationId: project.id }, createdAt: time };
+    runtime.recordRuntimeCommunication({
+      id: event.eventId, projectId: project.id, sender: event.sender, intent: event.intent, audience: event.audience,
+      payload: { communication: event }, now: time,
+    });
+    return event;
+  }
+  // Runtime records are read by creation time. The healthy unfinished placement
+  // must run after the unavailable Project, not merely before the failing row.
+  const heldPlacement = retainRuntimePlacement(f.project, 'Retained unfinished placement', '2026-10-24T00:00:02.000Z');
+  const healthyPlacement = retainRuntimePlacement(healthy, 'Healthy unfinished placement', '2026-10-24T00:00:06.000Z');
   // These are already terminal deliveries. Settle their ready-outbox hints as
   // the scheduler normally would before the outage.
   for (const item of runtime.claimOutbox('synthetic-settlement')) {
@@ -442,6 +455,8 @@ test('cold startup preserves failed delivery beside a quarantined Project across
   f.store.appendEvent(agent.id, { type: 'text', delta: 'Healthy recovered bytes' });
   const filename = path.join(f.dataDir, 'projects', f.project.id, 'agents', f.agent.id, 'events.jsonl');
   const healthyFile = path.join(f.dataDir, 'projects', healthy.id, 'agents', agent.id, 'events.jsonl');
+  const journal = project => path.join(f.dataDir, 'projects', project.id, 'communication-events.jsonl');
+  const heldJournalBefore = readFileSync(journal(f.project));
   const healthyBytes = readFileSync(healthyFile);
   const before = authorityRows(f.store);
   // Force actual replay for the healthy Chat too.
@@ -457,7 +472,27 @@ test('cold startup preserves failed delivery beside a quarantined Project across
       assert.equal(Boolean(store.getProject(f.project.id)), !damaged);
       assert.equal(store.startupProfile().recoveryIssues.some(issue => issue.projectId === f.project.id), damaged);
       app = createServer({ dataDir: f.dataDir, store, engines: [], logger: false, startDrained: true, allowedBrowseRoots: [f.root] });
+      const recovery = Promise.withResolvers();
+      app.log = {
+        ...app.log,
+        info(details, message) {
+          if (message === 'runtime communication projection startup recovery completed') recovery.resolve(details);
+        },
+        error(details, message) {
+          if (message === 'runtime communication projection startup recovery failed') recovery.resolve({ error: details.err });
+        },
+      };
       const address = await app.listen({ host: '127.0.0.1', port: 0 });
+      const deadline = setTimeout(() => recovery.resolve({ error: new Error('startup verification did not finish') }), 8_000);
+      const completed = await recovery.promise.finally(() => clearTimeout(deadline));
+      assert.ifError(completed.error);
+      assert.equal(completed.verifiedProjects, damaged ? 1 : 2);
+      assert.equal(completed.pendingVerificationProjects, 0);
+      assert.equal(completed.scanned, 5);
+      const placement = event => store.getProjectedConversationMessageById(event.conversationId, 'main', event.eventId);
+      assert.ok(placement(healthyPlacement), 'healthy row after the quarantined row was projected');
+      assert.equal(Boolean(placement(heldPlacement)), !damaged);
+      if (damaged) assert.deepEqual(readFileSync(journal(f.project)), heldJournalBefore);
       async function read(route) {
         const response = await fetch(address + route);
         assert.equal(response.status, 200);
@@ -477,7 +512,13 @@ test('cold startup preserves failed delivery beside a quarantined Project across
       assert.deepEqual(authorityRows(store), before);
       assert.deepEqual(readFileSync(healthyFile), healthyBytes);
       assert.deepEqual(readFileSync(filename), damaged ? quarantined : original);
-      return new Map(notices.map(item => [item.dedupeKey, item.id]));
+      t.diagnostic(JSON.stringify({ damaged, verifiedProjects: completed.verifiedProjects, scanned: completed.scanned,
+        repaired: completed.repaired, healthyPlacement: true, heldPlacement: !damaged, noticeCount: notices.length }));
+      return {
+        notices: new Map(notices.map(item => [item.dedupeKey, item.id])),
+        journals: [readFileSync(journal(f.project)), readFileSync(journal(healthy))],
+        placements: [placement(heldPlacement)?.id, placement(healthyPlacement)?.id],
+      };
     } finally {
       if (app) {
         app.prepareForShutdown();
@@ -489,6 +530,11 @@ test('cold startup preserves failed delivery beside a quarantined Project across
   assert.deepEqual(await boot([healthyFailure], true), first);
   writeFileSync(filename, original);
   const recovered = await boot([healthyFailure, ...retained], false);
-  assert.equal(recovered.get('communication-delivery:' + healthyFailure), first.get('communication-delivery:' + healthyFailure));
+  const healthyKey = 'communication-delivery:' + healthyFailure;
+  assert.equal(recovered.notices.get(healthyKey), first.notices.get(healthyKey));
+  assert.deepEqual(recovered.journals[1], first.journals[1]);
+  assert.equal(recovered.placements[1], first.placements[1]);
+  const durableHeldEvents = recovered.journals[0].toString().trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(durableHeldEvents.filter(event => event.eventId === heldPlacement.eventId).length, 1);
   assert.deepEqual(await boot([healthyFailure, ...retained], false), recovered);
 });

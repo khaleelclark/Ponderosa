@@ -43,6 +43,7 @@ interface CommunicationProjectionReconcilerContext {
 
 interface CommunicationProjectionReconciliationOptions {
   yieldEvery?: number;
+  deferUnavailableProjects?: boolean;
   shouldContinue?(): boolean;
   onProgress?(phase: 'passive_requests' | 'runtime_delivery', scanned: number, repaired: number): void;
 }
@@ -110,6 +111,7 @@ export function createCommunicationProjectionReconciler(
   }, options: CommunicationProjectionReconciliationOptions = {}): Promise<number> {
     let repaired = 0;
     let skippedUnavailableTargets = 0;
+    let deferredUnavailableProjectRows = 0;
     let scanned = 0;
     const repairedProjectIds = new Set<string>();
     const exactCanonicalEvents = new Map<string, CommunicationEvent>();
@@ -224,6 +226,12 @@ export function createCommunicationProjectionReconciler(
       const communicationEventId = event.eventId;
       if (filter?.communicationEventId && communicationEventId !== filter.communicationEventId) continue;
       if (filter?.conversationId && event.conversationId !== filter.conversationId) continue;
+      // Startup quarantine can hide the Project projection while its runtime rows
+      // still own recovery. Leave those rows alone until the Project is visible.
+      if (options.deferUnavailableProjects && !store.getProject(row.projectId)) {
+        deferredUnavailableProjectRows += 1;
+        continue;
+      }
       if (exactScope) exactCommunicationEventIds.add(communicationEventId);
       if (payload?.assistantNativeHandoff === true) {
         if (!event.conversationId || projectDeletionInProgress(row.projectId) ||
@@ -709,6 +717,10 @@ export function createCommunicationProjectionReconciler(
       } finally {
         releaseProjectionLease();
       }
+    }
+    if (deferredUnavailableProjectRows > 0) {
+      logInfo({ deferredUnavailableProjectRows },
+        "runtime communication recovery deferred rows with unavailable Project projections");
     }
     if (skippedUnavailableTargets > 0) {
       logInfo({ skippedUnavailableTargets },
