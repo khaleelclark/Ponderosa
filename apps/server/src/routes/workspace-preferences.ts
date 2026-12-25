@@ -29,6 +29,7 @@ import { runtimeSelectionError } from "../runtime-selection.js";
 import { registerOperatorProfileImageRoutes } from "./operator-profile-images.js";
 
 interface WorkspacePreferenceRoutesContext {
+  managedBrowserEnabled: boolean;
   pocketVoice: PocketVoice;
   opts: CreateServerOptions;
   store: AgentStore;
@@ -96,14 +97,14 @@ export function registerWorkspacePreferenceRoutes(
     const cursor = workspace.cursor();
     const preferences = workspace.updatePreferences({ notificationScopes: scopes });
     publishWorkspaceSince(cursor);
-    return preferences;
+    return { ...preferences, managedBrowserEnabled: context.managedBrowserEnabled };
   });
 
-  const voiceCapability = () => {
+  const installationCapabilities = () => {
     const pocketVoiceStatus = context.pocketVoice.status;
-    return { pocketVoiceStatus, pocketVoiceAvailable: pocketVoiceStatus.state === "ready" };
+    return { pocketVoiceStatus, pocketVoiceAvailable: pocketVoiceStatus.state === "ready", managedBrowserEnabled: context.managedBrowserEnabled };
   };
-  app.get("/api/workspace/preferences", async () => ({ ...workspace.getPreferences(), ...voiceCapability() }));
+  app.get("/api/workspace/preferences", async () => ({ ...workspace.getPreferences(), ...installationCapabilities() }));
 
   app.get<{ Querystring: { limit?: string } }>(
     "/api/workspace/recent-resources",
@@ -157,6 +158,7 @@ export function registerWorkspacePreferenceRoutes(
 
   app.patch<{ Body: UpdateWorkspacePreferencesRequest }>("/api/workspace/preferences", async (request, reply) => {
     const patch = request.body ?? {};
+    if (Object.hasOwn(patch, "managedBrowserEnabled")) return reply.code(400).send({ error: "Managed browser policy is read-only" });
     if ("connectedToolApprovals" in patch) return reply.code(400).send({ error: "Use Tool permissions to update connected tool approvals" });
     if ("providerBillingModes" in patch) return reply.code(400).send({ error: "Provider authentication is configured through the native CLI" });
     if ('outputApps' in patch) return reply.code(400).send({error:'Use output-app designation settings to change output roles'});
@@ -303,6 +305,6 @@ export function registerWorkspacePreferenceRoutes(
       // Keep the accepted context: scheduler admission bridges changed prompt
       // guidance through the verified settings handoff before the next input.
     }
-    return { ...preferences, ...voiceCapability() };
+    return { ...preferences, ...installationCapabilities() };
   });
 }

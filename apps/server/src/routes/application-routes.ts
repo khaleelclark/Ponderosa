@@ -105,11 +105,11 @@ type ApplicationRoutesContext =
     "attachmentDeletionInProgress" | "conversationDeletionInProgress" |
     "deploymentDraining" | "assetMetadata" |
     "assetReconciliationInProgress" | "workingCopies"> &
-  Omit<Parameters<typeof registerWorkspacePreferenceRoutes>[1], "updateWorkspacePreferences"> &
+  Omit<Parameters<typeof registerWorkspacePreferenceRoutes>[1], "updateWorkspacePreferences" | "managedBrowserEnabled"> &
   Parameters<typeof registerNotificationListRoute>[1] &
   Omit<Parameters<typeof registerPushRoutes>[1], "configuration"> &
   Omit<Parameters<typeof registerStreamRoutes>[1],
-    "serverClosed" | "maxSubscribersPerStream" | "agentSubscriberCount"> &
+    "serverClosed" | "maxSubscribersPerStream" | "agentSubscriberCount" | "managedBrowserEnabled"> &
   Omit<Parameters<typeof registerBrowserRoutes>[1],
     "projectExists" | "agentExists" | "projectDeletionInProgress" | "agentDeletionInProgress" | "operatorBrowserScope" | "browserOwnerForAgent" |
     "getProjectBrowserGrant" | "setProjectBrowserGrant" |
@@ -120,7 +120,7 @@ type ApplicationRoutesContext =
   Omit<Parameters<typeof registerEngineRoutes>[1],
     "authStatuses" | "availability" | "projectDeletionInProgress" |
     "discoverModelCatalog" | "validateModel" | "discoverCapabilities" |
-    "readCapabilities" | "updateWorkspacePreferences"> & {
+    "readCapabilities" | "updateWorkspacePreferences" | "managedBrowserEnabled"> & {
     serverContext: ServerContext;
     registerLinkPreviewRoutes(app: FastifyInstance): void;
     agentWorkProjection: Parameters<typeof registerAgentWorkRoutes>[1]["projection"];
@@ -771,7 +771,9 @@ const updateWorkspacePreferences = (patch: UpdateWorkspacePreferencesRequest) =>
   return updated;
 };
 
+const managedBrowserEnabled = opts.managedBrowserPolicy?.mode === "on";
 registerWorkspacePreferenceRoutes(app, {
+  managedBrowserEnabled,
   pocketVoice: context.pocketVoice,
   opts, store, coordinationV3, workspace, engines, activeRuns, scheduledSessionRollovers,
   organizationEnvelopeStates, engineModelCatalogCache, cachedModelOptions,
@@ -1078,6 +1080,7 @@ registerPushRoutes(app, {
 });
 
 registerStreamRoutes(app, {
+  managedBrowserEnabled,
   shareWorkspaceActivity: opts.shareWorkspaceActivity,
   store,
   workspace,
