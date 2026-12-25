@@ -612,7 +612,8 @@ export class CoordinationV3SchedulerLeaseAuthority {
       const queuedActivations = this.sqlite.prepare(`
         SELECT a.* FROM agent_activations a
         WHERE agent_id = ? AND scope_key = ?
-          AND state IN ('pending', 'retry_pending') AND available_at <= ?
+          AND state IN ('pending', 'retry_pending') AND available_at <= @now
+          AND NOT ${earlierAssetMaintenanceWaitSql}
           ${candidate.relief === "routine" ? `AND ${routineCallbackSql('a')}` : ''}
           AND NOT (a.kind='coordination_request' AND json_type(a.payload_json,'$.resultRepair') IS NOT NULL)
           AND NOT ${chatArchiveActivationSql('a')}
@@ -664,9 +665,9 @@ export class CoordinationV3SchedulerLeaseAuthority {
           )
         ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END, priority DESC, created_at, rowid LIMIT 64
       `).all(
+        {now},
         candidate.agentId,
         candidate.scopeKey,
-        now,
         candidate.activationId,
       ) as ActivationRow[];
       const startsFreshTask = (activation: ActivationRow) =>

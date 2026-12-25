@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { AssetStore } from '../../apps/server/dist/assets.js';
 import { AgentStore, CoordinationV3Store } from '../../packages/agents/dist/index.js';
+import { openCurrentMemoryDatabase } from '../../packages/agents/dist/state-admission.js';
 import { fixture, fixtureTestOptions, until } from '../shared/fixture.mjs';
 
 for (const action of ['release', 'cancel', 'delete', 'restart', 'possible-write']) {
@@ -297,3 +298,59 @@ test('repeated source-preserving returns, a lost release wake, and one ordinary 
     loopSamples:loop.count, cpuMs:(processCpu.user + processCpu.system)/1000 }));
 
 });
+
+
+function maintenanceClaimFixture(t) {
+  const sqlite = openCurrentMemoryDatabase();
+  t.after(() => sqlite.close());
+  const store = new CoordinationV3Store(sqlite);
+  const projectId = randomUUID(), agentId = randomUUID(), chatId = randomUUID(), movedId = randomUUID();
+  const at = offset => new Date(1_800_000_000_000 + offset).toISOString();
+  sqlite.prepare('INSERT INTO projects(id,label,host_path,created_at) VALUES(?,?,?,?)').run(projectId,'Fixture','/unused',at(0));
+  for (const id of [chatId,movedId]) sqlite.prepare(
+    'INSERT INTO conversations(id,project_id,title,created_at,updated_at) VALUES(?,?,?,?,?)'
+  ).run(id,projectId,id,at(0),at(0));
+  sqlite.prepare(
+    'INSERT INTO agents(id,project_id,conversation_id,title,handle,active_engine,created_at,updated_at,working_copy_json) VALUES(?,?,?,?,?,?,?,?,?)'
+  ).run(agentId,projectId,chatId,'Fixture','fixture','codex',at(0),at(0),'{}');
+  for (const id of [chatId,movedId]) sqlite.prepare(
+    'INSERT INTO agent_conversation_memberships(agent_id,conversation_id,position) VALUES(?,?,?)'
+  ).run(agentId,id,0);
+  const scopeKey = 'conversation:' + chatId;
+  const enqueue = offset => store.enqueueMessageActivation({
+    projectId, agentId, scopeKey, messageId:randomUUID(), kind:'human', dispatchPolicy:'steer_or_run',
+    payload:{text:'Ordinary coalescible input'}, now:at(offset),
+  });
+  const lease = offset => store.leaseNextRun({workerId:'fixture',now:at(offset),coalesceLimit:8});
+  return {sqlite, store, at, enqueue, lease, movedId, agentId, projectId};
+}
+
+test('coalescing cannot cross a deferred middle input in the same scope', t => {
+  const {sqlite, at, enqueue, lease} = maintenanceClaimFixture(t);
+  const first = enqueue(1), middle = enqueue(2), last = enqueue(3);
+  sqlite.prepare(`UPDATE agent_activations SET available_at=?,
+    payload_json=json_set(payload_json,'$.assetMaintenanceWait.nextCheck',?) WHERE id=?`).run(at(500),at(500),middle);
+  const claimed = lease(10);
+  assert.deepEqual(claimed?.activations.map(({id}) => id), [first]);
+  assert.deepEqual(sqlite.prepare('SELECT id,state FROM agent_activations WHERE id IN (?,?) ORDER BY created_at').all(middle,last)
+    .map(({state}) => state), ['pending','pending']);
+});
+
+for (const invalid of ['duplicate injection member', 'moved Chat with retained membership']) {
+  test('maintenance return refuses ' + invalid, t => {
+    const {sqlite, store, at, enqueue, lease, movedId, agentId, projectId} = maintenanceClaimFixture(t);
+    const source = enqueue(1);
+    const {runId, injectionId, fencingToken} = lease(10);
+    if (invalid === 'duplicate injection member') {
+      sqlite.prepare('UPDATE scheduler_prompt_injections SET activation_ids_json=? WHERE id=?')
+        .run(JSON.stringify([source,source]),injectionId);
+    } else {
+      sqlite.prepare('UPDATE agents SET conversation_id=? WHERE id=?').run(movedId,agentId);
+    }
+    const result = store.deferAssetMaintenanceRun({runId,injectionId,fencingToken,projectId,agentId,workerId:'fixture',now:at(11)});
+    assert.equal(result.disposition, invalid === 'duplicate injection member' ? 'unsafe' : 'ownership_changed');
+    assert.equal(sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').pluck().get(source), 'attached');
+    assert.equal(sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').pluck().get(runId), 'leased');
+    assert.equal(sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').pluck().get(injectionId), 'pending');
+  });
+}

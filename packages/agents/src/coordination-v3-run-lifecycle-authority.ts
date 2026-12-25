@@ -94,7 +94,10 @@ export class CoordinationV3RunLifecycleAuthority {
         scope_key: string; status: string; started_at: string | null;
         prompt_injection_state: string; provider_session_id: string | null;
       } | undefined;
-      if (!run) return {disposition:"ownership_changed"} as const;
+      if (!run || !this.scopeAuthority.recipientAuthorizedForActivationScope(input.projectId, input.agentId, run.scope_key) ||
+          (run.scope_key.startsWith("conversation:") && !this.sqlite.prepare(`
+            SELECT 1 FROM agents WHERE id=? AND project_id=? AND 'conversation:' || conversation_id=?
+          `).get(input.agentId, input.projectId, run.scope_key))) return {disposition:"ownership_changed"} as const;
       if (run.status !== "leased" || run.started_at !== null || run.provider_session_id !== null ||
           run.prompt_injection_state !== "not_injected" || this.sqlite.prepare(`
           SELECT 1 FROM provider_inputs WHERE scheduler_run_id=?
@@ -105,7 +108,8 @@ export class CoordinationV3RunLifecycleAuthority {
           LIMIT 1`).get(input.runId, input.runId, input.runId, input.injectionId)) return {disposition:"unsafe"} as const;
 
       const injection = this.sqlite.prepare(`
-        SELECT activation_ids_json FROM scheduler_prompt_injections WHERE id=? AND run_id=?
+        SELECT activation_ids_json FROM scheduler_prompt_injections
+        WHERE id=? AND run_id=? AND json_valid(activation_ids_json)
       `).get(input.injectionId, input.runId) as {activation_ids_json:string} | undefined;
       const members = this.sqlite.prepare(`
         SELECT a.id, json_extract(a.payload_json,'$.assetMaintenanceWait.since') AS since,
@@ -116,8 +120,10 @@ export class CoordinationV3RunLifecycleAuthority {
       `).all(input.runId, input.agentId, input.projectId, run.scope_key) as {
         id:string; since:string | null; attempt:number | null;
       }[];
-      const memberIds = new Set(injection ? JSON.parse(injection.activation_ids_json) as string[] : []);
-      if (!members.length || members.length !== memberIds.size ||
+      const membership: unknown = injection && JSON.parse(injection.activation_ids_json);
+      const memberIds = new Set(Array.isArray(membership) ? membership : []);
+      if (!Array.isArray(membership) || !members.length || members.length !== membership.length ||
+          members.length !== memberIds.size ||
           !members.every(member => memberIds.has(member.id)) ||
           this.sqlite.prepare("SELECT count(*) AS n FROM scheduler_run_activations WHERE run_id=?")
             .pluck().get(input.runId) !== members.length) return {disposition:"unsafe"} as const;
