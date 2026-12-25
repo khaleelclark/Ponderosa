@@ -14,7 +14,10 @@ export function assistantTaskTitle(outcome: string): string {
     const end = start + word[0].length;
     const hasNumber = /\p{Nd}/u.test(word[0]);
     if (start < headEnd && headEnd < end && (start > 0 || hasNumber)) headEnd = start;
-    if (start < tailStart && tailStart < end && (end < line.length || hasNumber)) tailStart = end;
+    if (start < tailStart && tailStart < end) {
+      if (end < line.length) tailStart = end;
+      else if (start > 0 || hasNumber) tailStart = start;
+    }
   }
 
   const head = line.slice(0, headEnd).trimEnd();
