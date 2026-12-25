@@ -1181,6 +1181,14 @@
       "lane": "web"
     },
     {
+      "path": "tests/files-results/asset-maintenance-delivery.test.mjs",
+      "feature": "files-results",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server workspaces; disposable SQLite and controlled provider; no provider account",
+      "origin": "Section 19C exact pre-dispatch attachment-maintenance return, owner release, lost wake and uncertainty controls"
+    },
+    {
       "path": "tests/files-results/asset-resource-cleanup.test.mjs",
       "lane": "server"
     },
