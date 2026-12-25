@@ -476,3 +476,209 @@ test('health and delivery report retained settings holds across restart and a fr
    assert.equal(f.turns.filter(turn => turn.agentId === george.id).length, 1);
  }, { startDrained: true, storeFactory: path => (store = new AgentStore(path)) });
 });
+
+test('pre-lease context reservations survive an independent acknowledged turn and a queued correction', { timeout: 45000 }, async t => {
+ let store, native, refusePreflight = false, deferRecheck = false, ownerId;
+ const unsubmitted = CoordinationV3Store.prototype.settingsTransitionUnsubmittedActivation;
+ t.mock.method(CoordinationV3Store.prototype, 'settingsTransitionUnsubmittedActivation', function (input) {
+   if (refusePreflight && input.agentId === ownerId) return false;
+   return unsubmitted.call(this, input);
+ });
+ const reservationHeld = CoordinationV3Store.prototype.settingsTransitionReservationHeld;
+ t.mock.method(CoordinationV3Store.prototype, 'settingsTransitionReservationHeld', function (input) {
+   if (deferRecheck && input.agentId === ownerId) return true;
+   return reservationHeld.call(this, input);
+ });
+ await withFixture(t, async f => {
+   const chat = await f.createChat('First admission reservation');
+   const agent = await f.createIdleAgent(chat, 'Reservation owner');
+   ownerId = agent.id;
+   const v3 = () => new CoordinationV3Store(store.sqlite);
+   const turns = async () => (await native.requests()).filter(row => row.method === 'turn/start');
+   const receipt = async sent => f.ok(await f.api('POST', '/api/conversations/' + chat.id + '/message-delivery-receipts',
+     { communicationEventIds: [sent.communicationEventId], activationIds: [] })).items[0].deliveryReceipts[0];
+   const finish = async (sent, count, answer) => {
+     const turn = await until(async () => (await turns())[count - 1], 'exact native turn starts');
+     await until(async () => (await receipt(sent)).eligibility?.state === 'acknowledged', 'exact turn acknowledged');
+     await native.sendTool('ponderosa_message', { text: answer }, { threadId: turn.params.threadId });
+     await until(async () => (await receipt(sent)).state === 'processed', 'exact turn finishes');
+   };
+   const marker = id => store.sqlite.prepare("SELECT source_id FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").get(id);
+   const attempts = id => store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(id);
+   const reconcile = () => {
+     const workspace = new WorkspaceStore(f.dataDir);
+     try {
+       reconcileSettingsTransitionReservations({ app: f.app, store, workspace, coordinationV3: v3(),
+         createOperationalNotification: () => undefined, resolveOperationalNotification: () => undefined });
+     } finally { workspace.close(); }
+   };
+
+   await finish(await f.send(agent.id, 'Establish accepted context.'), 1, 'Initial answer.');
+   assert.ok(store.resumeSessionState(agent.id), 'accepted native session remains reusable');
+   await until(() => store.providerCommandContextBoundary(agent.id), 'first Run has released its settled native boundary');
+   refusePreflight = true;
+   const old = await f.send(agent.id, 'Original instructions awaiting safe context.', { activeRunDelivery: 'queue' });
+   const oldId = (await receipt(old)).activationId;
+   const hold = await until(() => marker(oldId), 'real pre-lease reservation');
+   assert.deepEqual(attempts(oldId), []);
+   refusePreflight = false;
+   const acceptedHash = store.acceptedProviderSessionInput(agent.id).promptHash;
+   const freshGeneration = async (text, count) => {
+     // Control the maintenance ordering around a separately opened generation.
+     // Recheck only after the normal fresh Send commits its provider receipt.
+     deferRecheck = true;
+     await f.reopen();
+     assert.equal(store.clearResumeSession(agent.id, 'explicit_compaction'), true);
+     f.ok(await f.api('POST', '/api/deployment/resume'));
+     const fresh = await f.send(agent.id, text);
+     await finish(fresh, count, 'Independent answer.');
+     deferRecheck = false;
+   };
+   await freshGeneration('Independent question for the current context.', 2);
+   assert.notEqual(store.acceptedProviderSessionInput(agent.id).promptHash, acceptedHash);
+   reconcile();
+   assert.deepEqual(marker(oldId), hold, 'fresh acknowledged packet does not clear the older reservation');
+   assert.deepEqual(attempts(oldId), []);
+   await f.reopen();
+   assert.deepEqual(marker(oldId), hold);
+   assert.equal((await receipt(old)).canRetry, true);
+
+   f.ok(await f.api('POST', '/api/deployment/drain'));
+   const correction = 'Corrected instructions for the same queued message.';
+   f.ok(await f.api('PATCH', `/api/agents/${agent.id}/queued-messages/${oldId}`,
+     { text: correction, idempotencyKey: randomUUID() }));
+   reconcile();
+   assert.deepEqual(marker(oldId), hold, 'editing queued text preserves the exact old hold');
+   assert.equal(v3().peekNextRunnable(), undefined);
+   assert.equal((await receipt(old)).eligibility.reason, 'settings_transition');
+
+   const retryUrl = `/api/projects/${chat.projectId}/message-deliveries/${oldId}/retry`;
+   const key = 'existing-client-retry';
+   assert.equal(f.ok(await f.api('POST', retryUrl, { idempotencyKey: key })).activationId, oldId);
+   assert.equal(f.ok(await f.api('POST', retryUrl, { idempotencyKey: key })).replayed, true);
+   assert.equal(marker(oldId), undefined);
+   f.ok(await f.api('POST', '/api/deployment/resume'));
+   await finish(old, 3, 'Corrected instructions answered.');
+   assert.match(JSON.stringify((await turns())[2].params.input), new RegExp(correction));
+   assert.equal(attempts(oldId).length, 1);
+
+   refusePreflight = true;
+   const pending = await f.send(agent.id, 'A second pre-lease settings reservation.');
+   const pendingId = (await receipt(pending)).activationId;
+   await until(() => marker(pendingId), 'second real pre-lease reservation');
+   refusePreflight = false;
+   await freshGeneration('Another independent question.', 4);
+   f.ok(await f.api('POST', '/api/deployment/drain'));
+   reconcile();
+   assert.ok(marker(pendingId));
+   f.ok(await f.api('PATCH', `/api/agents/${agent.id}`, { role: 'Updated standing role.' }));
+   reconcile();
+   assert.equal(marker(pendingId), undefined, 'the relevant settings change permits preflight');
+   assert.ok(store.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_retry_pending'").get(pendingId));
+   assert.deepEqual(attempts(pendingId), [], 'a recheck grants no lease or steering');
+ }, { storeFactory: path => (store = new AgentStore(path)),
+   nativeAdapterForEngine: async root => (native = await inertCodex(root, { advertiseModels: true, uniqueThreads: true })).adapter });
+});
+
+test('an ambiguous acknowledged attempt is held in the same receipt and health after reopen', { timeout: 45000 }, async t => {
+ let store;
+ await withFixture(t, async f => {
+   const chat = await f.createChat('Ambiguous acknowledged delivery');
+   const agent = await f.createIdleAgent(chat, 'Delivery owner');
+   const v3 = () => new CoordinationV3Store(store.sqlite);
+   const body = { communicationEventIds: [], activationIds: [] };
+   const receipt = async () => f.ok(await f.api('POST', '/api/conversations/' + chat.id + '/message-delivery-receipts', body))
+     .items[0]?.deliveryReceipts[0];
+   f.plans.set(agent.id, [{ hold: true }]);
+   const sent = await f.send(agent.id, 'Do not replay an uncertain attempt.');
+   body.communicationEventIds.push(sent.communicationEventId);
+   const admitted = await until(async () => {
+     const item = await receipt();
+     return item?.eligibility?.state === 'acknowledged' && item;
+   }, 'acknowledged active attempt');
+   assert.equal(v3().recoverOrphanedRuns('replacement-worker').outcomeUnknown, 1);
+   await f.reopen();
+   const latest = await receipt();
+   assert.equal(latest.activationId, admitted.activationId);
+   assert.equal(latest.state, 'run_unconfirmed');
+   assert.equal(latest.eligibility?.reason, 'recovery_required');
+   const health = f.ok(await f.api('GET', '/api/conversations/' + chat.id + '/agent-health')).agents.find(item => item.agentId === agent.id);
+   assert.equal(health.deliveryQueue?.ready, 0);
+   assert.equal(health.deliveryQueue?.held, 1);
+   assert.ok(health.deliveryQueue.holds.some(hold => hold.reason === latest.eligibility.reason && hold.since === latest.eligibility.since));
+   const [row] = v3().activationDeliveryEligibility({ projectId: chat.projectId, activationIds: [admitted.activationId] });
+   assert.deepEqual(row?.eligibility, latest.eligibility);
+   assert.equal(v3().peekNextRunnable(), undefined);
+   assert.equal(v3().leaseNextRun({ workerId: 'must-stay-held', expectedActivationId: admitted.activationId }), undefined);
+   assert.equal(f.turns.length, 1);
+ }, { storeFactory: path => (store = new AgentStore(path)) });
+});
+
+test('a stale canonical refresh working copy is held in receipt, health and scheduler after reopen', { timeout: 45000 }, async t => {
+ const { canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256, pinCanonicalRefresh } =
+   await import('../../packages/agents/dist/coordination-v3-canonical-refresh.js');
+ let store;
+ await withFixture(t, async f => {
+   const chat = await f.createChat('Reviewed canonical refresh');
+   const agent = await f.createIdleAgent(chat, 'Refresh owner');
+   const scopeKey = 'conversation:' + chat.id, v3 = () => new CoordinationV3Store(store.sqlite);
+   f.ok(await f.api('POST', '/api/deployment/resume'));
+   await f.send(agent.id, 'Complete the original accepted context.');
+   await f.settled(agent.id);
+   await f.reopen();
+   f.ok(await f.api('PUT', `/api/agents/${agent.id}/capabilities`,
+     { revision: 0, restrictedCapabilityIds: ['browser.interact'] }));
+   const sent = await f.send(agent.id, 'Queued exact continuation of the reviewed context.', { activeRunDelivery: 'queue' });
+   const receipt = async () => f.ok(await f.api('POST', '/api/conversations/' + chat.id + '/message-delivery-receipts',
+     { communicationEventIds: [sent.communicationEventId], activationIds: [] })).items[0].deliveryReceipts[0];
+   const { activationId } = await receipt();
+   const source = store.sqlite.prepare(`SELECT id, fencing_token, provider_session_id FROM scheduler_runs
+     WHERE agent_id=? AND status='completed' AND prompt_injection_state='injected'`).get(agent.id);
+   assert.ok(source?.provider_session_id);
+   const now = new Date().toISOString(), rolloverId = randomUUID();
+   // Install the exact durable boundary a successful canonical retirement
+   // leaves. Keep the normal receipt, health, restart and scheduler paths.
+   assert.equal(store.clearResumeSession(agent.id, 'explicit_compaction'), true);
+   store.sqlite.transaction(() => {
+     store.sqlite.prepare(`INSERT INTO context_rollovers
+       (id,project_id,agent_id,state,old_provider_session_id,provider_session_generation,detected_occupancy,threshold,
+        low_water_mark,compaction_cutoff_ordinal,compaction_cutoff_event_id,recent_tail_event_ids_json,recent_tail_hashes_json,
+        source_run_id,source_activation_ids_json,scope_key,created_at,updated_at,terminal_at,cycle_number,
+        completion_reason,continuation_ready_at,conversation_id)
+       VALUES (?,?,?,'completed',?,?,0,1,0,1,'cut','[]','[]',?,'[]',?,?,?,?,1,'no_continuation_required',?,?)`)
+       .run(rolloverId, chat.projectId, agent.id, source.provider_session_id, source.provider_session_id,
+         source.id, scopeKey, now, now, now, now, chat.id);
+     const deliverySha256 = canonicalRefreshDeliverySha256(store.sqlite, activationId);
+     const policySha256 = canonicalRefreshPolicySha256(store.sqlite, agent.id, 'codex');
+     assert.ok(deliverySha256 && policySha256);
+     pinCanonicalRefresh(store.sqlite, { rolloverId, activationId, agentId: agent.id, sourceFence: source.fencing_token,
+       engineId: 'codex', deliverySha256, policySha256 });
+   })();
+   assert.equal(v3().assertCanonicalRefreshDispatch({ projectId: chat.projectId, agentId: agent.id, scopeKey, activationIds: [activationId] }), true);
+   assert.equal(v3().peekNextRunnable()?.activationId, activationId);
+   const workingCopy = store.getAgent(agent.id).workingCopy;
+   const staleCopyId = 'copy:' + randomUUID();
+   const changedCopy = { id: staleCopyId, mode: 'separate_git', state: 'unavailable',
+     rootPath: join(f.dataDir, 'fixture-working-copy'), branch: 'fixture-copy',
+     failure: 'Controlled working-copy identity change.', updatedAt: now };
+   assert.equal(store.updateAgentWorkingCopy(agent.id, changedCopy).workingCopy.id, staleCopyId);
+   await f.reopen();
+   assert.equal(store.getAgent(agent.id).workingCopy.id, staleCopyId);
+   assert.equal(v3().peekNextRunnable(), undefined);
+   assert.equal(v3().leaseNextRun({ workerId: 'stale-refresh', expectedActivationId: activationId }), undefined);
+   const [scoped] = v3().activationDeliveryEligibility({ projectId: chat.projectId, scopeKey, activationIds: [activationId] });
+   assert.equal(scoped.eligibility.state, 'held');
+   const delivery = await receipt();
+   assert.equal(delivery.activationId, activationId);
+   assert.equal(delivery.state, 'queued');
+   assert.deepEqual({ state: delivery.eligibility.state, reason: delivery.eligibility.reason },
+     { state: 'held', reason: 'scheduler_hold' });
+   assert.equal(delivery.canRetry, undefined);
+   const health = f.ok(await f.api('GET', '/api/conversations/' + chat.id + '/agent-health')).agents.find(item => item.agentId === agent.id);
+   assert.equal(health.deliveryQueue.ready, 0);
+   assert.deepEqual(health.deliveryQueue.holds, [{ reason: 'scheduler_hold', count: 1, since: delivery.eligibility.since }]);
+   assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(activationId).n, 0);
+   assert.equal(store.updateAgentWorkingCopy(agent.id, workingCopy).workingCopy.id, workingCopy.id);
+   assert.equal(v3().peekNextRunnable()?.activationId, activationId);
+ }, { startDrained: true, storeFactory: path => (store = new AgentStore(path)) });
+});

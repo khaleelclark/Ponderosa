@@ -481,7 +481,7 @@ export class CoordinationV3ContextRecoveryAuthority {
       if(deliveryRetry){
         this.sqlite.prepare(`INSERT INTO activation_sources(activation_id,source_kind,source_id)
           VALUES(?,'settings_transition_release',?)`).run(deliveryRetry,recovery.progress!.reconstructionPredecessorRolloverId);
-        this.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind IN ('settings_transition_reservation_wait','interrupted_provider_switch')")
+        this.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind IN ('settings_transition_reservation_wait','settings_transition_reservation_config','interrupted_provider_switch')")
           .run(deliveryRetry);
       }
       this.sqlite.prepare("UPDATE provider_context_recovery_requests SET state='dismissed',dismissed_at=?,progress_json=? WHERE id=? AND state='unsupported_fenced'")

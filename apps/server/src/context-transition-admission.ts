@@ -123,7 +123,7 @@ const transitionToolContracts = [false, true].map(memory => [false, true].map(co
 
 type TransitionEvidenceContext = Pick<TransitionContext,"store"|"workspace"|"engineAuthStatuses"> & { app: Parameters<typeof localMemoryFor>[0] };
 
-export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string,claimReturn = false):string{
+export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string,mode: "evidence" | "claim_return" | "reservation" = "evidence"):string{
  const {app,store,workspace}=ctx,agent=store.getAgent(agentId),chat=agent&&store.getConversation(agent.conversationId),
   project=agent&&store.getChatContext(agent.conversationId),memory=localMemoryFor(app),session=store.resumeSessionState(agentId);
  const row=store.sqlite.prepare('SELECT payload_json,state,scope_key,kind FROM agent_activations WHERE id=? AND project_id=? AND agent_id=?').get(activationId,projectId,agentId) as {scope_key:string;kind:string}|undefined;
@@ -138,12 +138,13 @@ export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick
  const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
  const unsettled=row&&unsettledSettingsTransitionPredecessor(store.sqlite,projectId,agentId,row.scope_key,activationId);
  // Recheck held Requests now that settings handoff authorization also verifies recovered canceled turns.
- const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v2':row?.kind==='coordination_request'?'settings-transition.v6':'settings-transition.v3',currentTools,contractEvidence,claimReturn && row ? {...row,state:'pending'} : row,session,
+ const settings=[
   agent&&[agent.id,agent.projectId,agent.conversationId,agent.managerAgentId,agent.role,agent.activeEngine,agent.model,agent.effort,agent.speed,agent.workingCopy,agent.presetSnapshot],
   project&&[project.id,project.hostPath,project.instructions,project.defaultEngine,project.defaultModel,project.defaultEffort],
   [prefs.globalInstructions,prefs.profile,prefs.engineDefaults,prefs.contextRolloverTokens,prefs.contextRolloverWindowFraction,prefs.claudeModelOptions,prefs.connectedToolApprovals],
-  grant,policies,recovery,store.stoppedProviderSessionBoundary(agentId),
-  unsettled];
+  grant,policies];
+ const fingerprint=[row?.kind==='human_message'?'settings-transition.direct-evidence.v2':row?.kind==='coordination_request'?'settings-transition.v6':'settings-transition.v3',currentTools,contractEvidence,mode==='claim_return' && row ? {...row,state:'pending'} : row,session,
+  ...settings,recovery,store.stoppedProviderSessionBoundary(agentId),unsettled];
  if(unsettled&&agent&&session?.toolContractHash) {
   const auth=ctx.engineAuthStatuses?.snapshot(agent.activeEngine);
   fingerprint.push([auth?.state,auth?.authenticated,auth?.billingMode,Boolean(auth?.diagnosticFailure)],
@@ -166,7 +167,11 @@ export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick
   if(boundary && independentProviderSwitchInput(store,agent,activationId,boundary.resumesNative))
    fingerprint.push('interrupted-provider-boundary',boundary.sourceRunId,boundary.sourceFence);
  }
- return createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex');
+ const evidenceHash=createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex');
+ // A stable settings pin can authorize a recheck after an independent turn
+ // changed the accepted packet. The packet alone cannot authorize it.
+ if(mode!=='reservation'||!agent||!project||grant==='unavailable'||policies==='unavailable')return evidenceHash;
+ return evidenceHash+':'+createHash('sha256').update(JSON.stringify([currentTools,...settings])).digest('hex');
 }
 function contextIncidentKey(projectId:string,agentId:string,scope:string|undefined,session:string|undefined,run:string|undefined,fence:number|undefined):string {
  return `settings-transition:${createHash('sha256').update(JSON.stringify([projectId,agentId,scope,session,run,fence])).digest('hex')}`;
@@ -235,7 +240,7 @@ export function returnSettingsContractClaim(ctx: TransitionEvidenceContext & Pic
    const activation=coordinationV3.activation(activationId,input.projectId);
    if(!activation || activation.agentId!==input.agentId || !['pending','retry_pending'].includes(activation.state))continue;
    // Both return paths share a budget even if the prepared return changes pending to retry_pending.
-   const fingerprint=transitionFingerprint(ctx,input.projectId,input.agentId,activationId,true);
+   const fingerprint=transitionFingerprint(ctx,input.projectId,input.agentId,activationId,"claim_return");
    const prior=store.sqlite.prepare(`SELECT source_id FROM activation_sources
     WHERE activation_id=? AND source_kind='settings_transition_claim_returns'`).get(activationId) as {source_id:string}|undefined;
    const [previous,count]=prior?.source_id.split(':')??[];
@@ -245,7 +250,7 @@ export function returnSettingsContractClaim(ctx: TransitionEvidenceContext & Pic
    store.sqlite.prepare("INSERT INTO activation_sources VALUES (?,'settings_transition_claim_returns',?)")
     .run(activationId,`${fingerprint}:${attempts}`);
    if(attempts<3 || !coordinationV3.holdSettingsTransitionReservation({
-    ...input,activationId,fingerprint:transitionFingerprint(ctx,input.projectId,input.agentId,activationId),
+    ...input,activationId,fingerprint:transitionFingerprint(ctx,input.projectId,input.agentId,activationId,"reservation"),
    }))continue;
    store.sqlite.prepare("UPDATE agent_activations SET last_delivery_error=? WHERE id=?").run(repeatedClaimReturnReason,activationId);
   }
@@ -309,7 +314,7 @@ function releaseIncompatibleHandoffs(store: AgentStore): void {
    db.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
     VALUES(?,'settings_transition_release',?),(?,'settings_transition_retry_pending','preflight')`)
     .run(item.id,item.rollover_id,item.id);
-   db.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").run(item.id);
+   db.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind IN ('settings_transition_reservation_wait','settings_transition_reservation_config')").run(item.id);
   }
  })();
 }
@@ -392,7 +397,7 @@ export function reconcileSettingsTransitionReservations(ctx:TransitionContext, p
   // The notification pass still settles cancelled work. Its reservation has nothing to recheck.
   if(row.state==='cancelled')continue;
   const stillHeld=ctx.coordinationV3.settingsTransitionReservationHeld({
-   projectId:row.project_id,agentId:row.agent_id,activationId:row.id,fingerprint:transitionFingerprint(ctx,row.project_id,row.agent_id,row.id),
+   projectId:row.project_id,agentId:row.agent_id,activationId:row.id,fingerprint:transitionFingerprint(ctx,row.project_id,row.agent_id,row.id,"reservation"),
   });
   if(row.last_delivery_error===repeatedClaimReturnReason){
    if(stillHeld){
@@ -552,11 +557,11 @@ export async function requestSettingsTransition(input: {
  if(priorLocalHold===currentFingerprint)return false;
  if(priorLocalHold)localHolds.delete(pending.id);
  const hold=(reason:string,internal=false):boolean=>{
-  try{const fingerprint=transitionFingerprint(input,pending.projectId,pending.agentId,pending.id);
+  try{const fingerprint=transitionFingerprint(input,pending.projectId,pending.agentId,pending.id,"reservation");
    const held=coordinationV3.holdSettingsTransitionReservation({projectId:pending.projectId,agentId:pending.agentId,activationId:pending.id,fingerprint})||
     coordinationV3.holdUncertainSettingsTransitionReservation({projectId:pending.projectId,agentId:pending.agentId,activationId:pending.id,scopeKey:candidate.scopeKey,fingerprint});
    if(held){localHolds.delete(pending.id);if(internal)app.log.info({agentId:pending.agentId,activationId:pending.id,condition:'contract_evidence_pending'},reason);try{transitionNotice(input,pending.projectId,pending.agentId,pending.id,reason,internal,internal);}catch{app.log.error({activationId:pending.id},'Context-review notice could not be recorded; the durable hold remains.');}}
-   else localHolds.set(pending.id,fingerprint);
+   else localHolds.set(pending.id,fingerprint.split(':')[0]!);
   }catch{localHolds.set(pending.id,currentFingerprint);app.log.error({activationId:pending.id},'Context hold could not be recorded; this work remains blocked locally.');}
   return false;
  };

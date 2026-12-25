@@ -614,7 +614,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
     const selected = [...latestByCommunication.values()].flatMap(recipients =>
       [...recipients.values()].map(({ activation }) => activation));
     const pendingEligibility = new Map(readSchedulerDeliveryEligibility(this.sqlite, {
-      projectId, activationIds: selected.filter(row => ["pending", "retry_pending", "attached"].includes(row.state)).map(row => row.id),
+      projectId, activationIds: selected.filter(row => ["pending", "retry_pending", "attached", "outcome_unknown"].includes(row.state)).map(row => row.id),
     }).map(row => [row.activationId, row.eligibility]));
     const heldRollovers = heldHumanRollovers(this.sqlite,projectId,selected.map(activation=>({
       activationId:activation.id,communicationEventId:activation.communication_event_id,
@@ -713,7 +713,8 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           if (["processed", "recovered", "cancelled"].includes(state)) {
             eligibility = { state: "finished", since: latestAttemptAt };
           } else if (state === "unconfirmed" || state === "run_unconfirmed" || activation.state === "outcome_unknown") {
-            eligibility = { state: "held", reason: settingsHold ? "settings_transition" : "recovery_required", since: latestAttemptAt };
+            eligibility = activation.state === "outcome_unknown" ? pendingEligibility.get(activation.id) : undefined;
+            eligibility ??= { state: "held", reason: settingsHold ? "settings_transition" : "recovery_required", since: latestAttemptAt };
           } else if (state === "failed" || state === "retry_exhausted") {
             eligibility = { state: "finished", since: latestAttemptAt };
           } else if (injection?.state === "acknowledged") {

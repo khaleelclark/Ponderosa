@@ -219,5 +219,5 @@ export function retrySettingsTransitionHold(db:Database.Database,activationId:st
     if(changed.changes!==1||handoff.changes!==1) throw Error('Settings transition changed before retry');
   }
   if (hold.reprepare || deferSteering && !hold.rolloverId) db.prepare("INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id) VALUES(?,'settings_transition_retry_pending','preflight')").run(activationId);
-  db.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").run(activationId);
+  db.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind IN ('settings_transition_reservation_wait','settings_transition_reservation_config')").run(activationId);
 }

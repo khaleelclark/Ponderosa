@@ -254,19 +254,27 @@ export class CoordinationV3ContextRolloverAuthority {
       .get(input.activationId,input.projectId,input.agentId,input.scopeKey));
   }
 
+  private recordSettingsTransitionReservation(activationId: string, fingerprint: string): void {
+    const [evidence, settings] = fingerprint.split(':');
+    const inserted = this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+      VALUES(?,'settings_transition_reservation_wait',?)`).run(activationId,evidence);
+    if (inserted.changes && settings) {
+      this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+        VALUES(?,'settings_transition_reservation_config',?)`).run(activationId,fingerprint);
+    }
+  }
+
   /** Record only an exact, provably unsubmitted activation. The fingerprint is
-   * caller-computed from the observed source session and effective settings;
-   * it is not a credential or a provider payload. */
+   * caller-computed from source evidence and a separate effective settings pin. */
   holdSettingsTransitionReservation(input: { projectId:string; agentId:string; activationId:string; fingerprint:string }): boolean {
-    if (!/^[a-f0-9]{64}$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
+    if (!/^[a-f0-9]{64}(?::[a-f0-9]{64})?$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
     return this.sqlite.transaction(() => {
       const pending=this.sqlite.prepare(`SELECT 1 FROM agent_activations a
         WHERE a.id=? AND a.agent_id=? AND a.project_id=?
           AND ${transitionUnsubmittedActivationSql('a')}`)
         .get(input.activationId,input.agentId,input.projectId);
       if (!pending) return false;
-      this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
-        VALUES(?,'settings_transition_reservation_wait',?)`).run(input.activationId,input.fingerprint);
+      this.recordSettingsTransitionReservation(input.activationId,input.fingerprint);
       return true;
     })();
   }
@@ -276,14 +284,13 @@ export class CoordinationV3ContextRolloverAuthority {
   holdUncertainSettingsTransitionReservation(input: {
     projectId:string;agentId:string;activationId:string;scopeKey:string;fingerprint:string;
   }): boolean {
-    if (!/^[a-f0-9]{64}$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
+    if (!/^[a-f0-9]{64}(?::[a-f0-9]{64})?$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
     return this.sqlite.transaction(() => {
       const queued=this.sqlite.prepare(`SELECT 1 FROM agent_activations a
         WHERE a.id=? AND a.project_id=? AND a.agent_id=? AND a.scope_key=? AND a.state IN ('pending','retry_pending')`)
         .get(input.activationId,input.projectId,input.agentId,input.scopeKey);
       if (!queued) return false;
-      this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
-        VALUES(?,'settings_transition_reservation_wait',?)`).run(input.activationId,input.fingerprint);
+      this.recordSettingsTransitionReservation(input.activationId,input.fingerprint);
       return true;
     })();
   }
@@ -291,44 +298,51 @@ export class CoordinationV3ContextRolloverAuthority {
   /** Re-evaluate only after the observed identity/settings fingerprint changes.
    * Uncertain rollover holds are independent and cannot be released here. */
   settingsTransitionReservationHeld(input: { projectId:string; agentId:string; activationId:string; fingerprint:string }): boolean {
-    if (!/^[a-f0-9]{64}$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
+    if (!/^[a-f0-9]{64}(?::[a-f0-9]{64})?$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
     return this.sqlite.transaction(() => {
-      const holds = this.sqlite.prepare(`SELECT a.state, held.source_id FROM activation_sources held
-        JOIN agent_activations a ON a.id=held.activation_id
+      const holds = this.sqlite.prepare(`SELECT a.state, held.source_id, substr(config.source_id,66) AS settings
+        FROM activation_sources held JOIN agent_activations a ON a.id=held.activation_id
+        LEFT JOIN activation_sources config ON config.activation_id=held.activation_id
+          AND config.source_kind='settings_transition_reservation_config' AND substr(config.source_id,1,64)=held.source_id
         WHERE a.id=? AND a.agent_id=? AND a.project_id=?
           AND held.source_kind='settings_transition_reservation_wait'`)
-        .all(input.activationId,input.agentId,input.projectId) as {state:string;source_id:string}[];
+        .all(input.activationId,input.agentId,input.projectId) as {state:string;source_id:string;settings:string|null}[];
       if (!holds.length) return false;
       const held = ['pending','retry_pending','attached','outcome_unknown'].includes(holds[0]!.state);
-      // An unchanged hold cannot release work. Only a changed fingerprint
-      // needs the historical proof, including ambiguous steering attempts.
-      if (!held || holds.every(hold => hold.source_id === input.fingerprint)) return held;
+      const [evidence, settings] = input.fingerprint.split(':');
+      if (!held || holds.some(hold => hold.source_id === evidence && (!hold.settings || hold.settings === settings))) return held;
+      const settingsChanged = Boolean(settings && holds.every(hold => hold.settings && hold.settings !== settings));
+      // An edited queue entry or a later provider turn can change the evidence
+      // without resolving the configuration that blocked this activation.
       const pending=this.sqlite.prepare(`SELECT 1 FROM agent_activations a
         WHERE a.id=? AND a.agent_id=? AND a.project_id=?
           AND ${transitionUnsubmittedActivationSql('a')}
-          -- A newer accepted turn changes the fingerprint, but says nothing
-          -- about the authority to resume this earlier attempt.
-          AND NOT EXISTS (
-            SELECT 1 FROM scheduler_run_activations prior_source
-            JOIN scheduler_runs prior ON prior.id=prior_source.run_id
-              AND prior.agent_id=a.agent_id AND prior.project_id=a.project_id AND prior.scope_key=a.scope_key
-            JOIN scheduler_runs newer ON newer.agent_id=prior.agent_id AND newer.project_id=prior.project_id
-              AND newer.fencing_token>prior.fencing_token
-            JOIN scheduler_prompt_injections accepted ON accepted.run_id=newer.id
-              AND accepted.kind='turn' AND accepted.state='acknowledged'
-            WHERE prior_source.activation_id=a.id
-          )`)
-        .get(input.activationId,input.agentId,input.projectId);
+          AND (? OR (
+            NOT EXISTS (SELECT 1 FROM activation_sources edit WHERE edit.activation_id=a.id
+              AND edit.source_kind='queued_message_revision')
+            AND NOT EXISTS (
+              SELECT 1 FROM scheduler_runs newer
+              LEFT JOIN scheduler_prompt_injections accepted ON accepted.run_id=newer.id AND accepted.kind='turn'
+              WHERE newer.agent_id=a.agent_id AND newer.project_id=a.project_id
+                AND ((newer.status IN ('leased','running') AND newer.created_at>=a.created_at)
+                  OR accepted.acknowledged_at>=a.created_at OR accepted.submitted_at>=a.created_at
+                  OR EXISTS (
+                    SELECT 1 FROM scheduler_run_activations prior_source
+                    JOIN scheduler_runs prior ON prior.id=prior_source.run_id
+                      AND prior.agent_id=a.agent_id AND prior.project_id=a.project_id AND prior.scope_key=a.scope_key
+                    WHERE prior_source.activation_id=a.id AND newer.fencing_token>prior.fencing_token
+                      AND accepted.state='acknowledged'
+                  ))
+            )
+          ))`)
+        .get(input.activationId,input.agentId,input.projectId,Number(settingsChanged));
       if (!pending) return true;
-      const removed=this.sqlite.prepare(`DELETE FROM activation_sources WHERE activation_id=?
-        AND source_kind='settings_transition_reservation_wait' AND source_id<>?`).run(input.activationId,input.fingerprint);
-      const stillHeld=Boolean(this.sqlite.prepare(`SELECT 1 FROM activation_sources WHERE activation_id=?
-        AND source_kind='settings_transition_reservation_wait' AND source_id=?`).get(input.activationId,input.fingerprint));
-      // A changed fingerprint permits a fresh admission check, not steering the
-      // old Run before that check has established the new context is safe.
-      if(removed.changes&&!stillHeld)this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+      this.sqlite.prepare(`DELETE FROM activation_sources WHERE activation_id=?
+        AND source_kind IN ('settings_transition_reservation_wait','settings_transition_reservation_config')`).run(input.activationId);
+      // Force full preflight after release and keep the old Run off the steering path.
+      this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
         VALUES(?,'settings_transition_retry_pending','preflight')`).run(input.activationId);
-      return stillHeld;
+      return false;
     })();
   }
 

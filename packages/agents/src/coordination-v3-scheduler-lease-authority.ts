@@ -1,6 +1,6 @@
 import { branchAdmissionHoldActivationSql } from "./branch-admission-hold.js";
 import { assistantMemoryRefreshUnsubmittedSql } from "./coordination-v3-transition-unsubmitted.js";
-import { assertCanonicalRefreshDispatch, canonicalRefreshLeaseSql } from "./coordination-v3-canonical-refresh.js";
+import { assertCanonicalRefreshDispatch, canonicalRefreshCandidateEligible, canonicalRefreshLeaseSql, hasCanonicalRefreshReviewSql } from "./coordination-v3-canonical-refresh.js";
 import { chatArchiveActivationSql } from "./chat-archive.js";
 import {settingsTransitionActivationHoldSql} from './coordination-v3-settings-transition-hold.js';
 import { ReviewedSteeringAuthority } from "./coordination-v3-reviewed-steering.js";
@@ -13,7 +13,7 @@ import { stableJson } from "./coordination-v3-canonical-json.js";
 import { PRIORITY } from "./coordination-v3-activation.js";
 import { interruptedProviderSwitchSourceIds, openWorkerQuestionSql, wakesInterruptedProviderWork } from "./coordination-v3-task-lineage.js";
 import type { CoordinationV3ActivationLifecycleAuthority } from "./coordination-v3-activation-lifecycle-authority.js";
-import type { CoordinationV3RuntimeScopeAuthority } from "./coordination-v3-runtime-scope-authority.js";
+import { CoordinationV3RuntimeScopeAuthority } from "./coordination-v3-runtime-scope-authority.js";
 import type { CoordinationV3StoreSupport } from "./coordination-v3-store-support.js";
 import type { SchedulerLease } from "./coordination-v3-types.js";
 import {
@@ -171,6 +171,7 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
   const now = input.now ?? new Date().toISOString();
   const rows = sqlite.prepare(`
     SELECT a.id, a.agent_id, a.scope_key, a.state, a.updated_at, a.available_at,
+      ${hasCanonicalRefreshReviewSql("a")} AS canonical_review,
       json_extract(a.payload_json,'$.dispatch.engine') AS engine,
       (SELECT COALESCE(json_extract(runtime.payload_json,'$.communication.eventId'), runtime.id)
        FROM activation_sources source JOIN runtime_communications runtime ON runtime.id=source.source_id
@@ -179,6 +180,7 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
       CASE
         WHEN a.state='attached' THEN NULL
         WHEN ${settingsTransitionActivationHoldSql("a")} THEN 'settings_transition'
+        WHEN a.state='outcome_unknown' THEN 'recovery_required'
         WHEN ${pausedActivationSql} THEN 'scope_paused'
         WHEN NOT (${noActiveRunSql}) THEN 'current_run'
         WHEN (1=1 ${runnableActivationSql(sqlite)}) THEN NULL
@@ -192,7 +194,7 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
         WHERE chat.id=substr(a.scope_key,14) AND a.scope_key='conversation:'||chat.id AND chat.project_id=a.project_id
           AND NOT EXISTS (SELECT 1 FROM conversation_deletion_receipts deleted WHERE deleted.conversation_id=chat.id)
       ))
-      AND a.state IN ('pending','retry_pending','attached')
+      AND a.state IN ('pending','retry_pending','attached','outcome_unknown')
       AND NOT EXISTS (SELECT 1 FROM activation_delivery_retry_lineage retry WHERE retry.predecessor_activation_id=a.id)
       ${input.scopeKey ? "AND a.scope_key=@scopeKey" : ""}
       ${input.agentIds ? "AND a.agent_id IN (SELECT value FROM json_each(@agentIds))" : ""}
@@ -202,19 +204,25 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
     now, projectId: input.projectId, scopeKey: input.scopeKey,
     agentIds: JSON.stringify(input.agentIds ?? []), activationIds: JSON.stringify(input.activationIds ?? []),
   }) as { id: string; agent_id: string; scope_key: string; state: string; updated_at: string; available_at: string;
-    engine: string | null; delivery_key: string | null; reason: DeliveryEligibilityDto["reason"] | null }[];
-  return rows.map(row => ({
-    activationId: row.id, agentId: row.agent_id, scopeKey: row.scope_key,
-    ...(row.engine ? { engine: row.engine } : {}),
-    ...(row.delivery_key ? { deliveryKey: row.delivery_key } : {}),
-    eligibility: {
-      since: row.updated_at,
-      ...(row.state === "attached" ? { state: "attached" as const }
-        : row.reason ? { state: "held" as const, reason: row.reason }
-        : row.available_at > now ? { state: "timed" as const, nextAt: row.available_at }
-        : { state: "ready" as const }),
-    },
-  }));
+    canonical_review: number; engine: string | null; delivery_key: string | null; reason: DeliveryEligibilityDto["reason"] | null }[];
+  const scope = new CoordinationV3RuntimeScopeAuthority(sqlite);
+  return rows.map(row => {
+    const candidate = { activationId: row.id, agentId: row.agent_id, scopeKey: row.scope_key };
+    const reason = row.reason ?? (row.state !== "attached" && row.canonical_review &&
+      !canonicalRefreshCandidateEligible(sqlite, scope, { ...candidate, projectId: input.projectId }) ? "scheduler_hold" : undefined);
+    return {
+      ...candidate,
+      ...(row.engine ? { engine: row.engine } : {}),
+      ...(row.delivery_key ? { deliveryKey: row.delivery_key } : {}),
+      eligibility: {
+        since: row.updated_at,
+        ...(row.state === "attached" ? { state: "attached" as const }
+          : reason ? { state: "held" as const, reason }
+          : row.available_at > now ? { state: "timed" as const, nextAt: row.available_at }
+          : { state: "ready" as const }),
+      },
+    };
+  });
 }
 
 export type AssistantForegroundPreference = (acknowledgementId: string, questionId: string, now: string) => boolean;
@@ -452,14 +460,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
           projectId:candidate.project_id, scopeKey:candidate.scope_key,
           ...(candidate === question ? {deferredAcknowledgements:acknowledgements.map(ack=>ack.activation_id)} : {}),
           ...(candidate === relief ? {relief: candidate.urgent ? "urgent" as const : "routine" as const} : {})};
-        try {
-          assertCanonicalRefreshDispatch(this.sqlite, this.runtimeScopeAuthority, {
-            ...next, activationIds: [next.activationId],
-          });
-          return next;
-        } catch {
-          // A stale review cannot take an eligible turn away.
-        }
+        if (canonicalRefreshCandidateEligible(this.sqlite, this.runtimeScopeAuthority, next)) return next;
       }
       excludedAgentIds.push(first.agent_id);
     }
