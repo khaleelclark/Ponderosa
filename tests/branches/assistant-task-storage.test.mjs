@@ -1482,8 +1482,35 @@ for (const supported of [true,false]) test(`STRESS716-STEER exact native correct
         f.ok(await f.tool(current,'ponderosa_update_request',{text:'Original rent evidence'}));
       }
       current.finish();
-      if (!supported) await until(()=>f.turns.some(turn=>turn.agentId===worker.recipientAgentId &&
-        turn.input.prompt.includes(input.text)),'next Run gets the refused live steer');
+      if (!supported) {
+        const attempts = () => f.turns.filter(turn=>turn.agentId===worker.recipientAgentId && turn.input.prompt.includes(input.text));
+        await until(()=>attempts().length,'next Run gets the refused live steer');
+        const delivered = await until(()=>store.sqlite.prepare(`
+          SELECT a.id AS activationId, run.id AS runId FROM activation_sources source
+          JOIN agent_activations a ON a.id=source.activation_id
+          JOIN scheduler_run_activations attached ON attached.activation_id=a.id
+          JOIN scheduler_runs run ON run.id=attached.run_id
+          JOIN scheduler_prompt_injections injection ON injection.run_id=run.id
+          JOIN prompt_injection_members member ON member.injection_id=injection.id AND member.activation_id=a.id
+          WHERE source.source_kind='request' AND source.source_id=? AND run.agent_id=?
+            AND injection.kind='turn' AND injection.state='acknowledged'
+        `).get(correction.requestId,worker.recipientAgentId),'acknowledged correction turn');
+        const packet = store.getProviderInput(delivered.runId, true);
+        assert.deepEqual(packet.sourceManifest.activationIds,[delivered.activationId]);
+        assert.ok(packet.exactPrompt.includes(input.text));
+        assert.equal(independentReader.getRequest(rentRequest).state,'completed');
+        assert.equal(independentReader.getRequest(correction.requestId).state,'open');
+        const resumed = f.sessions.get(worker.recipientAgentId);
+        f.ok(await f.tool(resumed,'ponderosa_update_request',{requestId:correction.requestId,text:'Corrected rent evidence'}));
+        resumed.finish();
+        await until(()=>store.sqlite.prepare("SELECT status FROM scheduler_runs WHERE id=?").get(delivered.runId)?.status==='completed',
+          'the exact fallback Run completes');
+        assert.equal(independentReader.getRequest(correction.requestId).state,'completed');
+        assert.equal(attempts().length,1,'the correction reached exactly one fallback turn');
+        assert.deepEqual((await tasks()).filter(task=>task.id!==ids[0]).map(({id,revision,outcome})=>({id,revision,outcome})),before);
+        t.diagnostic(JSON.stringify({originalRequest:rentRequest,correctionRequest:correction.requestId,
+          revision:correction.revision,activationId:delivered.activationId,runId:delivered.runId,fallbackTurns:attempts().length}));
+      }
       assert.equal(f.steers.filter(steer=>steer.input.prompt.includes(input.text)).length,1);
     }, {
       storeFactory:dataDir=>(store=new AgentStore(dataDir)),

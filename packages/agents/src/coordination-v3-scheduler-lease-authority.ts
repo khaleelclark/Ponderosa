@@ -394,14 +394,10 @@ export class CoordinationV3SchedulerLeaseAuthority {
     if (capacity.limit <= 1 || remaining > 1) return {};
     const owner = capacity.owner();
     if (!owner) return {};
+    // The owner cannot lease another Run until this slot is released.
     const usingHeadroom = this.sqlite.prepare(`
-      SELECT 1 FROM scheduler_runs r
-      JOIN scheduler_run_activations member ON member.run_id=r.id
-      JOIN agent_activations a ON a.id=member.activation_id
-      WHERE r.agent_id=? AND r.scope_key=? AND r.status IN ('leased','running')
-        AND ((${assistantForegroundSql('a')}
-          AND json_type(a.payload_json,'$.assistantAcknowledgementTaskId') IS NULL) OR (${decisionResponseSql}))
-      LIMIT 1
+      SELECT 1 FROM scheduler_runs
+      WHERE agent_id=? AND scope_key=? AND status IN ('leased','running') LIMIT 1
     `).get(owner.agentId, owner.scopeKey);
     return usingHeadroom ? {} : {reservedFor:owner};
   }
