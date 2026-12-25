@@ -671,6 +671,7 @@ export function startProviderRunExecution(
             availableRuntimeTools,
             messageCapability,
             () => agentMessageCapabilities.get(messageCapability),
+            context.opts.managedBrowserPolicy?.mode === "off",
           ),
           handleElicitation: async (request, requestSignal) => {
             // Persistent provider sessions outlive the Run that opened them,

@@ -11,6 +11,16 @@ import {BrowserObservationBuffer} from '../../apps/server/dist/browser-observati
 import {chatBrowserOwnerId} from '../../packages/core/dist/index.js';
 import {createProviderDynamicToolHandler} from '../../apps/server/dist/routes/provider-dynamic-tool-handler.js';
 
+test('managed browser off refuses stale native tool names before route dispatch', async () => {
+  const handler = createProviderDynamicToolHandler({ inject() { assert.fail('disabled tool dispatched'); } },
+    [], 'fixture-run', undefined, true);
+  const result = await handler({ name: 'ponderosa_browser_open', id: 'stale-call', arguments: {} });
+  assert.equal(result.success, false);
+  assert.deepEqual(JSON.parse(result.text), {
+    statusCode: 503, code: 'managed_browser_disabled', error: 'Managed browsing is disabled on this installation.',
+  });
+});
+
 test('browser screenshot forwards the PNG as an image and keeps the artifact receipt in text', async () => {
   const name='ponderosa_browser_screenshot';
   const png=Buffer.from('89504e470d0a1a0a','hex');

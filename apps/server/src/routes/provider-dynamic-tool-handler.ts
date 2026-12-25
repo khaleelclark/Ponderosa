@@ -19,6 +19,7 @@ import {
 } from "@ponderosa/core";
 import type { FastifyInstance } from "fastify";
 import type { AgentMessageCapability } from "../app-contracts.js";
+import { managedBrowserDisabled } from "../browser-security.js";
 
 export const COMPUTER_USE_DISPATCH_HEADER = "x-ponderosa-computer-use-dispatch";
 const computerUseDispatches = new Map<string, AgentMessageCapability>();
@@ -35,8 +36,12 @@ export function createProviderDynamicToolHandler(
   availableRuntimeTools: RuntimeDynamicToolSpec[],
   messageCapability: string,
   currentCapability?: () => AgentMessageCapability | undefined,
+  managedBrowserOff = false,
 ): RuntimeDynamicToolHandler {
   return async (call) => {
+    if (managedBrowserOff && call.name.startsWith("ponderosa_browser_")) {
+      return { success: false, text: JSON.stringify({ statusCode: 503, ...managedBrowserDisabled }) };
+    }
     if (!availableRuntimeTools.some((tool) => tool.name === call.name)) {
       return { success: false, text: `Unavailable Ponderosa tool for this Run: ${call.name}` };
     }
