@@ -1316,16 +1316,16 @@ export class CodexAppServerSession implements RuntimeSession {
         expectedTurnId: turnId,
         input: content,
         ...(input.clientMessageId ? { clientUserMessageId: input.clientMessageId } : {}),
-      }, null);
+      });
       return { status: "accepted", turnId: response.turnId };
     } catch (error) {
       const rpcError = error && typeof error === "object" && "rpcError" in error
         ? (error as { rpcError?: { data?: unknown; message?: string } }).rpcError : undefined;
-      const serialized = JSON.stringify(rpcError?.data ?? "");
-      if (/activeTurnNotSteerable|not steerable/i.test(`${rpcError?.message ?? ""} ${serialized}`)) {
+      const refusal = object(object(object(rpcError?.data)?.codexErrorInfo)?.activeTurnNotSteerable);
+      if (refusal?.turnKind === "review" || refusal?.turnKind === "compact") {
         return { status: "not_steerable", deliveryEvidence: "rejected", reason: rpcError?.message };
       }
-      if (/no active turn|turn.*not found|expectedTurnId/i.test(`${rpcError?.message ?? ""} ${serialized}`)) {
+      if (rpcError?.message === "no active turn to steer") {
         if (this.activeTurnId === turnId) this.activeTurnId = undefined;
         return { status: "turn_ended", deliveryEvidence: "rejected", reason: rpcError?.message };
       }

@@ -460,7 +460,6 @@ export class CoordinationV3RunLifecycleAuthority {
     this.sqlite.transaction(() => {
       const run = this.support.getFencedRun(runId, fence);
       if (run.status !== 'running' && run.status !== 'leased') throw new Error("Run no longer owns completion");
-      returnPendingSteering(this.sqlite,runId,now);
       const unsettled = (this.sqlite.prepare(`
         SELECT COUNT(*) AS count FROM scheduler_prompt_injections
         WHERE run_id = ? AND state IN ('pending', 'submitted')

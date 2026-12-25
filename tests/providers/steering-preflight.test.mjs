@@ -109,8 +109,7 @@ test('Claude steering requires the matching opening echo on the active stream', 
   assert.equal(writes.length, 0);
   runtime.attestedInputId = 'opening';
   assert.equal(runtime.activeSteeringTurn(), 'opening');
-  assert.equal((await runtime.steer(steering)).status, 'accepted');
-  assert.equal(writes.length, 1);
+  assert.equal(writes.length, 0);
 });
 
 test('Codex refuses an account update after read and before steering writes', async () => {
@@ -132,7 +131,61 @@ test('Codex refuses an account update after read and before steering writes', as
       beforeSubmit: () => { submitted = true; },
     });
     assert.equal(result.status, 'not_active');
+    assert.equal(result.deliveryEvidence, 'not_written');
     assert.equal(submitted, false);
     assert.deepEqual(f.calls, ['account/read']);
+  } finally { f.dispose(); }
+});
+
+for (const echo of ['matching', 'wrong input', 'wrong session', 'missing']) {
+  test(`Claude steering requires the exact provider echo, including ${echo}`, async () => {
+    const frames = [];
+    const runtime = claude(ClaudeStreamSession.prototype.writeInputFrame);
+    runtime.child = { stdin: { write: (line, done) => { frames.push(JSON.parse(line)); done(); } } };
+    runtime.isAlive = () => true;
+    runtime.activeInputId = runtime.attestedInputId = 'opening';
+    let commits = 0;
+    const result = runtime.steer({
+      ...input(() => {}), expectedOpeningTurnId: 'opening', onVerifiedInput: () => { commits++; },
+    });
+    const settled = result.then(row => row.status, () => 'unconfirmed');
+    assert.equal(frames.length, 1);
+    assert.equal(commits, 0, 'A local stdin callback is insufficient');
+    if (echo !== 'missing') {
+      const observed = { ...frames[0], isReplay: true, parent_tool_use_id: null };
+      if (echo === 'wrong input') observed.uuid = 'another-injection';
+      if (echo === 'wrong session') observed.session_id = 'previous-stream';
+      async function* stream() { yield JSON.stringify(observed) + '\n'; }
+      for await (const _frame of runtime.mediaReplayFraming().parse(stream())) {}
+    }
+    if (echo === 'matching') {
+      assert.equal(await settled, 'accepted');
+      assert.equal(commits, 1);
+    } else {
+      assert.equal(commits, 0);
+      runtime.steeringInput.expire();
+      assert.equal(await settled, 'unconfirmed');
+    }
+  });
+}
+
+test('Codex preserves uncertainty when an RPC error only mentions the expected turn', async () => {
+  const f = await codex();
+  try {
+    f.session.rpc.request = async () => {
+      throw Object.assign(Error('could not confirm expectedTurnId'), {
+        rpcError: { message: 'could not confirm expectedTurnId after submission' },
+      });
+    };
+    await assert.rejects(f.session.steer(input(() => {})), /could not confirm/);
+    assert.equal(f.session.activeTurnId, 'turn');
+
+    f.session.rpc.request = async () => {
+      throw Object.assign(Error('review is active'), {
+        rpcError: { message: 'cannot steer a review turn',
+          data: { codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'review' } } } },
+      });
+    };
+    assert.equal((await f.session.steer(input(() => {}))).deliveryEvidence, 'rejected');
   } finally { f.dispose(); }
 });

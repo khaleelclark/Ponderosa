@@ -583,6 +583,7 @@ export function createCoordinationScheduler(
       }
       let writeStarted = false;
       let writeRefused = false;
+      let streamAcknowledged = false;
       try {
         const result = await invokeProviderSteer(session, {
           assertCurrent,
@@ -591,6 +592,15 @@ export function createCoordinationScheduler(
           kind: "user_message",
           clientMessageId: lease.injectionId,
           expectedOpeningTurnId: lease.openingTurnId,
+          ...(run.runtimeEngineId === "claude" ? {
+            onVerifiedInput: () => {
+              if (!writeStarted) throw new Error("Steering echo arrived before submission");
+              coordinationV3.acknowledgeSteering(lease, coordinationV3WorkerId, {
+                turnId: lease.injectionId, kind: "stream_input",
+              });
+              streamAcknowledged = true;
+            },
+          } : {}),
           beforeSubmit: () => {
             try {
               assertCurrent();
@@ -618,10 +628,11 @@ export function createCoordinationScheduler(
               : result.status === "unsupported" ? "provider_unsupported" : "provider_not_ready",
           };
         }
-        if (!writeStarted || !result.turnId)
+        if (!writeStarted || !result.turnId ||
+            (run.runtimeEngineId === "claude" && (!streamAcknowledged || result.turnId !== lease.injectionId)))
           return { accepted: false, outcomeUnknown: true, error: "provider steering returned no exact submission receipt" };
-        coordinationV3.acknowledgeSteering(lease, coordinationV3WorkerId, {
-          turnId: result.turnId, kind: run.runtimeEngineId === "claude" ? "stream_input" : "opening_turn",
+        if (!streamAcknowledged) coordinationV3.acknowledgeSteering(lease, coordinationV3WorkerId, {
+          turnId: result.turnId, kind: "opening_turn",
         });
         renewExecutionLease(lease.agentId, run);
         return { accepted: true };

@@ -1603,7 +1603,11 @@ export class CoordinationV3Store {
   }
 
   completeRun(runId: string, fence: number, now = new Date().toISOString()): void {
-    this.runLifecycleAuthority.completeRun(runId, fence, now);
+    this.sqlite.transaction(() => {
+      this.support.getFencedRun(runId, fence);
+      this.steeringAuthority.settleAtRunCompletion(runId, fence, now);
+      this.runLifecycleAuthority.completeRun(runId, fence, now);
+    }).immediate();
     this.notifyRunSettlement(runId);
   }
 

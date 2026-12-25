@@ -6,7 +6,7 @@ import {branchInstallationHoldSql,branchInstallationTables} from './branch-insta
 import { branchScheduleTarget, branchScheduleActivationEligible, type BranchScheduleUpdateTarget } from "./coordination-v3-branch-schedule.js";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import { pendingPromptUnsubmittedSql, refusedSteeringMemberSql, unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
+import { pendingPromptUnsubmittedSql, returnPendingSteering, refusedSteeringMemberSql, unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
 import { PRIORITY } from "./coordination-v3-activation.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { interruptedProviderSwitchSourceIds, wakesInterruptedProviderWork } from "./coordination-v3-task-lineage.js";
@@ -567,6 +567,18 @@ export class CoordinationV3SteeringAuthority {
     })();
   }
 
+  settleAtRunCompletion(runId: string, fencingToken: number, now: string): void {
+    returnPendingSteering(this.sqlite, runId, now);
+    const unsettled = this.sqlite.prepare(`
+      SELECT id FROM scheduler_prompt_injections
+      WHERE run_id=? AND kind='steer' AND state IN ('pending','submitted')
+    `).pluck().all(runId) as string[];
+    for (const injectionId of unsettled) {
+      this.markSteeringOutcomeUnknown({ injectionId, runId, fencingToken, now,
+        error: "Provider turn ended before steering delivery was confirmed" });
+    }
+  }
+
   markSteeringOutcomeUnknown(input: {
     injectionId: string;
     runId: string;
@@ -584,7 +596,11 @@ export class CoordinationV3SteeringAuthority {
       `).get(input.injectionId, input.runId) as {
         activation_ids_json: string;
       } | undefined;
-      if (!injection) throw new Error("unsettled steering injection not found");
+      if (!injection) {
+        if (this.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections
+          WHERE id=? AND run_id=? AND kind='steer' AND state='outcome_unknown'`).get(input.injectionId, input.runId)) return;
+        throw new Error("unsettled steering injection not found");
+      }
       const activationIds = JSON.parse(
         injection.activation_ids_json,
       ) as string[];
