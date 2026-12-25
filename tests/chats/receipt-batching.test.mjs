@@ -105,11 +105,17 @@ test('receipt injection batches preserve latest rows, recovery, missing IDs and 
   // A recovery-only activation has no source communication, so it must be
   // fetched by the second batch rather than confused with its source receipt.
   const original = db.prepare('SELECT * FROM agent_activations WHERE id=?').get(activations[0]);
-  original.id = randomUUID(); original.dedupe_key = randomUUID(); original.state = 'attached';
+  const sourceInjection = latest.get(activations[0]);
+  const provenance = { sourceRunId: run, sourceInjectionId: sourceInjection, sourceActivationId: activations[0] };
+  const recoverySource = `${sourceInjection}:${activations[0]}`;
+  original.id = randomUUID(); original.dedupe_key = `steering-recovery:${recoverySource}`; original.state = 'attached';
+  original.kind = 'steering_recovery';
+  original.payload_json = JSON.stringify({ ...JSON.parse(original.payload_json), steeringRecovery: provenance });
   db.prepare(`INSERT INTO agent_activations(${Object.keys(original).join(',')}) VALUES(${Object.keys(original).map(() => '?').join(',')})`).run(...Object.values(original));
   db.prepare("UPDATE agent_activations SET state='outcome_unknown' WHERE id=?").run(activations[0]);
   db.prepare("INSERT INTO scheduler_steering_recoveries(injection_id,run_id,agent_id,state,recover_at,created_at,updated_at) VALUES(?,?,?,'recovery_queued',?,?,?)").run(latest.get(activations[0]), run, agent, stamp, stamp, stamp);
   db.prepare('INSERT INTO scheduler_steering_recovery_activations VALUES(?,?,?)').run(latest.get(activations[0]), activations[0], original.id);
+  db.prepare("INSERT INTO activation_sources VALUES(?,'steering_recovery',?)").run(original.id, recoverySource);
   inject([original.id]);
   const prepare = db.prepare, selected = new Map(); let scans = 0;
   db.prepare = function(sql) {

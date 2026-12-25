@@ -630,7 +630,9 @@ export class CoordinationV3RuntimeCommunicationReadModel {
       const recovery = injection
           ? this.sqlite.prepare(`
             SELECT recovery.state, recovery.recover_at, recovery.updated_at,
-              mapping.recovery_activation_id, recovery_activation.state AS recovery_activation_state,
+              recovery_activation.id AS recovery_activation_id, recovery_activation.state AS recovery_activation_state,
+              (source_run.id IS NOT NULL AND (recovery_activation.id IS NOT NULL OR
+                (mapping.recovery_activation_id IS NULL AND recovery.state <> 'recovery_queued'))) AS valid,
               (${mappedSteeringRecoverySettledSql}) AS settled
             ${mappedSteeringRecoveryJoins("?")}
             WHERE recovery.injection_id = ?
@@ -640,6 +642,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
             updated_at: string;
             recovery_activation_id: string | null;
             recovery_activation_state: string | null;
+            valid: number;
             settled: number | null;
           } | undefined
           : undefined;
@@ -681,7 +684,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
         else if (activation.state === "outcome_unknown") {
           if (!recovery) state = injection?.kind === "steer" && injection.state === "outcome_unknown"
             ? "unconfirmed" : injection?.state === "acknowledged" ? "run_unconfirmed" : "undelivered";
-          else if (recovery.state === "grace_period" ||
+          else if (!recovery.valid || recovery.state === "grace_period" ||
             (injection?.kind === "steer" && injection.state === "outcome_unknown" &&
              ["pending","retry_pending"].includes(recovery.recovery_activation_state ?? ""))) state = "unconfirmed";
           else if (recovery.settled) state = "recovered";
@@ -747,7 +750,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           ...(steeringWaitReason ? { steeringWaitReason } : {}),
           updatedAt: [
             latestAttemptAt,
-            recovery?.updated_at,
+            recovery?.valid ? recovery.updated_at : undefined,
             recoveryInjection?.updated_at,
             injection?.updated_at,
             activation.updated_at,
@@ -783,8 +786,8 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           ),
           ...(injection ? { injectionId: injection.id, injectionKind: injection.kind } : {}),
           ...(liveProgress ? { liveProgress } : {}),
-          ...(recovery ? { recoveryAt: recovery.recover_at } : {}),
-          ...(!decisionRepair && recovery?.state === "grace_period" ? { canLetCurrentRunFinish: true } : {}),
+          ...(recovery?.valid ? { recoveryAt: recovery.recover_at } : {}),
+          ...(!decisionRepair && recovery?.valid && recovery.state === "grace_period" ? { canLetCurrentRunFinish: true } : {}),
           ...(recovery?.recovery_activation_id
             ? { recoveryActivationId: recovery.recovery_activation_id }
             : {}),
