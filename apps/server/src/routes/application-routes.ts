@@ -898,8 +898,9 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
   if (request.body?.skip && current.status === "resolved") {
     return reply.code(409).send({ error: "This question has already been answered" });
   }
+  const optionId = body.optionId?.trim();
   if (browserSessions.managedBrowserEnabled === false && current.approvalScope?.kind === "saved_browser" &&
-      (current.status === "pending" ? body.optionId === "approve" : current.response?.optionId === "approve")) {
+      (current.status === "pending" ? optionId === "approve" : current.response?.optionId === "approve")) {
     return reply.code(503).send(managedBrowserDisabled);
   }
   if (current.status !== "pending") {
@@ -919,7 +920,6 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
     }
     return current;
   }
-  const optionId = request.body?.optionId?.trim();
   const text = request.body?.text?.trim();
   if (request.body?.skip !== undefined) {
     if (deletingAgentIds.has(current.agentId) ||
