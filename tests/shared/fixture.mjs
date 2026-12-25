@@ -68,7 +68,7 @@ export function runtimeAttachmentPaths(value) {
 // The child is real but inert: no shell, network, provider account or user data.
 // Inert Windows roots cannot spawn descendants and are assigned to an exact
 // kill-on-close Job before publication; POSIX roots keep their detached group.
-export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, browserServiceSocket, diagnosticProvider = false, beforeRuntimeClose, operatorOrigins, providerAuthStatus, codexAvailabilityProbe, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, shareWorkspaceActivity, supportsVoiceReplyStream = false, assistantGmailArrival, assistantIntakeOracle } = {}) {
+export async function fixture({ serverFactory = createServer, suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, browserServiceSocket, diagnosticProvider = false, beforeRuntimeClose, operatorOrigins, providerAuthStatus, codexAvailabilityProbe, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, shareWorkspaceActivity, supportsVoiceReplyStream = false, assistantGmailArrival, assistantIntakeOracle } = {}) {
   const root = suppliedRoot ?? await mkdtemp(path.join(tmpdir(), 'ponderosa-regression-'));
   const dataDir = path.join(root, 'data');
   const plans = new Map(), sessions = new Map(), turns = [], children = [], failures = [], openingSessions = new Set(), commands = [], steers = [];
@@ -216,7 +216,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
       }] : [])],
     browserServiceSocket, startDrained, communicationV3: { pollMs: 10, maxConcurrentRuns: schedulerMaxConcurrentRuns } };
   let app;
-  const open = async () => { closingFixture = false; app = createServer({ ...options, ...(storeFactory ? { store: storeFactory(dataDir) } : {}) }); if (socketIdleTimeoutMs !== undefined) app.server.setTimeout(socketIdleTimeoutMs); await app.ready(); };
+  const open = async () => { closingFixture = false; app = serverFactory({ ...options, ...(storeFactory ? { store: storeFactory(dataDir) } : {}) }); if (socketIdleTimeoutMs !== undefined) app.server.setTimeout(socketIdleTimeoutMs); await app.ready(); };
   const close = async () => { if (app) {
     const current = app; app = undefined; closingFixture = true; current.prepareForShutdown();
     // Include roots still opening when a failed assertion initiated shutdown.

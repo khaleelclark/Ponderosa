@@ -1,4 +1,3 @@
-import { packagedAgentPlaywrightAvailability } from "./packaged-agent-playwright.js";
 import { CHAT_CREATION_MODEL_UNAVAILABLE } from "@ponderosa/agents";
 import {localMemoryTools} from "./local-memory-catalog.js";
 import { createHash } from "node:crypto";
@@ -117,13 +116,7 @@ function communicationV3Instructions(managedBrowserOff: boolean): string[] {
     "Create visible workers/reviewers/Agents only via ponderosa_create_managed_agent; disabled provider-native/internal subagents never satisfy Ponderosa Agent/team requests. Discover stable teammate IDs via ponderosa_team_directory({}).",
     ...(managedBrowserOff ? [
       "Expose a host-created file for the operator with ponderosa_import_file({path}).",
-      ...(packagedAgentPlaywrightAvailability() === "available" ? [
-        "For ordinary web work, when your existing shell, filesystem and network permissions allow it, use the installed ponderosa-playwright on PATH. Run ponderosa-playwright with a task .mjs file in your own workspace. The file exports an async function that receives a fresh Playwright BrowserContext. Use its page methods and save requested evidence in your workspace. If the launcher is unavailable or denies the task, report the specific limitation once.",
-      ] : packagedAgentPlaywrightAvailability() === "unavailable" ? [
-        "The installed browser launcher is unavailable. If a task requires it, report the limitation once.",
-      ] : [
-        "For ordinary web work, when authorized execution and Playwright are available, run headless Chromium on demand in your own workspace with a fresh nonpersistent context. Close browser resources when finished, including on errors. If unsupported, use an already authorized worker when permitted or report the limitation once.",
-      ]),
+      "For ordinary web work, when authorized execution and Playwright are available, run headless Chromium on demand in your own workspace with a fresh nonpersistent context. Close browser resources when finished, including on errors. If unsupported, use an already authorized worker when permitted or report the limitation once.",
     ] : [
       "Expose/attach a host-created file through ponderosa_import_file({path}) first; pass its returned artifact ID to ponderosa_browser_upload. Upload never accepts host paths.",
     ]),

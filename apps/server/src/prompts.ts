@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { packagedAgentPlaywrightAvailability } from "./packaged-agent-playwright.js";
 import type {
   AgentDto,
   ConversationMessageDto,
@@ -78,6 +79,17 @@ export const assistantOperatingGuidance = contextSection("ASSISTANT OPERATING GU
   "Give workers only authorized, task-relevant context. If a correction affects active work, update the exact task revision and check its correction delivery separately from the memory receipt. Omit superseded or forgotten details from new Requests.",
   "Investigate observable errors with native tools, scoped history, and evidence. Try a supported recovery or delegate substantial repair. Ask for a genuine missing input or approval. Verify the outcome, including required review and tests, before reporting completion.",
 ]);
+
+/** Installed launcher availability belongs to the current turn, not the retained session contract. */
+export function packagedAgentPlaywrightTurnGuidance(): string {
+  const availability = packagedAgentPlaywrightAvailability();
+  if (!availability) return "";
+  return contextSection("PACKAGED WEB EXECUTION", "AUTHORITATIVE", [
+    availability === "available"
+      ? "For ordinary web work, when your existing shell, filesystem and network permissions allow it, use the installed ponderosa-playwright on PATH. Run ponderosa-playwright with a task .mjs file in your own workspace. The file exports an async function that receives a fresh Playwright BrowserContext. Use its page methods and save requested evidence in your workspace. If the launcher is unavailable or denies the task, report the specific limitation once."
+      : "The installed browser launcher is unavailable. If a task requires it, report the limitation once.",
+  ]);
+}
 
 function teamDirectoryPrompt(visibleAgentCount: number): string {
   return contextSection("TEAM DIRECTORY", "ON-DEMAND REFERENCE", [
