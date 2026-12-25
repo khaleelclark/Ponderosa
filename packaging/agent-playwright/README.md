@@ -1,18 +1,18 @@
 # Disposable Playwright for authorized Linux Agent workspaces
 
-Stage the separate runtime from the reviewed Playwright package and matching browser cache during packaging:
+Choose one browser at staging time on Linux x64:
 
 ```sh
-node packaging/agent-playwright/stage.mjs PACKAGE_PREFIX PLAYWRIGHT_CORE_DIRECTORY BROWSER_CACHE
-```
-
-The x64 Linux packager stages `playwright-core` 1.63.0 and headless shell revision 1243. Use the frozen Server dependency as the build input. The staged runner resolves its own library and browser. Include the package prefix's `bin` in the existing authorized harness's launch PATH and use its approved Node runtime. Keep the staged files and every executable path component immutable to the Agent. The versioned package manifest pins the library and browser payload bytes. Staging verifies the inputs and copied bytes before emitting the approved manifest. After installation, package qualification needs the signed artifact identity, immutable path ownership and a successful readback:
-
-```sh
+node packaging/agent-playwright/stage.mjs PACKAGE_PREFIX PLAYWRIGHT_CORE_DIRECTORY --bundled BROWSER_CACHE
+node packaging/agent-playwright/stage.mjs PACKAGE_PREFIX PLAYWRIGHT_CORE_DIRECTORY --system
 node packaging/agent-playwright/stage.mjs --verify PACKAGE_PREFIX
 ```
 
-The tree digest hashes newline-terminated JSON pairs of relative path and content SHA-256 (or the literal `directory`), traversing directory entries in name order. Only directories and regular files are admitted. A suitable sandbox policy must already permit Chromium's sandbox for the exact installed binary and harness. Manual, saved and hosted browsers are outside this runner.
+Both modes use the frozen Server Playwright Core 1.63.0. Bundled mode copies and verifies Chromium headless shell revision 1243. System mode selects Google Chrome Stable at `/opt/google/chrome/chrome`. It verifies the root-owned path, installed package version, browser version and exact executable digest. It copies no browser payload. The versioned manifest records the selection. Include it in the signed package inventory, install the Agent runtime on an Agent-immutable path, and run readback on the destination host.
+
+The approved system pin is Chrome 159.0.8154.58 from `google-chrome-stable` 159.0.8154.58-1. The runner rechecks the installed package version, executable ownership and digest before launch and checks the reported browser version before executing the task. Chrome updates that change the executable require a reviewed new pin and qualification. The runner uses the selected browser exclusively. Either choice requires working sandbox support in the actual authorized harness. Add the prefix's `bin` to that harness's existing PATH and use its approved Node runtime.
+
+The bundled tree digest hashes newline-terminated JSON pairs of relative path and content SHA-256 (or the literal `directory`), traversing directory entries in name order. Only directories and regular files are admitted. Both modes use disposable browser state. System mode does not attach to existing Chrome sessions or read an operator profile.
 
 From a clean workspace, use `ponderosa-playwright task.mjs` through an existing authorized execution tool. The task exports one async function that receives a fresh Playwright context:
 
@@ -44,7 +44,7 @@ node packaging/agent-playwright/supervisor-qualification.mjs \
 
 The synthetic worker uses a detached Node child and checks normal exit, TERM, SIGKILL of the outer launcher, a worker crash, supervisor loss, a synchronous stall and preservation of a replacement directory. Run this fixture under the stock qualification subreaper so the fixture can reap its own intentionally orphaned synthetic processes. A packaged run takes about 60 seconds for the stall deadline.
 
-The fictional server binds loopback. Two concurrent tasks upload separate dummy files, count actual POSTs, verify separate cookies, inspect a second page and take screenshots. The fixture then tests cancellation, a task process crash, missing pinned Chromium, a process limit and a fresh launch. The fixture needs the same sandbox support as a real launch. It has no provider credentials and it makes no claims about ordinary Chat/provider execution.
+The fictional server binds loopback. Two concurrent tasks upload separate dummy files, count actual POSTs, verify separate cookies, inspect a second page and take screenshots. The fixture checks cancellation, a task process crash, missing bundled Chromium, a process limit and a fresh launch. For system mode it also rejects a changed selection and checks Chromium's namespace and Seccomp-BPF sandbox status. The fixture needs the same sandbox support as a real launch. It has no provider credentials and it makes no claims about ordinary Chat/provider execution.
 
 - [Playwright browser compatibility](https://playwright.dev/docs/browsers)
 - [Playwright context isolation](https://playwright.dev/docs/browser-contexts)

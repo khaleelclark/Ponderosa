@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 const prefix = resolve(process.argv[2]);
 const launcher = join(prefix, 'bin/ponderosa-playwright');
 const runtime = join(prefix, 'lib/ponderosa-agent-playwright');
+const manifest = JSON.parse(await readFile(join(runtime, 'package-manifest.json'), 'utf8'));
 const workspace = await mkdtemp(join(tmpdir(), 'pwf.'));
 const hits = [];
 const postBodies = [];
@@ -54,6 +55,13 @@ async function run(marker, mode, { limit = false, command = launcher } = {}) {
       assert.equal(await page.locator('body').innerText(), 'Fictional second page');
       assert.deepEqual((await context.cookies()).map(cookie => cookie.value), [marker]);
       await page.screenshot({ path: 'fixture.png' });
+      if (${manifest.chromium.source === 'system'} && ${JSON.stringify(mode)} === 'success') {
+        await page.goto('chrome://sandbox/');
+        const status = await page.locator('body').innerText();
+        assert.match(status, /Layer 1 Sandbox\\s+Namespace/);
+        assert.match(status, /Seccomp-BPF sandbox\\s+Yes/);
+        console.log('Verified namespace and Seccomp-BPF sandbox');
+      }
       if (${JSON.stringify(mode)} !== 'success') await fetch(origin + '/barrier');
       console.log('ready');
       if (${JSON.stringify(mode)} === 'crash') process.kill(process.pid, 'SIGKILL');
@@ -76,7 +84,8 @@ async function run(marker, mode, { limit = false, command = launcher } = {}) {
   assert.equal((await readdir(cwd)).filter(file => file.startsWith('pwp.')).length, 0);
   const screenshot = (await readdir(cwd)).includes('fixture.png');
   if (screenshot) assert.equal((await readFile(join(cwd, 'fixture.png'))).subarray(1, 4).toString(), 'PNG');
-  return { marker, code, ready: stdout.includes('ready'), screenshot, stderr: stderr.trim() };
+  return { marker, code, ready: stdout.includes('ready'), screenshot, stderr: stderr.trim(),
+    sandboxVerified: stdout.includes('Verified namespace and Seccomp-BPF sandbox') };
 }
 
 try {
@@ -92,14 +101,24 @@ try {
   }
   const missingRuntime = join(workspace, 'missing-runtime');
   await mkdir(missingRuntime);
-  for (const file of ['run.sh', 'task.mjs', 'supervisor']) {
+  for (const file of ['run.sh', 'task.mjs', 'browser-selection.mjs', 'supervisor']) {
     await cp(join(runtime, file), join(missingRuntime, file));
   }
   await symlink(join(runtime, 'node_modules'), join(missingRuntime, 'node_modules'));
+  await cp(new URL('./package-manifest.json', import.meta.url), join(missingRuntime, 'package-manifest.json'));
   const missing = await run('missing', 'success', { command: join(missingRuntime, 'run.sh') });
   assert.equal(missing.code, 1);
   assert.match(missing.stderr, /^Agent Playwright or its pinned headless Chromium is unavailable in this harness\.$/);
   assert.ok(!missing.ready && !missing.screenshot);
+  let drift;
+  if (manifest.chromium.source === 'system') {
+    await writeFile(join(missingRuntime, 'package-manifest.json'),
+      JSON.stringify({ ...manifest, chromium: { ...manifest.chromium, version: '0.0.0.0' } }));
+    drift = await run('wrong-system-pin', 'success', { command: join(missingRuntime, 'run.sh') });
+    assert.equal(drift.code, 1);
+    assert.match(drift.stderr, /^Agent Playwright system Chrome selection does not match the approved pin\.$/);
+    assert.ok(!drift.ready && !drift.screenshot);
+  }
   // The kernel limit applies to this command and its descendants only.
   const [capacity, unrelated] = await Promise.all([
     run('capacity', 'success', { limit: true }),
@@ -111,8 +130,9 @@ try {
   const restarted = await run('fresh-runtime', 'success');
   assert.equal(restarted.code, 0);
   assert.ok(restarted.ready && restarted.screenshot);
+  if (manifest.chromium.source === 'system') assert.equal(restarted.sandboxVerified, true);
   assert.equal(postBodies.length, 3);
-  console.log(JSON.stringify({ missing, capacity: { code: capacity.code }, restarted, posts: postBodies.length, requests: hits.length }));
+  console.log(JSON.stringify({ missing, drift, capacity: { code: capacity.code }, restarted, posts: postBodies.length, requests: hits.length }));
 } finally {
   for (const child of active) {
     const done = once(child, 'close');
