@@ -1,3 +1,29 @@
+const taskTitleGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** A presentation label. The Task outcome and ID remain the authored record. */
+export function assistantTaskTitle(outcome: string): string {
+  const line = outcome.trim().split(/\r?\n/u, 1)[0]!.replace(/^#+\s+/u, "");
+  const graphemes = [...taskTitleGraphemes.segment(line)];
+  if (graphemes.length <= 96) return line;
+
+  // Keep the project lead-in and enough of the ending to distinguish common prefixes.
+  let headEnd = graphemes[58]!.index;
+  let tailStart = graphemes[graphemes.length - 35]!.index;
+  for (const word of line.matchAll(/\S+/gu)) {
+    const start = word.index;
+    const end = start + word[0].length;
+    const hasNumber = /\p{Nd}/u.test(word[0]);
+    if (start < headEnd && headEnd < end && (start > 0 || hasNumber)) headEnd = start;
+    if (start < tailStart && tailStart < end && (end < line.length || hasNumber)) tailStart = end;
+  }
+
+  const head = line.slice(0, headEnd).trimEnd();
+  const tail = line.slice(tailStart).trimStart();
+  // Keep a final identifier whole even when it alone exceeds the ending budget.
+  const ending = tail || line.match(/\S+$/u)![0];
+  return ending === line ? line : `${head}…${ending}`;
+}
+
 export interface AssistantTaskOwner {
   projectId: string;
   conversationId: string;

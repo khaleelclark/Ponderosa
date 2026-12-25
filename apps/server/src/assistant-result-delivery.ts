@@ -101,9 +101,7 @@ export function assistantWorkLink(chat: {id: string; projectId: string; branchId
     new URLSearchParams({ view: "technical", focus }));
 }
 
-export function assistantProjectTitle(outcome: string): string {
-  return outcome.trim().split(/\r?\n/u, 1)[0]!.slice(0, 96);
-}
+export { assistantTaskTitle as assistantProjectTitle } from "@ponderosa/core";
 
 export function requestResultVersion(store: AgentStore, requestId: string, version: number) {
   return store.sqlite.prepare(`SELECT r.project_id projectId,r.conversation_id chatId,r.requester_agent_id requesterId,
