@@ -269,9 +269,11 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
         AND json_extract(result_json,'$.pending')=1 AND json_extract(result_json,'$.taskAssignment.taskId')=?
         AND json_extract(result_json,'$.taskAssignment.role')='builder' LIMIT 1`).get(author.id,id,assignment.taskId))
      throw failure('The primary builder is being provisioned. Reuse the original workspace key.',409);
-    return {taskId:assignment.taskId,role:assignment.role,instructionRevision:context.tasks.prepareWorkspaceAssignment(
-     assignment.owner,assignment.taskId,assignment.revision,assignment.role,
-     agent?{agentId:agent.id,projectId:chat.projectId,conversationId:chatId}:undefined)};
+    return context.tasks.prepareWorkspaceAssignment(assignment.owner,assignment.taskId,assignment.revision,assignment.role,
+     agent?{agentId:agent.id,projectId:chat.projectId,conversationId:chatId}:undefined,reservation?.taskInstructionIdentity);
+   };
+   const assignmentReceipt=(prepared:ReturnType<typeof prepare>)=>assignment&&prepared&&{
+    taskId:assignment.taskId,role:assignment.role,instructionRevision:prepared.instructionRevision,
    };
    const createWorker=(onCreated?:(agentId:string)=>void)=>{
     const creation=store.beginAgentCreationOperation({projectId:chat.projectId,actorScope:`agent:${author.id}:workspace`,kind:'managed',idempotencyKey:id,payloadHash});
@@ -284,18 +286,22 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
    };
    // Agent creation publishes files after its catalog commit. The pending receipt owns the idle Agent until dispatch.
    if(assignment&&!existing&&!reservation){
-    const taskAssignment=prepare();
+    const prepared=prepare()!;
     fence();
-    createWorker(agentId=>{reservation=receipt({pending:true,agentId,chatId,projectId:chat.projectId,taskAssignment});});
+    createWorker(agentId=>{reservation=receipt({pending:true,agentId,chatId,projectId:chat.projectId,
+     taskAssignment:assignmentReceipt(prepared),taskInstructionIdentity:prepared.instructionIdentity});});
    }
    const result=store.sqlite.transaction(()=>{
     fence();
     const reserved=reservation&&store.getAgent(reservation.agentId);
-    if(reservation&&(!reserved||reserved.conversationId!==chatId||reserved.projectId!==chat.projectId||
+    if(reservation&&(!reservation.pending||reservation.actionId!==id||reservation.sourceAgentId!==author.id||
+       reservation.chatId!==chatId||reservation.projectId!==chat.projectId||
+       !reserved||reserved.conversationId!==chatId||reserved.projectId!==chat.projectId||reserved.activeEngine!==engine||
        reserved.spawnedByAgentId!==author.id||reserved.spawnedByExecutionId!==reservation.sourceRunId||
        !activeChatResourceOwner(store,'agent',reserved.id)))
      throw failure('The reserved workspace worker is unavailable. Inspect the original workspace receipt.',409);
-    const taskAssignment=prepare(existing??reserved);
+    const prepared=prepare(existing??reserved);
+    const taskAssignment=assignmentReceipt(prepared);
     if(reservation&&stableJson(reservation.taskAssignment)!==stableJson(taskAssignment))
      throw failure('The reserved Task assignment changed.',409);
     const agent=existing??reserved??createWorker();
@@ -308,7 +314,7 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
      ...(taskAssignment?{taskAssignment}:{})};
     const committed=reservation ? {...opened,actionId:id,sourceAgentId:author.id,sourceRunId:workspaceOrigin.runId} : receipt(opened);
     if(reservation)store.sqlite.prepare('UPDATE workspace_agent_actions SET result_json=? WHERE id=?').run(JSON.stringify(committed),id);
-    if(assignment)context.tasks.bindAssignment(assignment.owner,assignment.taskId,assignment.revision,id,assignment.role,!existing);
+    if(assignment&&prepared)context.tasks.bindAssignment(assignment.owner,assignment.taskId,prepared.revision,id,assignment.role,!existing);
     return committed;
    }).immediate();
    await context.reconcile({projectId:chat.projectId,communicationEventId:id});

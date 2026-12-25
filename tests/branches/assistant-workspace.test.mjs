@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
-import {AgentStore,CoordinationV3Store} from '@ponderosa/agents';
+import {AgentStore,CapabilityPolicyStore,CoordinationV3Store} from '@ponderosa/agents';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {withFixture,until} from '../shared/fixture.mjs';
 import {inertCodex} from '../shared/inert-codex.mjs';
@@ -2262,7 +2262,8 @@ test('ordinary Send attaches cross-Chat work and its watch before dispatch, then
  },{storeFactory:directory=>store=new AgentStore(directory)});
 });
 
-test('a pending Task worker survives restart without dispatching or creating a second primary',options,t=>{
+for(const edit of ['progress','instruction','revocation'])
+test(`a pending Task worker preserves exact custody across restart and ${edit}`,options,t=>{
  let store;
  return withFixture(t,async f=>{
   const app=await assistant(f),chat=await f.createChat('Provisioning destination');
@@ -2298,26 +2299,148 @@ test('a pending Task worker survives restart without dispatching or creating a s
   }));
   await until(()=>done,'worker provisioned without dispatch');
   if(error)throw error;
+  if(edit==='progress')await run(f,store,app,async session=>{
+   const {task}=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'update',
+    taskId:args.taskAssignment.taskId,revision:args.taskAssignment.revision,patch:{progress:'Worksheet acquired'}}));
+   assert.ok(task.revision>args.taskAssignment.revision);
+  });
+  if(edit==='instruction'){
+   const {task}=f.ok(await f.api('POST','/api/branches/assistant/tasks/'+args.taskAssignment.taskId+'/feedback',{
+    text:'Check a different worksheet',revision:args.taskAssignment.revision,idempotencyKey:randomUUID(),
+   },{'x-ponderosa-assistant':app.agentId}));
+   assert.ok(task.revision>args.taskAssignment.revision);
+   assert.equal(task.corrections.length,1);
+  }
   await f.reopen();
   assert.deepEqual(readReceipt(),pending);
   assert.equal(request(pending.actionId),undefined);
+  const capabilityPath='/api/conversations/'+chat.id+'/capabilities';
+  if(edit==='revocation')await restrict(f,capabilityPath,[CAPABILITY_IDS.workspaceStartWork]);
   f.plans.set(pending.agentId,[{output:false,run:async session=>
    f.ok(await f.tool(session,'ponderosa_update_request',{text:'Provisioned worker completed'}))}]);
   await run(f,store,app,async session=>{
    const start=body=>f.tool(session,'ponderosa_workspace_start_work',body);
-   const competing=await start({...args,idempotencyKey:'competing-provision'});
-   assert.equal(competing.status,409);
-   assert.match(competing.body.error,/Reuse the original workspace key/);
+   if(edit!=='revocation'){
+    const {task}=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'get',taskId:args.taskAssignment.taskId}));
+    const competing=await start({...args,idempotencyKey:'competing-provision',
+     taskAssignment:{...args.taskAssignment,revision:task.revision}});
+    assert.equal(competing.status,409);
+    assert.match(competing.body.error,/Reuse the original workspace key/);
+   }
+   if(edit!=='progress'){
+    const refused=await start(args);
+    assert.equal(refused.status,edit==='revocation'?403:409);
+    assert.match(refused.body.error,edit==='revocation'?/destination settings/i:/reserved Task instructions changed/i);
+    return;
+   }
    const admitted=f.ok(await start(args));
    assert.equal(admitted.actionId,pending.actionId);
    assert.equal(admitted.agentId,pending.agentId);
    assert.equal(admitted.sourceRunId,pending.sourceRunId);
    assert.equal(admitted.requestId,pending.actionId);
   });
+  if(edit==='instruction'){
+   assert.deepEqual(readReceipt(),pending);
+   assert.equal(request(pending.actionId),undefined);
+   assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,0);
+   assert.equal(store.listAgents(chat.projectId).filter(agent=>agent.conversationId===chat.id).length,1);
+   return;
+  }
+  if(edit==='revocation'){
+   assert.deepEqual(readReceipt(),pending);
+   assert.equal(request(pending.actionId),undefined);
+   assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,0);
+   await restrict(f,capabilityPath,[]);
+   await run(f,store,app,async session=>{
+    assert.equal(f.ok(await f.tool(session,'ponderosa_workspace_start_work',args)).requestId,pending.actionId);
+   });
+  }
   await until(()=>request(pending.actionId)?.state==='completed','one provisioned worker completion');
   assert.equal(store.listAgents(chat.projectId).filter(agent=>agent.conversationId===chat.id).length,1);
   assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,1);
   const row=store.sqlite.prepare('SELECT count(*) n FROM assistant_task_watches WHERE task_id=?').get(args.taskAssignment.taskId);
   assert.equal(row.n,1);
  },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+for(const [condition,role] of [['source','builder'],['destination','reviewer'],['correction','builder'],['submission','support'],['authorized','support']])
+test(`initial Task workspace admission checks ${condition} for ${role}`,options,t=>{
+ let store, onWorkerOpen;
+ return withFixture(t,async f=>{
+  const app=await assistant(f);
+  const chat=await f.createChat('Task admission destination');
+  const worker=await f.createIdleAgent(chat,'Task admission worker');
+  const legacy=await f.createIdleAgent(chat,'Unrelated workspace worker');
+  const request=id=>new CoordinationV3Store(store.sqlite).getRequest(id);
+  const initialText='Read the original worksheet';
+  let revokedAtOpen=false;
+  onWorkerOpen=({agentId})=>{
+   if(condition!=='submission'||agentId!==worker.id||revokedAtOpen)return;
+   new CapabilityPolicyStore(store.sqlite).put({scopeKind:'agent',scopeId:worker.id,expectedRevision:0,
+    restrictedCapabilityIds:[CAPABILITY_IDS.workspaceStartWork],actor:'operator',reason:'Fixture revocation after admission'});
+   revokedAtOpen=true;
+  };
+  let input, receipt, correction, unrelated, error, finished=false;
+  f.plans.set(app.agentId,[{output:false,run:async session=>{
+   try{
+    await until(()=>input,'canonical Task origin');
+    const call=body=>f.tool(session,'ponderosa_assistant_task',body);
+    const {task}=f.ok(await call({operation:'create',assignment:{
+     communicationEventId:input.communicationEventId,outcome:'Check worksheet',acceptanceCriteria:['Return exact total'],
+    }}));
+    const start=body=>f.tool(session,'ponderosa_workspace_start_work',{chatId:chat.id,idempotencyKey:randomUUID(),...body});
+    receipt=f.ok(await start({agentId:worker.id,text:initialText,
+     taskAssignment:{taskId:task.id,revision:task.revision,role}}));
+    assert.equal(request(receipt.requestId).state,'open');
+    assert.equal(f.turns.filter(turn=>turn.agentId===worker.id).length,0);
+    const {task:bound}=f.ok(await call({operation:'get',taskId:task.id}));
+    assert.equal(bound.assignments[0].requestId,receipt.requestId);
+    assert.equal(bound.watches[0].target.id,receipt.requestId);
+    if(condition==='source'){
+     unrelated=f.ok(await start({agentId:legacy.id,text:'Unrelated plain Workspace dispatch'}));
+     await restrict(f,`/api/branches/${app.branchId}/agents/${app.agentId}/capabilities`,[CAPABILITY_IDS.workspaceStartWork]);
+    }
+    if(condition==='destination')await restrict(f,'/api/agents/'+worker.id+'/capabilities',[CAPABILITY_IDS.workspaceStartWork]);
+    if(condition==='correction'){
+     const feedback=f.ok(await f.api('POST','/api/branches/assistant/tasks/'+task.id+'/feedback',{
+      text:'Use the revised worksheet only',idempotencyKey:randomUUID(),revision:bound.revision,
+     },{'x-ponderosa-assistant':app.agentId}));
+     correction=feedback.task.corrections.at(-1);
+     assert.equal(request(correction.requestId).recipientAgentId,worker.id);
+    }
+   }catch(e){error=e;}finally{finished=true;}
+  }}]);
+  input=f.ok(await f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+   text:'Assign a worksheet check.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>finished,'committed assignment and changed admission authority');
+  if(error)throw error;
+  const attempt=()=>store.sqlite.prepare(`SELECT r.status,r.terminal_at terminalAt,a.last_delivery_error error
+    FROM activation_sources s JOIN agent_activations a ON a.id=s.activation_id
+    JOIN scheduler_run_activations sa ON sa.activation_id=a.id JOIN scheduler_runs r ON r.id=sa.run_id
+    WHERE s.source_kind='request' AND s.source_id=? AND r.agent_id=? ORDER BY r.rowid LIMIT 1`)
+   .get(receipt.requestId,worker.id);
+  const originalTurn=()=>f.turns.find(turn=>turn.agentId===worker.id&&turn.input.prompt.includes(initialText));
+  if(condition==='authorized'){
+   await until(originalTurn,'authorized Task provider submission');
+   await f.settled(worker.id);
+   assert.equal(f.turns.filter(turn=>turn.agentId===worker.id).length,1);
+  }else{
+   await until(()=>attempt()?.terminalAt||originalTurn(),'exact initial Task lease refuses or reaches provider');
+   assert.equal(Boolean(originalTurn()),false,'original Task instructions reached the provider after authority changed');
+   assert.ok(attempt()?.terminalAt,'the exact initial Task lease reached a terminal refusal');
+   if(condition==='submission')assert.equal(revokedAtOpen,true,'the policy changed after provider admission');
+   t.diagnostic(`Initial Task lease settled as ${attempt().status} with no original provider submission.`);
+   assert.equal(f.turns.filter(turn=>turn.agentId===worker.id&&!turn.input.prompt.includes('Use the revised worksheet only')).length,0);
+   if(correction){
+    await until(()=>f.turns.some(turn=>turn.agentId===worker.id&&turn.input.prompt.includes('Use the revised worksheet only')),
+     'current correction reaches provider');
+    assert.equal(f.turns.filter(turn=>turn.agentId===worker.id).length,1);
+   }
+   if(unrelated){
+    await until(()=>f.turns.some(turn=>turn.agentId===legacy.id),'legacy unrelated work reaches provider');
+    assert.equal(request(unrelated.requestId).recipientAgentId,legacy.id);
+   }
+  }
+ },{storeFactory:directory=>store=new AgentStore(directory),schedulerMaxConcurrentRuns:1,onProviderOpen:options=>onWorkerOpen?.(options)});
 });
