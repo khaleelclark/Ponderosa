@@ -160,7 +160,8 @@ test('four retained Agents reserve one handoff each for the latest authorized Ch
     t.diagnostic(JSON.stringify({ noOpSendToStartMs:noOpMs, queuedToStartMs, affected: rollovers.length, transitionClasses: rollovers.map(row => JSON.parse(row.contract_changes_json)),
       elapsedToAllHandoffsMs: performance.now() - started, saveMs: saves }));
   }, {
-    schedulerMaxConcurrentRuns: 4,
+    // Four simultaneous handoffs need four slots alongside the reserved Assistant slot.
+    schedulerMaxConcurrentRuns: 5,
     storeFactory: dir => (store = new AgentStore(dir)),
     nativeAdapterForEngine: async root => (native = await inertCodex(root, { advertiseModels: true, uniqueThreads: true })).adapter,
   });
