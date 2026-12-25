@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {createHash} from 'node:crypto';
+import {createAssistantMessageIntake} from '../../apps/server/dist/assistant-message-intake.js';
 import {AgentStore, CoordinationV3Store} from '@ponderosa/agents';
-import {fixtureTestOptions, withFixture} from '../shared/fixture.mjs';
+import {fixtureTestOptions, until, withFixture} from '../shared/fixture.mjs';
 
 const cases = [
   {name:'a newly fenced Join gives the lease back to foreground', fenced:true, expected:'human'},
@@ -94,4 +96,110 @@ for (const scenario of cases) test(scenario.name,fixtureTestOptions,async t => {
       scenario.expected==='old-join' ? 'attached' : 'pending');
     t.diagnostic(JSON.stringify({selected:next.activationId,relief:next.relief??null}));
   },{startDrained:true,storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('an exact independent question can take one safe lease before a committed Workspace acknowledgment', fixtureTestOptions, async t => {
+  let store;
+  await withFixture(t, async f => {
+    const {agentId,projectId,chatId} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    const owner = {agentId,projectId,conversationId:chatId};
+    const scope = 'conversation:' + chatId;
+    const db = store.sqlite;
+    const coordination = new CoordinationV3Store(db);
+    const sources = new Map();
+    const availableAt = '2030-01-01T00:00:00.000Z';
+    const now = '2030-01-01T00:00:01.000Z';
+    const question = 'What is two plus two?';
+    const insert = db.prepare(`INSERT INTO agent_activations
+      (id,project_id,agent_id,scope_key,kind,priority,dispatch_policy,prompt_class,state,dedupe_key,payload_json,available_at,created_at,updated_at)
+      VALUES(?,?,?,?,'human_message',100,'next_run','human','pending',?,?,?,?,?)`);
+    function enqueue(id,text,extra) {
+      const event = {eventId:id,projectId,conversationId:chatId,intent:'user_dm',sender:{kind:'user'},
+        audience:{kind:'user_agent',agentId},text};
+      sources.set(id,{projectId,payload:{communication:event}});
+      insert.run(id,projectId,agentId,scope,id,JSON.stringify({assistantForegroundInput:true,communication:event,...extra}),
+        availableAt,availableAt,availableAt);
+    }
+    enqueue('assignment','Prepare a synthetic report.',{assistantDisposition:'assignment',assistantAcknowledgementTaskId:'task'});
+    enqueue('question',question,{assistantDisposition:'conversation',assistantClassification:{
+      kind:'independent_question',sourceHash:createHash('sha256').update(question).digest('hex'),
+    }});
+    const binding = {requestId:'action',workspaceActionId:'action',role:'builder',workerAgentId:'worker',
+      destinationProjectId:'destination-project',destinationChatId:'destination-chat',instructionRevision:1};
+    const watch = {target:{kind:'request',id:'action'},event:'terminal',commitment:'follow_through'};
+    const task = {id:'task',communicationEventId:'assignment',revision:5,instructionRevision:1,
+      assignments:[binding],watches:[watch]};
+    const request = {id:'action',projectId:binding.destinationProjectId,conversationId:binding.destinationChatId,
+      recipientAgentId:binding.workerAgentId,state:'in_progress'};
+    const records = new Map([['action',request]]);
+    let committed = false, decision = false;
+    const intake = createAssistantMessageIntake({store,workerId:'fixture',owner:()=>owner,
+      coordination:{runtimeCommunicationForEvent:id=>sources.get(id),getRequest:id=>records.get(id)},
+      tasks:()=>({get:(scope,id)=>scope===owner&&id===task.id?task:undefined,intakeCandidates:()=>[],
+        taskForSource:()=>undefined,requireWorkspaceAssignmentReplay(scope,id,action,role,revision){
+          assert.deepEqual([scope,id,action,role,revision],[owner,'task','action','builder',1]);
+          if (!committed) throw Error('Fixture has only a pending provisioning reservation');
+        }}),
+      permitted:()=>true,hasBlockingDecision:()=>decision,permitsIdleIntake:()=>true,
+    });
+    coordination.setAssistantForegroundPreference(intake.preferQuestion);
+    const peek = (at=now) => coordination.peekNextRunnable({now:at})?.activationId;
+    assert.equal(peek(),'assignment','pending provisioning cannot change order');
+    committed = true;
+    assert.equal(peek(),'question');
+    assert.equal(peek('2030-01-01T00:00:03.000Z'),'assignment','the ready acknowledgment has a bounded wait');
+    task.watches = [];
+    assert.equal(peek(),'assignment','a worker acknowledgment is not a terminal watch');
+    task.watches = [watch];
+    decision = true;
+    assert.equal(peek(),'assignment','a waiting Decision retains native order');
+    decision = false;
+    sources.get('question').payload.communication.text = 'What did the report establish?';
+    assert.equal(peek(),'assignment','edited input cannot reuse the original classification');
+    sources.get('question').payload.communication.text = question;
+    task.instructionRevision = 2;
+    const correctionSource = 'exact-correction';
+    sources.set(correctionSource,{projectId,payload:{communication:{eventId:correctionSource,projectId,conversationId:chatId,
+      intent:'user_dm',sender:{kind:'user'},audience:{kind:'user_agent',agentId},text:'Change the report.'}}});
+    const correctionId = 'assistant-correction:' + correctionSource;
+    task.corrections = [{sourceId:correctionSource,revision:2,requestId:correctionId,status:'queued_for_handoff'}];
+    assert.equal(peek(),'assignment','the old builder cannot prove current correction ownership');
+    task.assignments.push({...binding,requestId:correctionId,supersedesRequestId:'action',instructionRevision:2});
+    task.watches.push({...watch,target:{kind:'request',id:correctionId}});
+    const currentRequest = {...request,id:correctionId,payload:{assistantTaskId:'task',assistantTaskRevision:2,
+      assistantCorrectionSource:correctionSource,assistantWorkspacePredecessor:'action'}};
+    records.set(correctionId,currentRequest);
+    assert.equal(peek(),'question');
+    currentRequest.payload.assistantCorrectionSource = 'stale-source';
+    assert.equal(coordination.leaseNextRun({now,workerId:'fixture',expectedActivationId:'question'}),undefined,
+      'a stale preview must not claim a changed scope');
+    currentRequest.payload.assistantCorrectionSource = correctionSource;
+    const lease = coordination.leaseNextRun({now,workerId:'fixture',expectedActivationId:'question'});
+    assert.deepEqual(lease?.activationIds,['question'],'the optional acknowledgment is not coalesced into the question');
+    assert.equal(db.prepare("SELECT state FROM agent_activations WHERE id='assignment'").get().state,'pending');
+    t.diagnostic('pending provision, missing watch, waiting Decision, changed question, stale correction and bounded wait preserved ordering');
+  }, {startDrained:true, storeFactory:dir=>store=new AgentStore(dir)});
+});
+
+test('intake records the classification against the exact question text while an earlier Run is held', fixtureTestOptions, async t => {
+  let store;
+  await withFixture(t, async f => {
+    const {app} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    const send = (id,text) => f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+      text,idempotencyKey:id,
+    }).then(f.ok);
+    await send('hold','Report the fixture state.');
+    await until(()=>f.turns.some(turn=>turn.agentId===app.agentId),'first Run has started');
+    const text = 'What is two plus two?';
+    const receipt = await send('question',text);
+    const activation = store.sqlite.prepare('SELECT payload_json payload FROM agent_activations WHERE id=?');
+    const observed = await until(()=>JSON.parse(activation.get(receipt.deliveryId).payload).assistantClassification,
+      'exact question classification is persisted');
+    assert.equal(observed.kind,'independent_question');
+    assert.equal(observed.sourceHash,createHash('sha256').update(text).digest('hex'));
+    assert.equal(f.turns.filter(turn=>turn.agentId===app.agentId).length,1,'classification cannot preempt an owned Run');
+    assert.equal((await send('question',text)).communicationEventId,receipt.communicationEventId);
+    assert.equal((await send('question',text)).deliveryId,receipt.deliveryId);
+  }, {storeFactory:dir=>store=new AgentStore(dir),schedulerMaxConcurrentRuns:3,providerRunPlan:()=>({hold:true,output:false}),
+    assistantIntakeOracle:async()=>JSON.stringify({kind:'independent_question'})});
 });

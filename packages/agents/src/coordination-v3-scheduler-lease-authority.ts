@@ -58,7 +58,10 @@ const settingsQuestionTargetSql = `(SELECT wake.id FROM activation_sources bindi
     AND wake.agent_id = r.agent_id AND wake.project_id = r.project_id AND wake.scope_key = r.scope_key
     AND wake.state IN ('pending','retry_pending') AND ${openWorkerQuestionSql('wake')})`;
 
+export type AssistantForegroundPreference = (acknowledgementId: string, questionId: string, now: string) => boolean;
+
 export class CoordinationV3SchedulerLeaseAuthority {
+  preferAssistantQuestion?: AssistantForegroundPreference;
   constructor(
     private readonly sqlite: Database.Database,
     private readonly support: CoordinationV3StoreSupport,
@@ -195,7 +198,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
   /** Read-only preview of the same eligibility query used by leaseNextRun.
    * A later lease may differ after asynchronous work or expiry recovery. */
   peekNextRunnable(input: { now?: string; excludedAgentIds?: readonly string[] } = {}):
-    { activationId:string; agentId:string; projectId:string; scopeKey:string; relief?: "routine" | "urgent" } | undefined {
+    { activationId:string; agentId:string; projectId:string; scopeKey:string; relief?: "routine" | "urgent"; assistantQuestion?: true } | undefined {
     const now=input.now ?? new Date().toISOString();
     const excludedAgentIds=[...new Set(input.excludedAgentIds ?? [])];
     const branchTables=branchInstallationTables(this.sqlite);
@@ -206,10 +209,11 @@ export class CoordinationV3SchedulerLeaseAuthority {
       const excludedClause=excludedAgentIds.length
         ? `AND a.agent_id NOT IN (${excludedAgentIds.map(()=>'?').join(', ')})` : '';
       type Candidate = {activation_id:string; agent_id:string; project_id:string; scope_key:string;
-        foreground:number; routine:number; urgent:number};
-      const select = (relief?: {candidate:Candidate; readySince:string}) => {
+        foreground:number; routine:number; urgent:number; acknowledgement: number};
+      const select = (relief?: {candidate:Candidate; readySince:string}, adjacent = false) => {
         const statement = this.sqlite.prepare(`
         SELECT a.id activation_id, a.agent_id, a.project_id, a.scope_key,
+          (json_type(a.payload_json,'$.assistantAcknowledgementTaskId')='text') acknowledgement,
           (${assistantForegroundSql('a')} AND a.priority=${PRIORITY.human} AND NOT EXISTS (
             SELECT 1 FROM activation_sources source WHERE source.activation_id=a.id
               AND source.source_kind IN ('settings_transition_retry_pending','reviewed_steering','decision_ack_recovery')
@@ -312,7 +316,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
         ORDER BY ${relief ? `CASE WHEN ${decisionResponseSql} THEN 0 WHEN urgent THEN 1 ELSE 2 END, CASE WHEN urgent THEN a.priority ELSE 0 END DESC` :
           `CASE WHEN a.kind='assistant_task_watch' THEN MIN(a.priority,${PRIORITY.satisfied}) ELSE a.priority END DESC`},
           a.created_at, a.rowid
-        ${relief ? '' : 'LIMIT 1'}
+        ${relief ? '' : adjacent ? 'LIMIT 1 OFFSET 1' : 'LIMIT 1'}
         `);
         const params = [now, now, ...excludedAgentIds, now];
         if (relief) {
@@ -340,9 +344,30 @@ export class CoordinationV3SchedulerLeaseAuthority {
           urgent ??= alternate;
         }
       }
-      for (const candidate of relief ? [relief,first] : [first]) {
+      // Consider only the adjacent candidate in normal order. An unrelated
+      // scope, blocker or due relief turn keeps its existing place.
+      const [adjacent] = !relief && first.foreground && first.acknowledgement && this.preferAssistantQuestion
+        ? select(undefined, true) : [];
+      let question: Candidate | undefined;
+      if (adjacent?.foreground && adjacent.agent_id === first.agent_id &&
+          adjacent.project_id === first.project_id && adjacent.scope_key === first.scope_key) {
+        try {
+          const refresh = (candidate: Candidate) => assertCanonicalRefreshDispatch(this.sqlite, this.runtimeScopeAuthority, {
+            agentId:candidate.agent_id, projectId:candidate.project_id,
+            scopeKey:candidate.scope_key,activationIds:[candidate.activation_id],
+          });
+          const historicalSources = new Set(interruptedProviderSwitchSourceIds(this.sqlite,first.agent_id,first.project_id,first.scope_key));
+          if (!refresh(first) && !refresh(adjacent) && !wakesInterruptedProviderWork(this.sqlite,adjacent.activation_id,historicalSources) &&
+              this.preferAssistantQuestion?.(first.activation_id, adjacent.activation_id, now)) question = adjacent;
+        } catch {
+          // Missing or stale optional proof leaves the normal ordering intact.
+        }
+      }
+      const preferred = relief ?? question;
+      for (const candidate of preferred ? [preferred,first] : [first]) {
         const next = {activationId:candidate.activation_id, agentId:candidate.agent_id,
           projectId:candidate.project_id, scopeKey:candidate.scope_key,
+          ...(candidate === question ? {assistantQuestion:true as const} : {}),
           ...(candidate === relief ? {relief: candidate.urgent ? "urgent" as const : "routine" as const} : {})};
         try {
           assertCanonicalRefreshDispatch(this.sqlite, this.runtimeScopeAuthority, {
@@ -552,7 +577,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
       const candidateIsReviewedSteering = isReviewedSteering(queuedActivations[0]!);
       const historicalSources=new Set(interruptedProviderSwitchSourceIds(this.sqlite,candidate.agentId,candidate.projectId,candidate.scopeKey));
       if(wakesInterruptedProviderWork(this.sqlite,candidate.activationId,historicalSources)) return undefined;
-      const activations = candidate.relief === "urgent" || guardedRefresh || candidateIsExplicitQueuedTurn || candidateIsBranchGuidance || candidateIsContextRollover || candidateIsReviewedSteering || isRecoveredDecision(queuedActivations[0]!) || hasVerifiedTransition(queuedActivations[0]!) || hasIndependentDispatch(queuedActivations[0]!) || awaitsSettingsPreflight(queuedActivations[0]!)
+      const activations = candidate.relief === "urgent" || candidate.assistantQuestion || guardedRefresh || candidateIsExplicitQueuedTurn || candidateIsBranchGuidance || candidateIsContextRollover || candidateIsReviewedSteering || isRecoveredDecision(queuedActivations[0]!) || hasVerifiedTransition(queuedActivations[0]!) || hasIndependentDispatch(queuedActivations[0]!) || awaitsSettingsPreflight(queuedActivations[0]!)
         ? [queuedActivations[0]!]
         : queuedActivations
           .filter((activation) =>

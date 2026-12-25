@@ -1959,6 +1959,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
       coordinationV3Scheduler.notify();
     },
   });
+  coordinationV3.setAssistantForegroundPreference(assistantMessageIntake.preferQuestion);
   let dispatchAssistantAssignment: (() => boolean) | undefined;
   let nextNativeAssistantReconciliation = 0;
   reconcileNativeAssistantDeadlines = (force = false) => {
