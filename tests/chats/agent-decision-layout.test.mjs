@@ -177,9 +177,10 @@ test('paused work receipts show waiting only for the exact cancelled Run and pre
 
 test('only exact paused Run delivery displays Paused without changing canonical evidence or hold precedence',async()=>{
  const {messageDeliveryPhase}=await import('../../apps/web/src/components/messageDeliveryPhase.ts');
+ const {deliveryEvidence}=await import('../../apps/web/src/deliveryEligibility.ts');
  const source=readFileSync(new URL('../../apps/web/src/components/MessageDeliveryStatus.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('MessageDeliveryStatus.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX),functions=[];
- for(const node of ast.statements)if(ts.isFunctionDeclaration(node)&&['deliveryLabel','compactDeliveryLabel','deliveryWaitLabel'].includes(node.name?.text))functions.push(node.getText(ast));assert.equal(functions.length,3);
- const owners=vm.runInNewContext(ts.transpileModule(functions.join('\n')+';({deliveryLabel,compactDeliveryLabel})',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,{messageDeliveryPhase});
+ for(const node of ast.statements)if(ts.isFunctionDeclaration(node)&&['deliveryLabel','legacyDeliveryLabel','compactDeliveryLabel','deliveryWaitLabel','deliveryEligibilityLabel'].includes(node.name?.text))functions.push(node.getText(ast));assert.equal(functions.length,5);
+ const owners=vm.runInNewContext(ts.transpileModule(functions.join('\n')+';({deliveryLabel,compactDeliveryLabel})',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,{messageDeliveryPhase,deliveryEvidence});
  const receipt=Object.freeze({activationId:'activation',targetAgentId:'worker',state:'delivered',injectionKind:'turn',providerAcknowledged:true,injectionId:'injection',executionId:'paused-run'}),before=JSON.stringify(receipt);
  assert.equal(owners.compactDeliveryLabel(receipt,'paused-run'),'Paused');assert.match(owners.deliveryLabel(receipt,'Worker','paused-run'),/delivered.*paused/);assert.doesNotMatch(owners.deliveryLabel(receipt,'Worker','paused-run'),/active|Resume|continue/);
  for(const pausedRunId of [undefined,'foreign-run'])assert.equal(owners.compactDeliveryLabel(receipt,pausedRunId),'Working');

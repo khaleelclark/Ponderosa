@@ -11,6 +11,7 @@ import type { MessageDeliveryReceiptDto } from "@ponderosa/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api";
+import { deliveryEvidence } from "../deliveryEligibility";
 import { createClientId } from "../clientId";
 import { queryKeys } from "../queryKeys";
 
@@ -31,14 +32,42 @@ function runtimeLabel(receipt: MessageDeliveryReceiptDto): string | undefined {
   return `${runtime.model ?? runtime.engine ?? "Default Model"} · ${effort} · ${speed}`;
 }
 
+function deliveryEligibilityLabel(receipt: MessageDeliveryReceiptDto): string | undefined {
+  // Next-Run admission can be held while an exact steer awaits delivery to the current Run.
+  if (receipt.eligibility?.reason === "current_run" && receipt.steeringWaitReason && !receipt.queuedForNextRun) return undefined;
+  switch (receipt.eligibility?.state) {
+    case "ready": return "Queued delivery";
+    case "timed": return "Waiting for retry";
+    case "held": return receipt.eligibility.reason === "settings_transition" || receipt.eligibility.reason === "recovery_required" || receipt.eligibility.reason === "scheduler_hold"
+      ? "Held for recovery" : "Delivery held";
+    default: return undefined;
+  }
+}
+
 function deliveryLabel(
+  receipt: MessageDeliveryReceiptDto,
+  recipientName: string,
+  pausedRunId?: string,
+): string {
+  const label = legacyDeliveryLabel(receipt, recipientName, pausedRunId);
+  const evidence = receipt.eligibility;
+  const eligibilityLabel = deliveryEligibilityLabel(receipt);
+  if (!eligibilityLabel || !evidence) return label;
+  const next = evidence.nextAt ? ` Next eligible at ${new Date(evidence.nextAt).toLocaleString()}.` : "";
+  const action = evidence.state === "held" ? " Delivery is paused while this hold remains." : "";
+  const legacyDetail = ["queued", "retrying"].includes(receipt.state) && !receipt.settingsTransitionHold && !receipt.contextRolloverHold
+    ? deliveryWaitLabel(receipt)?.detail : label;
+  return [`${eligibilityLabel} for ${recipientName}. ${deliveryEvidence(evidence.reason, evidence.since)}.${next}${action}`, legacyDetail].filter(Boolean).join(" ");
+}
+
+function legacyDeliveryLabel(
   receipt: MessageDeliveryReceiptDto,
   recipientName: string,
   pausedRunId?: string,
 ): string {
   if (receipt.taskDecisionRepairHold) return `Ponderosa could not verify the Decision status for ${recipientName}'s work. Task recovery is held until it can be checked.${receipt.contextRolloverHold || receipt.settingsTransitionHold ? ' Context refresh also could not safely continue.' : ''}`;
   if (receipt.contextRecoveryRequired) return `The reply from ${recipientName} is pending while its session is restored. Your message is retained.`;
-  if (receipt.settingsTransitionHold === "retry_available") return `Ponderosa could not prepare the context handoff for ${recipientName}. Your original message remains queued. Try delivery again to restore context.`;
+  if (receipt.settingsTransitionHold === "retry_available") return `Ponderosa could not prepare the context handoff for ${recipientName}. Your original message is retained. Try delivery again to restore context.`;
   if (receipt.settingsTransitionHold === "review_required") return `Ponderosa could not verify the context handoff for ${recipientName}. Your original message is held; review the Agent’s activity before recovery.`;
   if (receipt.contextRolloverHold === "retry_available") return `Context refresh stopped before the replacement started. ${recipientName}'s unfinished work is held; review activity before trying again.`;
   if (receipt.contextRolloverHold === "review_required") return `Context refresh could not safely continue. ${recipientName}'s unfinished work is held; review activity before recovery.`;
@@ -80,6 +109,8 @@ function deliveryLabel(
 function compactDeliveryLabel(receipt: MessageDeliveryReceiptDto, pausedRunId?: string): string {
   if (receipt.taskDecisionRepairHold) return "Task Check Held";
   if (receipt.contextRecoveryRequired) return "Connecting";
+  const eligibility = deliveryEligibilityLabel(receipt);
+  if (eligibility) return eligibility;
   if (receipt.settingsTransitionHold) return "Waiting For Context";
   if (receipt.replyRecoveryCancelled) return "Reply cancelled";
   const waiting = deliveryWaitLabel(receipt);
@@ -135,6 +166,7 @@ function deliveryWaitLabel(receipt: MessageDeliveryReceiptDto): { compact: strin
 }
 
 function severity(receipt: MessageDeliveryReceiptDto): "success" | "info" | "warning" | "error" {
+  if (receipt.eligibility?.state === "held" && deliveryEligibilityLabel(receipt)) return "warning";
   if (messageDeliveryPhase(receipt) === "Working") return "info";
   if (receipt.state === "delivered" || receipt.state === "processed" || receipt.state === "recovered") return "success";
   if (receipt.state === "retrying" || receipt.state === "run_unconfirmed" || receipt.state === "unconfirmed" || receipt.state === "waiting_for_run" || receipt.state === "recovery_queued" || receipt.state === "recovering" || (receipt.state === "cancelled" && receipt.providerAcknowledged)) return "warning";
@@ -188,7 +220,7 @@ export function MessageDeliveryStatus({
     receipts = receipts.filter(receipt => {
       const tone = severity(receipt);
       return tone === "warning" && receipt.state !== "retrying" || tone === "error" ||
-        deliveryWaitLabel(receipt) !== undefined || receipt.canRetry ||
+        deliveryWaitLabel(receipt) !== undefined || deliveryEligibilityLabel(receipt) !== undefined || receipt.canRetry ||
         receipt.settingsTransitionHold || receipt.taskDecisionRepairHold || receipt.contextRolloverHold;
     });
     if (!receipts.length) return deliveryCheck;

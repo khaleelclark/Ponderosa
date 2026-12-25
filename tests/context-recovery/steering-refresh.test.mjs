@@ -32,6 +32,54 @@ for(const pressure of [false,true])test(`human steering ${pressure?'after pendin
  },{storeFactory:dataDir=>(store=new AgentStore(dataDir))});
 });
 
+test('pending steering reaches the active Run while separate next-Run delivery stays held', {timeout: 20000}, async t => {
+ let release;
+ const firstAcknowledgement = new Promise(resolve => { release = resolve; });
+ let submissions = 0;
+ await withFixture(t, async f => {
+  const chat = await f.createChat('Independent steering and next-Run admission');
+  const agent = await f.createIdleAgent(chat, 'Controlled worker');
+  await f.hold(agent.id);
+  const receipt = async sent => f.ok(await f.api('POST', `/api/conversations/${chat.id}/message-delivery-receipts`, {
+   communicationEventIds: [sent.communicationEventId], activationIds: [],
+  })).items[0]?.deliveryReceipts[0];
+
+  try {
+   await f.send(agent.id, 'Hold the first steer acknowledgement.', {activeRunDelivery: 'steer'});
+   await until(() => submissions === 1, 'first steer at the provider');
+   const pending = await f.send(agent.id, 'Apply this correction in the current Run.', {activeRunDelivery: 'steer'});
+   const queued = await f.send(agent.id, 'Retain this for the next Run.', {activeRunDelivery: 'queue'});
+   const pendingReceipt = await receipt(pending);
+   assert.equal(pendingReceipt.steeringWaitReason, 'prior_steering');
+   assert.equal(pendingReceipt.eligibility.state, 'held');
+   assert.equal(pendingReceipt.eligibility.reason, 'current_run');
+   const assertNextRunHeld = async () => {
+    const row = await receipt(queued);
+    assert.equal(row.queuedForNextRun, true);
+    assert.equal(row.eligibility.state, 'held');
+    assert.equal(row.eligibility.reason, 'current_run');
+    assert.equal(row.providerAcknowledged, undefined);
+   };
+   await assertNextRunHeld();
+
+   release();
+   const delivered = await until(async () => {
+    const row = await receipt(pending);
+    return row?.providerAcknowledged && row;
+   }, 'pending steer acknowledged');
+   assert.equal(delivered.injectionKind, 'steer');
+   assert.equal(submissions, 2);
+   assert.equal(f.turns.length, 1);
+   await assertNextRunHeld();
+  } finally {
+   release();
+  }
+ }, {steeringResponse: async () => {
+  if (++submissions === 1) await firstAcknowledgement;
+  return {status: 'accepted'};
+ }});
+});
+
 test('late canonical steering survives isolated handoff and actual replacement without queued/private input', {timeout:30000}, async t=>{
  let store;
  await withFixture(t,async f=>{

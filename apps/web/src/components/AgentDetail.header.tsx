@@ -120,7 +120,8 @@ function AgentRunState({
       <Box component="span" aria-hidden="true" sx={{width:7,height:7,flex:'0 0 7px',borderRadius:'50%',bgcolor:theme=>semanticStatusColorToken(workerOnly ? "working" : presentation.status,theme.palette.mode)}}/>
     </Box></Tooltip>;
   }
-  const showMobileLabel = visibleMobileLabel || presentation.status === "needs_decision" || presentation.lastSeenWorking;
+  const showMobileLabel = visibleMobileLabel || presentation.status === "needs_decision" || presentation.lastSeenWorking ||
+    (presentation.status === "idle" && presentation.label !== agentStatusLabel("idle"));
   if (mobile && !paused) return <>
     <Tooltip title={accessibleDetail}><IconButton size="small" aria-label={accessibleDetail}
       onClick={event => setDetailAnchor(event.currentTarget)} sx={{ width: showMobileLabel ? "auto" : 44, minWidth: 44, height: 44, gap: 0.5, borderRadius: showMobileLabel ? 1 : "50%" }}>

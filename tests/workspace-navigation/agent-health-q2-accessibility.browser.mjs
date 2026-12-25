@@ -36,6 +36,8 @@ try {
    const now=Date.now(), stamp=offset=>new Date(now+offset).toISOString();
    const alpha=await health(chatA), beta=await health(chatB);
    const a=alpha.agents.find(row=>row.agentId===agentA.id), b=beta.agents.find(row=>row.agentId===agentB.id);
+   const deliveryQueue={ready:0,timed:1,nextAt:stamp(60000),held:2,attached:0,
+     holds:[{reason:'scheduler_hold',count:2,since:stamp(-60000)}]};
    const projections=new Map([
      [chatA.projectId,{...alpha,generatedAt:stamp(0),agents:[{...a,leaseExpiresAt:stamp(15000)}]}],
      [chatB.projectId,{...beta,generatedAt:stamp(0),agents:beta.agents.map(row=>({
@@ -176,6 +178,39 @@ try {
    await detailsA.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
    assert.match(await aStatus().getAttribute('aria-label'),/Error/);
    assert.deepEqual(errors,[]);
+   const phases = [];
+   const betaProjection=projections.get(chatB.projectId);
+   for (const [label, phaseHealth, identity, evidence] of [
+    ['Waiting on Agent', {status:'waiting',phase:{kind:'waiting_on_request',requestId:'request-current',
+      dependencyCount:1,additionalDependencyCount:0,counterpartyAgentIds:[agentA.id]}},
+      /Request request-current; 1 unresolved request/,'Request request-current'],
+    ['Stopping', {status:'running',runtimeOwnership:'cancelling',
+      phase:{kind:'stopping',executionId:b.executionId,schedulerRunId:'run-current'}},
+      /Execution .*; Run run-current/,'Run run-current'],
+   ]) {
+    projections.set(chatB.projectId,{...betaProjection,generatedAt:new Date().toISOString(),
+      agents:betaProjection.agents.map(row=>row.agentId===agentB.id?{...row,...phaseHealth,deliveryQueue}:row)});
+    await detailsB.reload();
+    const status=bStatus();
+    try {
+     await detailsB.waitForFunction((text) => [...document.querySelectorAll('[aria-label^="Agent Status:"]')]
+       .some(node => [node.getAttribute('title'),node.getAttribute('aria-label')].some(value => value?.includes(text))),
+       evidence,{timeout:10000});
+    } catch(error) {
+     console.error(JSON.stringify({width,label,statuses:await detailsB.locator('[aria-label^="Agent Status:"]').evaluateAll(nodes=>
+       nodes.map(node=>[node.getAttribute('aria-label'),node.getAttribute('title')]))}));
+     throw error;
+    }
+    const name=await status.getAttribute(width===390?'aria-label':'title');
+    const single=name.startsWith('Agent Status: ' + label) &&
+      name.split('Agent Status:').length===2 && name.split(label).length===2;
+    assert.match(name,identity);
+    assert.match(name,/1 timed · next at .*2 held.*Scheduler hold.*message delivery/);
+    phases.push({label,name,single});
+   }
+   console.log(JSON.stringify({width,phases}));
+   if (process.env.Q2_PHASE_RED === '1') assert.ok(phases.every(phase=>!phase.single),JSON.stringify(phases));
+   else assert.ok(phases.every(phase=>phase.single),JSON.stringify(phases));
    console.log(JSON.stringify({width,initial,directoryB,heldB,expired,keyboardDisclosure,lateWon:false,alphaReads,betaReads,errors}));
   } catch(error) { console.error(error); throw error; } finally {
    releaseDirectory?.();releaseAlpha?.();

@@ -119,3 +119,30 @@ test('scoped Agent health prefers current terminal evidence to a late running re
   assert.match(presentation.label,/^Last seen working/);
   assert.ok(presentation.detail.includes(new Date(older.generatedAt).toLocaleString()));
 });
+
+test('waiting and stopping details name each current phase once and retain delivery evidence', () => {
+  const since = '2026-12-25T12:00:00.000Z';
+  const deliveryQueue = { ready: 0, timed: 1, nextAt: since, held: 2, attached: 0,
+    holds: [{ reason: 'scheduler_hold', count: 2, since }] };
+  const options = { connectionStatus: 'live', phaseEvidenceFresh: true };
+  for (const [health, label, identity] of [
+    [{ status: 'waiting', phase: { kind: 'waiting_on_request', requestId: 'request-current',
+      dependencyCount: 1, additionalDependencyCount: 0, counterpartyAgentIds: ['agent-one'] } },
+      'Waiting on Agent', /Agents agent-one; Request request-current; 1 unresolved request/],
+    [{ status: 'waiting', phase: { kind: 'waiting_on_join', joinId: 'join-current', requestIds: ['request-one', 'request-two'],
+      dependencyCount: 2, additionalDependencyCount: 0, counterpartyAgentIds: [] } },
+      'Waiting on requests', /Join join-current; Requests request-one, request-two; 2 unresolved requests/],
+    [{ status: 'running', executionId: 'execution-current', runtimeOwnership: 'cancelling',
+      phase: { kind: 'stopping', executionId: 'execution-current', schedulerRunId: 'run-current' } },
+      'Stopping', /Execution execution-current; Run run-current/],
+  ]) {
+    const presentation = agentStatusPresentation({ ...health, deliveryQueue, lastMeaningfulActivityAt: since }, options);
+    assert.equal(presentation.label, label);
+    assert.ok(presentation.detail.startsWith('Agent Status: ' + label), presentation.detail);
+    assert.equal(presentation.detail.split('Agent Status:').length, 2, presentation.detail);
+    assert.equal(presentation.detail.split(label).length, 2, presentation.detail);
+    assert.match(presentation.detail, identity);
+    assert.match(presentation.detail, /Last progress.*1 timed · next at .*2 held.*message delivery/);
+    assert.ok(presentation.detail.includes(new Date(since).toLocaleString()));
+  }
+});

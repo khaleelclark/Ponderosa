@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import '../shared/web-typescript-loader.mjs';
 import { runQueuedMessageCommand } from '../../apps/web/src/components/queuedMessageCommandAttempts.ts';
 import * as chatState from '../../apps/web/src/chatState.ts';
+import { deliveryEvidence } from '../../apps/web/src/deliveryEligibility.ts';
 import { messageDeliveryPhase } from '../../apps/web/src/components/messageDeliveryPhase.ts';
 import { applyQueuedMessageCancellation, messageHiddenByQueue, projectMessageDeliveryReceipts } from '../../apps/web/src/components/messageDeliveryReceipts.ts';
 import { reconcileQueuedMessages, reconcileQueuedProjectMessages } from '../../apps/web/src/components/ConversationView.helpers.ts';
@@ -91,6 +92,7 @@ function load(relative, imports = {}, globals = {}) {
     if(name==='../../api/queryRetry')return {queryRetryDelay:()=>0};
     if(name==='@ponderosa/core')return {draftPendingSubmissionRetired};
     if (name === './WorkspaceReadOnlyContext') return { useWorkspaceReadOnly: () => false };
+    if (name === '../deliveryEligibility') return { deliveryEvidence };
     if (name === './messageDeliveryPhase') return { messageDeliveryPhase };
     if (name === './ReviewedContinuationDialog') return { ReviewedContinuationDialog: widget('ReviewedContinuationDialog') };
     if (name === '@mui/material') return mui;
@@ -131,6 +133,40 @@ for (const [extra, expected, compact] of [
   const nodes = status(extra)(), announcement = nodes.find(node => node.props.role === 'status');
   assert.equal(announcement.props['aria-live'], 'polite'); assert.match(text(announcement), expected);
   assert.ok(nodes.some(node => node.type === mui.Typography && text(node) === compact));
+});
+test('optional delivery evidence distinguishes ready, timed and held without changing action authority', () => {
+  const since = '2026-12-24T13:00:00.000Z';
+  const nextAt = '2026-12-24T13:30:00.000Z';
+  for (const [eligibility, label, detail] of [
+    [{ state: 'ready', since }, 'Queued delivery', /Queued delivery for Reader/],
+    [{ state: 'timed', since, nextAt }, 'Waiting for retry', /Next eligible at/],
+    [{ state: 'held', since, reason: 'scope_paused' }, 'Delivery held', /Chat paused/],
+    [{ state: 'held', since, reason: 'host_resource_pressure' }, 'Delivery held', /Waiting for host resources/],
+    [{ state: 'held', since, reason: 'scheduler_hold' }, 'Held for recovery', /Scheduler hold/],
+  ]) {
+    const nodes = status({ state: 'queued', eligibility })();
+    assert.ok(nodes.some(node => node.type === mui.Typography && text(node) === label));
+    assert.match(text(nodes.find(node => node.props.role === 'status')), detail);
+    assert.ok(!nodes.some(node => node.type === mui.Button && text(node) === 'Try Delivery Again'));
+  }
+
+  const eligibility = { state: 'held', since, reason: 'settings_transition' };
+  const retryAvailable = status({ state: 'unconfirmed', eligibility, settingsTransitionHold: 'retry_available', canRetry: true })();
+  assert.ok(retryAvailable.some(node => node.type === mui.Button && text(node) === 'Try Delivery Again'));
+  const reviewRequired = status({ state: 'unconfirmed', eligibility, settingsTransitionHold: 'review_required', canRetry: true })();
+  assert.ok(!reviewRequired.some(node => node.type === mui.Button && text(node) === 'Try Delivery Again'));
+});
+test('current Run admission does not replace the exact pending steer status', () => {
+  const eligibility = { state: 'held', reason: 'current_run', since: '2026-12-24T13:00:00.000Z' };
+  for (const [extra, compact, detail] of [
+    [{ steeringWaitReason: 'prior_steering' }, 'Waiting For Earlier Steer', /an earlier steer is awaiting provider acknowledgement/],
+    [{ queuedForNextRun: true, queueWaitReason: 'current_run' }, 'Delivery held', /current Run must finish/],
+    [{ steeringWaitReason: 'prior_steering', eligibility: { ...eligibility, reason: 'recovery_required' } }, 'Held for recovery', /Recovery review required/],
+  ]) {
+    const nodes = status({ state: 'queued', eligibility, ...extra })();
+    assert.ok(nodes.some(node => node.type === mui.Typography && text(node) === compact));
+    assert.match(text(nodes.find(node => node.props.role === 'status')), detail);
+  }
 });
 test('a Decision-accounting hold and context-refresh hold are both disclosed', () => {
  const nodes=status({state:'unconfirmed',taskDecisionRepairHold:true,contextRolloverHold:'retry_available',contextRolloverAttemptId:'held'})();
@@ -380,6 +416,7 @@ test('ordinary outgoing Chat identity works without Web Crypto and matches serve
     '../../api': { api: {} },
     '../../queryKeys': { queryKeys },
     './submissionOutbox': { readCapturedSubmissions: () => [] },
+    '../MutationNotifications': { useOptionalMutationNotification: () => undefined },
     react: h.react,
     '../../clientId': { createClientId: () => 'sending-fixture' },
     '../idempotentAttempt': { sha256Bytes },
@@ -445,7 +482,7 @@ test('settings handoff receipt exposes retry only for a provably unstarted hold'
   const render=status({state:'unconfirmed',settingsTransitionHold:'retry_available',canRetry:true},
     {retryMessageDelivery:async (...args)=>calls.push(args)});
   const nodes=render(),announcement=nodes.find(node=>node.props.role==='status');
-  assert.match(text(announcement),/original message remains queued/u);
+  assert.match(text(announcement),/original message is retained/u);
   assert.ok(nodes.some(node=>node.type===mui.Typography&&text(node)==='Waiting For Context'));
   const retry=nodes.find(node=>node.type===mui.Button&&text(node)==='Try Delivery Again');
   assert.ok(retry);retry.props.onClick();

@@ -86,7 +86,9 @@ export function MutationNotificationProvider({
       if (incidents.current.size > 512) incidents.current.delete(incidents.current.keys().next().value!);
     }
     setNotices((current) => {
-      if(normalized.dismiss)return current.filter(notice=>notice.key!==key);
+      if (normalized.dismiss) {
+        return current.some(notice => notice.key === key) ? current.filter(notice => notice.key !== key) : current;
+      }
       const notice: MutationNotice = {
         ...normalized,
         key,
@@ -267,8 +269,12 @@ export function MutationErrorDetails({title, error, children}: {title:string; er
   </Box>;
 }
 
+export function useOptionalMutationNotification(): MutationNotifier | undefined {
+  return useContext(MutationNotificationContext);
+}
+
 export function useMutationNotification(): MutationNotifier {
-  const context = useContext(MutationNotificationContext);
+  const context = useOptionalMutationNotification();
   if (!context) {
     throw new Error("useMutationNotification must be used within MutationNotificationProvider");
   }
