@@ -1,4 +1,5 @@
 import { hasAgentProviderEvidence, type RetainedAgentHealth } from "./agentHealthEvidence";
+import { deliveryEvidence } from "./deliveryEligibility";
 import { agentDisplayStatus, AGENT_DISPLAY_STATUS_LABELS, type AgentDisplayStatus } from "@ponderosa/core";
 // Agent is the stable identity presented to the user. This module centralizes the
 // user-facing status vocabulary so the Agents tab, sidebar, and detail view
@@ -185,6 +186,20 @@ export function agentStatusPresentation(
   const progressTime = progressAt ? new Date(progressAt) : undefined;
   const lastProgress = detailed && progressTime && Number.isFinite(progressTime.valueOf())
     ? `Last progress ${progressTime.toLocaleString()}` : undefined;
+  const queue = "deliveryQueue" in health ? health.deliveryQueue : undefined;
+  const idleDeliveryLabel = status !== "idle" ? undefined
+    : queue?.ready ? "Queued delivery"
+    : health.reason === "held_for_recovery" || queue?.holds?.some(hold => hold.reason === "scheduler_hold") ? "Held for recovery"
+    : health.reason === "delivery_waiting" ? "Waiting for delivery"
+    : undefined;
+  const queueDetail = queue ? [
+    queue.ready ? `${queue.ready} ready` : undefined,
+    queue.timed ? `${queue.timed} timed${queue.nextAt ? ` · next at ${new Date(queue.nextAt).toLocaleString()}` : ""}` : undefined,
+    queue.attached ? `${queue.attached} attached` : undefined,
+    queue.held ? `${queue.held} held` : undefined,
+    ...(queue.holds ?? []).map(hold => `${hold.count} · ${deliveryEvidence(hold.reason, hold.since)}`),
+    queue.held ? "See message delivery for any available recovery action." : undefined,
+  ].filter(Boolean).join(". ") : "";
   const coarseLabel = health.reason === "context_recovery_required" ? "Cannot Respond Yet"
     : ["context_recovery_cleanup", "context_recovery_running"].includes(health.reason ?? "") ? "Connecting"
     : detailed && status === "stalled" ? "Stalled"
@@ -196,7 +211,7 @@ export function agentStatusPresentation(
     : lastSeenWorking ? hasConfirmationTime
       ? `Last seen working · ${confirmedTime.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`
       : "Status unavailable"
-    : AGENT_DISPLAY_STATUS_LABELS[displayStatus];
+    : idleDeliveryLabel ?? AGENT_DISPLAY_STATUS_LABELS[displayStatus];
   const backgroundWork = health.reason === "waiting_on_background_tasks" && displayStatus === "working";
   const runtimeDetail = connected ? "Provider connected"
     : !detailed ? undefined
@@ -214,17 +229,21 @@ export function agentStatusPresentation(
     backgroundWork ? "Background command still running" : undefined,
     runtimeDetail, lastProgress,
   ].filter(Boolean).join(detailed ? " · " : "; ");
+  const admissionDetail = blocker && status === "blocked"
+    ? `Held for ${blocker.kind === "host_resource_pressure" ? "host resources" : `${blocker.providerId}: ${blocker.kind.replaceAll("_", " ")}`}. Last observation: ${blocker.observedAt ? new Date(blocker.observedAt).toLocaleString() : "unavailable"}.`
+    : undefined;
   const coarse = {
     status: lastSeenWorking ? "idle" as const : displayStatus,
     lastSeenWorking,
     label: coarseLabel,
     accessibleLabel,
     lastProgress,
-    detail: lastSeenWorking && hasConfirmationTime
-      ? `${accessibleLabel} · Last confirmed ${confirmedTime.toLocaleString()}`
-      : blocker && status === "blocked"
-      ? `${accessibleLabel}; queued for ${blocker.kind === "host_resource_pressure" ? "host resources" : `${blocker.providerId}: ${blocker.kind.replaceAll("_", " ")}`}. Last observation: ${blocker.observedAt ? new Date(blocker.observedAt).toLocaleString() : "unavailable"}.`
-      : accessibleLabel,
+    detail: [
+      accessibleLabel,
+      lastSeenWorking && hasConfirmationTime ? `Last confirmed ${confirmedTime.toLocaleString()}` : undefined,
+      admissionDetail,
+      queueDetail,
+    ].filter(Boolean).join(" · "),
   };
   const phase = health?.phase;
   if (
@@ -244,7 +263,7 @@ export function agentStatusPresentation(
     ].filter(Boolean).join("; ");
     return {
       ...coarse,
-      detail: `${coarse.accessibleLabel}; ${label}; ${identities}`,
+      detail: `${coarse.detail}; ${label}; ${identities}`,
     };
   }
 
@@ -260,7 +279,7 @@ export function agentStatusPresentation(
     ].filter(Boolean).join("; ");
     return {
       ...coarse,
-      detail: `${coarse.accessibleLabel}; Stopping${identities ? `; ${identities}` : ""}`,
+      detail: `${coarse.detail}; Stopping${identities ? `; ${identities}` : ""}`,
     };
   }
 
@@ -295,7 +314,7 @@ export function agentStatusPresentation(
     identity,
     `${phase.dependencyCount} unresolved ${phase.dependencyCount === 1 ? "request" : "requests"}`,
   ].filter(Boolean).join("; ");
-  return { ...coarse, label, accessibleLabel: `Agent Status: ${label}`, detail: `${coarse.accessibleLabel}; ${detail}` };
+  return { ...coarse, label, accessibleLabel: `Agent Status: ${label}`, detail: `${coarse.detail}; ${detail}` };
 }
 
 export function relativeTime(iso: string | undefined): string {
