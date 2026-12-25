@@ -30,13 +30,13 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
  const enabled=branches?.create('Existing workflow','fixture-enabled');
  const disabled=branches?.create('Paused workflow','fixture-disabled');
  if(disabled)branches.setEnabled(disabled.id,false);
- const priorRequestId=/^006[5678]_/u.test(version)?randomUUID():undefined;
+ const priorRequestId=/^006[56789]_/u.test(version)?randomUUID():undefined;
  if(priorRequestId){
   const coordination=new CoordinationV3Store(store.sqlite);
   coordination.coordinate({projectId:project.id,conversationId:chat.id,actorScope:'user:local-operator',
    idempotencyKey:randomUUID(),requests:[{requestId:priorRequestId,recipientAgentId:agent.id,
     lifetime:{kind:'indefinite'},payload:{text:'Preserve attention history'}}]});
-  if(/^006[678]_/u.test(version))coordination.updateRequest({requestId:priorRequestId,updateId:randomUUID(),
+  if(/^006[6789]_/u.test(version))coordination.updateRequest({requestId:priorRequestId,updateId:randomUUID(),
    kind:'failed',actor:{kind:'agent',id:agent.id},payload:{text:'Preserve existing failed work'}});
  }
  store.close();
@@ -51,7 +51,7 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
   // The predecessor initializer seeds this bookkeeping row. Replace that
   // fixture-only default with the source's actual generation data.
   older.prepare('DELETE FROM collection_generations').run();
-  if(['0061_','0062_','0064_','0065_','0066_','0067_','0068_'].some(prefix=>version.startsWith(prefix)))older.prepare('DELETE FROM prompt_injection_backfill').run();
+  if(['0061_','0062_','0064_','0065_','0066_','0067_','0068_','0069_'].some(prefix=>version.startsWith(prefix)))older.prepare('DELETE FROM prompt_injection_backfill').run();
   const tableTypes=new Map(older.pragma('table_list').filter(row=>row.schema==='main').map(row=>[row.name,row.type]));
   older.transaction(()=>{
    const tables=older.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='_schema_version'").all();
@@ -103,11 +103,11 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
   if(version.startsWith('0064_')) assert.equal(store.sqlite.prepare(
    "SELECT count(*) AS n FROM sqlite_master WHERE name IN ('coordination_requests_attention_scope','coordination_joins_attention_scope')",
   ).get().n,2);
-  if(/^006[678]_/u.test(version)){
+  if(/^006[6789]_/u.test(version)){
    const coordination=new CoordinationV3Store(store.sqlite);
    assert.equal(coordination.getRequest(priorRequestId).state,'failed');
    assert.equal(coordination.coordinationAttentionChanges(project.id,0,200)
-    .some(change=>change.kind==='request'&&change.targetId===priorRequestId),version.startsWith('0068_'),
+    .some(change=>change.kind==='request'&&change.targetId===priorRequestId),/^006[89]_/u.test(version),
     'only a predecessor with the queue retains a Request marker');
    assert.equal([...coordination.coordinationAttentionCandidatePages(project.id,200)].flat()[0].recordId,priorRequestId);
   } else if(priorRequestId){

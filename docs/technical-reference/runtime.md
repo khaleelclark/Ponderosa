@@ -72,12 +72,12 @@ New installations keep ordinary Agent responses and Project broadcasts quiet by 
 
 ## Optional moderator follow-up
 
-Send the moderator an ordinary instruction naming the exact assignment, challenge message and respondent:
+Send the moderator an ordinary instruction naming the exact assignment, challenge message and respondent.
 
 `Follow up once on challenge <message-id> with <agent-id> for assignment <assignment-message-id>.`
 
 Send it in the moderator's Agent Chat or address only that moderator in Team Chat. The assignment is an existing human message to the moderator in the same Chat. Use comma-separated challenge message IDs when the same advocate should address related challenges together.
 
-A newer instruction for that assignment replaces the earlier follow-up. Send `Stop follow-up for assignment <assignment-message-id>.` to stop it. The moderator can record an authored answer or concession by sending the operator `Resolve follow-up for assignment <assignment-message-id> with response <response-message-id>.` The response must come from the designated advocate and be addressed to the moderator.
+A newer instruction for that assignment replaces the earlier follow-up. Send `Stop follow-up for assignment <assignment-message-id>.` to stop it. The moderator can record an authored answer or concession by sending the operator `Resolve follow-up <instruction-message-id> for assignment <assignment-message-id> with response <response-message-id>.` The response must come from the designated advocate and be addressed to the moderator. For a verdict without a linked response, the moderator can send `Close follow-up <instruction-message-id> for assignment <assignment-message-id>.`
 
 Follow-up is off unless the operator asks for it. The host waits for settled delivery and relevant work, sends one targeted reminder, and records one unresolved notice if the moderator has no linked resolution after it. A held delivery stays available in the existing delivery details. Ordinary collaboration can still finish quietly.
