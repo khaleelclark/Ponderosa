@@ -52,7 +52,7 @@ interface EngineRoutesContext {
   ): Promise<ProviderUsageStateDto>;
   publishWorkspaceSince(cursor: number): void;
   notifyScheduler(): void;
-  authStatuses: Pick<EngineAuthStatusCache, "invalidate" | "get">;
+  authStatuses: Pick<EngineAuthStatusCache, "invalidate" | "get" | "resetObservation">;
   availability: Pick<EngineAvailabilityStore, "denial" | "record">;
   createOperationalNotification(input: OperationalNotificationInput): unknown;
   resolveOperationalNotification(dedupeKey: string): void;
@@ -167,14 +167,16 @@ export function registerEngineRoutes(
         return reply.code(400).send({ error: "enabled must be a boolean" });
       }
       const cursor = workspace.cursor();
+      const wasDisabled = workspace.getPreferences().providerAvailability[request.params.id] === false;
       workspace.updatePreferences({
         providerAvailability: {
           ...workspace.getPreferences().providerAvailability,
           [request.params.id]: request.body.enabled,
         },
       });
+      if (request.body.enabled && wasDisabled) authStatuses.resetObservation(request.params.id);
       publishWorkspaceSince(cursor);
-      if (request.body.enabled) notifyScheduler();
+      if (request.body.enabled && wasDisabled) notifyScheduler();
       allowProviderWait(request);
       return engineDto(registration);
     },

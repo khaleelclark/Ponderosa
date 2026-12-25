@@ -237,7 +237,13 @@ interface CoordinationSchedulerContext {
   runtimeStatus(
     id: string,
     registration: EngineRegistration,
-  ): Promise<{ intakeReady: boolean }>;
+  ): Promise<{
+    intakeReady: boolean;
+    admissionBlocker?: import("@ponderosa/core").QueuedAdmissionBlockerDto;
+    authentication?: import("@ponderosa/core").EngineDto["authentication"];
+    availabilityCategory?: import("@ponderosa/core").ProviderFailureCategory;
+    resourceAdmission?: import("@ponderosa/core").ResourceAdmissionDto;
+  }>;
   agentMessageCapabilities: Map<string, AgentMessageCapability>;
   scheduledSessionRollovers: Map<string, string>;
   coordinationV3WorkerId: string;
@@ -308,6 +314,30 @@ export function createCoordinationScheduler(
     projectCommunicationArtifact,
     providerProcessAuthority,
   } = context;
+
+  const admissionLog = new Map<string, { reason: string; at: number }>();
+  const reportAdmission = (
+    stage: "readiness" | "claim", providerId: string, reason: string,
+    fields: {
+      durationMs?: number; budgetOverrunMs?: number; activationId?: string;
+      queueDelayMs?: number; observedAt?: string; resourceAgeMs?: number;
+      resourceReason?: import("@ponderosa/core").ResourceAdmissionDto["reason"];
+      authentication?: import("@ponderosa/core").EngineDto["authentication"];
+      refusalCategory?: import("@ponderosa/core").ProviderFailureCategory;
+    },
+  ): void => {
+    const key = `${stage}:${providerId}`;
+    const now = performance.now();
+    const previous = admissionLog.get(key);
+    // Bound noisy transitions and keep readiness diagnostics distinct from a
+    // decision on one candidate. Stable polls do not emit new records.
+    if (previous && (previous.reason === reason || now - previous.at < 5_000)) return;
+    admissionLog.set(key, { reason, at: now });
+    const capacity = context.resourceAdmission?.capacity();
+    app.log.info({ stage, providerId, reason, workerId: coordinationV3WorkerId,
+      activeLeases: coordinationV3.activeRunCount(),
+      capacity: Number.isFinite(capacity) ? capacity : undefined, ...fields }, "Provider admission transition");
+  };
 
   const resolveDispatchAttachments = (lease: Pick<SchedulerLease, "activations" | "agentId" | "projectId">): AssetDto[] => {
     const dispatchAttachments = lease.activations.flatMap(({ payload }) => {
@@ -780,25 +810,45 @@ export function createCoordinationScheduler(
         coordinationV3.activeRunCount() >= context.resourceAdmission.capacity();
       if (atHostCapacity()) {
         await context.resourceAdmission?.observe();
-        if (atHostCapacity()) return null;
+        if (atHostCapacity()) {
+          reportAdmission("readiness", "host", "host_capacity", {});
+          return null;
+        }
       }
       if (!coordinationV3.peekNextRunnable()) return null;
 
       await context.resourceAdmission?.observe();
-      if (atHostCapacity()) return null;
+      if (atHostCapacity()) {
+        reportAdmission("readiness", "host", "host_capacity", {});
+        return null;
+      }
+      if (context.resourceAdmission) reportAdmission("readiness", "host", "ready", {});
       const intake = new Map(await Promise.all([...engines.entries()].map(async ([id, registration]) => {
         let timer: NodeJS.Timeout | undefined;
+        let timedOut = false;
+        const startedAt = performance.now();
         try {
           const timeout = new Promise<never>((_resolve, reject) => {
             timer = setTimeout(
-              () => reject(new Error("runtime intake check exceeded scheduler admission budget")),
+              () => { timedOut = true; reject(new Error("runtime intake check exceeded scheduler admission budget")); },
               PROVIDER_INTAKE_CHECK_BUDGET_MS,
             );
             timer.unref?.();
           });
           const status = await Promise.race([runtimeStatus(id, registration), timeout]);
+          const observed = Date.parse(status.resourceAdmission?.observedAt ?? "");
+          reportAdmission("readiness", id, status.admissionBlocker?.reason ?? (status.intakeReady ? "ready" : "unavailable"), {
+            durationMs: Math.round(performance.now() - startedAt), observedAt: status.admissionBlocker?.observedAt,
+            authentication: status.authentication, refusalCategory: status.availabilityCategory,
+            resourceReason: status.resourceAdmission?.reason,
+            resourceAgeMs: Number.isFinite(observed) ? Math.max(0, Date.now() - observed) : undefined,
+          });
           return [id, status.intakeReady] as const;
         } catch {
+          const durationMs = Math.round(performance.now() - startedAt);
+          reportAdmission("readiness", id, timedOut ? "probe_budget_elapsed" : "status_failed", {
+            durationMs, budgetOverrunMs: timedOut ? Math.max(0, durationMs - PROVIDER_INTAKE_CHECK_BUDGET_MS) : undefined,
+          });
           return [id, false] as const;
         } finally {
           if (timer) clearTimeout(timer);
@@ -827,10 +877,18 @@ export function createCoordinationScheduler(
       return safe?(candidate?.activationId??null):null;
     },
     revalidateRunAdmission: activationId => {
-      const owner = store.sqlite.prepare('SELECT agent_id FROM agent_activations WHERE id=?').get(activationId) as {agent_id:string}|undefined;
-      const agent = owner && store.getAgent(owner.agent_id);
+      const owner = store.sqlite.prepare('SELECT agent_id, created_at FROM agent_activations WHERE id=?').get(activationId) as {agent_id:string; created_at:string}|undefined;
+      if (!owner) return false;
+      const agent = store.getAgent(owner.agent_id);
       const registration = agent && engines.get(agent.activeEngine);
-      return Boolean(agent && registration && !context.runtimeAdmissionBlocker(agent.activeEngine, registration));
+      if (!agent || !registration) return false;
+      const blocker = context.runtimeAdmissionBlocker(agent.activeEngine, registration);
+      const queuedAt = Date.parse(owner.created_at);
+      reportAdmission("claim", agent.activeEngine, blocker?.reason ?? blocker?.kind ?? "ready", {
+        activationId, observedAt: blocker?.observedAt, refusalCategory: blocker?.failureCategory,
+        queueDelayMs: Number.isFinite(queuedAt) ? Math.max(0, Date.now() - queuedAt) : undefined,
+      });
+      return !blocker;
     },
     onMessageDeliveryChanged: publishMessageDeliveryChanged,
   },

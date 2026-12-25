@@ -1604,8 +1604,57 @@ test('Codex credit account checks use only read-only account RPC and close the o
   await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'apiKey'}}));
   await assert.rejects(adapter.readProviderUsageAccountIdentity(options), { code:'invalid_provider_response' });
   const requests = (await readFile(path.join(root,'methods'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  assert.deepEqual(requests.map(request=>request.method), ['initialize','account/read','initialize','account/read','initialize','account/read']);
+  assert.deepEqual(requests.map(request=>request.method), ['initialize','account/read','initialize','account/read','account/read','initialize','account/read']);
   assert.ok(handles.every(handle=>!handle.isAlive()));
+});
+
+test('a Codex startup announcement preserves verified credit while a collection announcement revokes it', {timeout:15000}, async t=>{
+ const {ProviderUsageCache}=await import('../../apps/server/dist/provider-usage-cache.js');
+ const root=await mkdtemp(path.join(tmpdir(),'ponderosa-credit-startup-'));
+ const usage=new ProviderUsageCache(root);
+ t.after(async()=>{await usage.shutdown();await rm(root,{recursive:true,force:true});});
+ await writeFile(path.join(root,'app-server'),`
+  const fs=require('node:fs');
+  const emit=value=>console.log(JSON.stringify(value));
+  let reads=0;
+  require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+   const {id,method}=JSON.parse(line);
+   if(id===undefined)return;
+   fs.appendFileSync('methods',method+'\\n');
+   let result;
+   if(method==='initialize')result={userAgent:'codex/0.170.0'};
+   else if(method==='account/read'){
+    if(++reads===1)emit({method:'account/updated'});
+    result={account:{type:'chatgpt',id:'fixture-a'}};
+   }else if(method==='account/rateLimits/read'){
+    if(fs.existsSync('announce-during-usage'))emit({method:'account/updated'});
+    result={rateLimits:{primary:{usedPercent:100,resetsAt:Math.floor(Date.now()/1000)+3600},credits:{hasCredits:true,unlimited:false,balance:'12.00'},rateLimitReachedType:'rate_limit_reached'}};
+   }else process.exit(1);
+   emit({id,result});
+  });
+ `);
+ const adapter=new CodexAdapter({bin:process.execPath,sandboxMode:'read-only',killGraceMs:50});
+ const target={adapter,displayName:'Codex',enabled:true,authenticated:true,accountKey:'fixture-login'};
+ usage.refresh(target,true);
+ await until(async()=> ((state)=>state.status==='fresh'&&!state.refreshing)(await usage.read(target)),'native usage cache settled');
+ const methods=async()=> (await readFile(path.join(root,'methods'),'utf8')).split('\n');
+ const accountReadsBefore=(await methods()).filter(method=>method==='account/read').length;
+ const [first,second]=await Promise.all([usage.read(target),usage.read(target)]);
+ assert.equal(first.data.credits?.balance,'12.00');
+ assert.ok(first.creditsObservation);
+ assert.equal((await methods()).filter(method=>method==='account/read').length-accountReadsBefore,2,'shared check uses one read-only identity pair');
+ assert.deepEqual(first,second);
+ assert.equal(first.data.rateLimitReachedType,'rate_limit_reached');
+ const quotaReads=async()=> (await methods()).filter(method=>method==='account/rateLimits/read').length;
+ assert.equal(await quotaReads(),1);
+ await writeFile(path.join(root,'announce-during-usage'),'1');
+ usage.refresh(target,true);
+ await until(async()=>await quotaReads()===2&& ((state)=>state.status==='fresh'&&!state.refreshing)(await usage.read(target)),'revoked usage refresh settled');
+ const revoked=await usage.read(target);
+ assert.equal(revoked.data.credits,undefined);
+ assert.equal(revoked.data.rateLimitReachedType,undefined);
+ assert.equal(revoked.data.windows[0].usedPercent,100);
+ assert.ok(usage.creditRevocationCursor().order>0);
 });
 
 test('a proactive Codex auth failure revokes its captured credit proof while preserving the auth fallback', async t => {

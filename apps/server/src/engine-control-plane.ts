@@ -18,7 +18,7 @@ import type {
 import type { AgentStore, WorkspaceStore } from "@ponderosa/agents";
 import type { FastifyInstance } from "fastify";
 import type { EngineAuthStatusCache } from "./engine-auth-cache.js";
-import type { EngineAvailabilityStore } from "./engine-availability-store.js";
+import { providerRefusalRetryAt, type EngineAvailabilityStore } from "./engine-availability-store.js";
 import type { ProviderUsageCache, ProviderUsageTarget } from "./provider-usage-cache.js";
 import type { ProviderProcessAuthority } from "./provider-process-authority.js";
 import {
@@ -149,19 +149,42 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
   const diagnosticCleanupPending = (id: string): boolean =>
     ["authentication", "availability"].some((kind) =>
       context.providerProcessAuthority.count({ purpose: `${id} ${kind} diagnostic` }) > 0);
-  const runtimeAdmissionBlocker = (id: string, registration: EngineRegistration): import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined => {
+  type AdmissionBlocker = import("@ponderosa/core").QueuedAdmissionBlockerDto;
+  const runtimeAdmissionBlocker = (
+    id: string,
+    registration: EngineRegistration,
+    authObservation?: ReturnType<typeof engineAuthStatuses.snapshot>,
+  ): AdmissionBlocker | undefined => {
     const providerId = id.slice(0, 128);
-    if (!providerEnabled(id)) return { kind: "provider_disabled", providerId };
-    if (!providerInstalled(id, registration)) return { kind: "provider_unavailable", providerId };
+    const now = () => new Date().toISOString();
+    if (!providerEnabled(id)) return { kind: "provider_disabled", providerId, reason: "disabled", component: "configuration",
+      observedAt: now(), detail: "Provider is disabled by the operator. Accepted work remains queued.", operatorAction: "Enable the provider in Settings." };
+    if (!providerInstalled(id, registration)) return { kind: "provider_unavailable", providerId, reason: "cli_missing", component: "host",
+      observedAt: now(), detail: "Provider CLI is not installed on this host.", operatorAction: "Install the CLI, then recheck sign-in." };
     const resources = context.resourceAdmission?.snapshot(activeRuns.size);
-    if (resources?.state === "held") return { kind: "host_resource_pressure", providerId, observedAt: resources.observedAt, resourceAdmission: resources };
-    const auth = registration.authStatus ? engineAuthStatuses.snapshot(id) : { state: "known" as const, authenticated: true };
-    if (auth.state === "unknown") return { kind: "authentication_unknown", providerId,
-      ...(auth.lastKnown ? { lastKnownAuthentication: auth.lastKnown } : {}) };
-    if (!auth.authenticated) return { kind: "authentication_required", providerId, ...(auth.observedAt ? { observedAt: auth.observedAt } : {}) };
-    if (auth.diagnosticFailure || diagnosticCleanupPending(id)) return {kind:'provider_unavailable',providerId,...(auth.observedAt?{observedAt:auth.observedAt}:{})};
+    if (resources?.state === "held") return { kind: "host_resource_pressure", providerId, observedAt: resources.observedAt, resourceAdmission: resources,
+      reason: "host_pressure", component: "host", detail: "Waiting for host resources. Accepted work remains queued.", operatorAction: "Wait for host headroom to recover." };
+    const auth = authObservation ?? (registration.authStatus ? engineAuthStatuses.snapshot(id) : { state: "known" as const, authenticated: true });
+    const cleanupPending = Boolean(auth.diagnosticFailure) || diagnosticCleanupPending(id);
+    if (auth.state === "unknown") return { kind: "authentication_unknown", providerId, component: "authentication", observedAt: auth.observedAt ?? now(),
+      ...(auth.lastKnown ? { lastKnownAuthentication: auth.lastKnown } : {}),
+      ...(auth.nextAttemptAt ? { nextAttemptAt: auth.nextAttemptAt } : {}),
+      ...(auth.reason === "cleanup_failed"
+        ? { reason: "diagnostic_cleanup", detail: "Provider diagnostic cleanup is pending.", operatorAction: "Wait for the owned process to exit." }
+        : auth.reason === "probe_pending"
+          ? { reason: "probe_pending", detail: "Provider sign-in check is pending.", operatorAction: "Wait for the shared check to settle." }
+          : { reason: "probe_inconclusive", detail: "Provider sign-in could not be verified.", operatorAction: "Recheck provider status." }) };
+    if (!auth.authenticated) return { kind: "authentication_required", providerId, observedAt: auth.observedAt ?? now(),
+      reason: "sign_in_required", component: "authentication", detail: "Provider authentication is required.", operatorAction: "Sign in on this host, then recheck." };
+    if (cleanupPending) return { kind: "provider_unavailable", providerId, observedAt: auth.observedAt ?? now(),
+      reason: "diagnostic_cleanup", component: "authentication", detail: "Provider diagnostic cleanup is pending.", operatorAction: "Wait for the owned process to exit." };
     const denial = engineAvailability.denial(id);
-    return denial ? { kind: "provider_unavailable", providerId, observedAt: denial.observedAt } : undefined;
+    if (!denial) return undefined;
+    const retryAt = providerRefusalRetryAt(denial);
+    const failure = publicProviderFailure({ detail: denial.detail, category: denial.failureCategory });
+    return { kind: "provider_unavailable", providerId, observedAt: denial.observedAt, reason: "provider_refusal", component: "provider",
+      ...(retryAt === undefined ? {} : { nextAttemptAt: new Date(retryAt).toISOString() }),
+      failureCategory: failure.category, detail: failure.summary, operatorAction: failure.remediation };
   };
   const runtimeStatus = async (
     id: string,
@@ -171,6 +194,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     installed?: boolean;
     authentication: "checking" | "authenticated" | "unauthenticated" | "error";
     intakeReady: boolean;
+    admissionBlocker?: AdmissionBlocker;
     reachability: "unverified" | "reachable" | "degraded";
     billingMode?: "subscription" | "api";
     authDetail?: string;
@@ -187,11 +211,14 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     resourceAdmission?: import("@ponderosa/core").ResourceAdmissionDto;
   }> => {
     let resources = context.resourceAdmission?.snapshot(activeRuns.size);
-    if (!providerInstalled(id, registration)) return {
-      configured: true, installed: false, authentication: "unauthenticated",
-      intakeReady: false, reachability: "unverified",
-      availabilityDetail: "Provider CLI is not installed on this host. Install it, then recheck sign-in.",
-    };
+    if (!providerInstalled(id, registration)) {
+      const blocker = runtimeAdmissionBlocker(id, registration);
+      return {
+        configured: true, installed: false, authentication: "unauthenticated",
+        intakeReady: false, reachability: "unverified",
+        admissionBlocker: blocker, availabilityDetail: blocker?.detail,
+      };
+    }
     let auth: import("@ponderosa/core").EngineAuthStatus;
     try {
       if (id === "codex" && registration.authStatus && providerEnabled(id) && resources?.state !== "held") {
@@ -207,19 +234,24 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
         engineId: id,
       }, "provider authentication status failed");
       const authDetail = publicAuthStatusExceptionDetail(error);
+      const blocker = runtimeAdmissionBlocker(id, registration);
       return {
         configured: true,
         authentication: "error",
         intakeReady: false,
+        admissionBlocker: blocker,
         reachability: engineAvailability.get(id) ? engineAvailability.get(id)!.available ? "reachable" : "degraded" : "unverified",
         authDetail,
         ...(engineAuthStatuses.snapshot(id).lastKnown ? { authLastKnown: engineAuthStatuses.snapshot(id).lastKnown } : {}),
-        availabilityDetail: "runtime authentication could not be checked",
+        availabilityDetail: blocker?.detail ?? "runtime authentication could not be checked",
         availabilityCategory: "unavailable",
       };
     }
-    const unknown = auth.status === "unknown";
-    const checking = unknown && auth.reason === "probe_pending";
+    const authSnapshot = engineAuthStatuses.snapshot(id);
+    // The probe promise can settle after its admission observation was reset.
+    const unknown = auth.status === "unknown" || Boolean(registration.authStatus && authSnapshot.state === "unknown");
+    const observedReason = auth.status === "unknown" ? auth.reason : authSnapshot.reason;
+    const checking = unknown && observedReason === "probe_pending";
     const authDetail = checking ? resources?.state === "held"
       ? "Provider sign-in check is deferred while waiting for host resources."
       : "Provider sign-in check is pending."
@@ -229,20 +261,24 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       : "Provider authentication is required.";
     const denial = runtimeFailureDetail(id);
     const evidence = engineAvailability.get(id);
-    const enabled = providerEnabled(id);
-    const cleanupPending = Boolean(auth.diagnosticFailure) || diagnosticCleanupPending(id);
+    const blocker = runtimeAdmissionBlocker(id, registration, {
+      ...authSnapshot, state: unknown ? "unknown" : "known",
+      authenticated: registration.authStatus ? authSnapshot.authenticated : auth.authenticated,
+      diagnosticFailure: authSnapshot.diagnosticFailure, reason: observedReason,
+    });
     return {
       configured: true,
       installed: true,
       authentication: checking ? "checking" : unknown ? "error" : auth.authenticated ? "authenticated" : "unauthenticated",
       ...(auth.billingMode ? { billingMode: auth.billingMode } : {}),
-      intakeReady: enabled && !unknown && auth.authenticated && !cleanupPending && !denial && resources?.state !== "held",
+      intakeReady: !blocker,
+      ...(blocker ? { admissionBlocker: blocker } : {}),
       ...(resources ? { resourceAdmission: resources } : {}),
-      authObservedAt: engineAuthStatuses.snapshot(id).observedAt,
-      ...(auth.reason ? { authReason: auth.reason } : {}),
+      authObservedAt: authSnapshot.observedAt,
+      ...(observedReason ? { authReason: observedReason } : {}),
       ...(auth.diagnosticFailure?{authDiagnosticFailure:auth.diagnosticFailure}:{}),
       ...(auth.source ? { authSource: auth.source } : {}),
-      ...(unknown && engineAuthStatuses.snapshot(id).lastKnown ? { authLastKnown: engineAuthStatuses.snapshot(id).lastKnown } : {}),
+      ...(unknown && authSnapshot.lastKnown ? { authLastKnown: authSnapshot.lastKnown } : {}),
       reachability: evidence ? (evidence.available ? "reachable" : denial ? "degraded" : "unverified") : "unverified",
       ...(evidence ? {
         availabilityObservedAt: evidence.observedAt,
@@ -254,16 +290,9 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       ...(evidence && !evidence.available
         ? { availabilityCategory: evidence.failureCategory ?? "unknown" }
         : {}),
-      ...(!enabled ? { availabilityDetail: "disabled by the operator; queued work is held" }
-        : resources?.state === "held"
-        ? { availabilityDetail: "Waiting for host resources. Accepted work remains queued and will resume automatically when headroom recovers." }
-        : cleanupPending ? { availabilityDetail: "Provider diagnostic cleanup is pending; replacement remains blocked until the owned process exits." }
-        : !auth.authenticated
-        ? { availabilityDetail: authDetail ?? "runtime is not authenticated" }
-        : denial ? { availabilityDetail: denial }
-          : evidence?.available
-            ? { availabilityDetail: "Provider access check succeeded." }
-            : { availabilityDetail: "provider intake is enabled; reachability has not yet been verified by real work" }),
+      availabilityDetail: blocker?.detail ?? (evidence?.available
+        ? "Provider access check succeeded."
+        : "provider intake is enabled; reachability has not yet been verified by real work"),
     };
   };
   const engineDto = async (registration: EngineRegistration, refreshModels = false): Promise<EngineDto> => {

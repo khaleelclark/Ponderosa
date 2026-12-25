@@ -409,7 +409,7 @@ async function withCodexUsageRpc<T>(input: {
   sandboxMode: string;
   killGraceMs: number;
   options: ProviderUsageReadOptions;
-  read(rpc: JsonRpcProcess): Promise<T>;
+  read(rpc: JsonRpcProcess, readInitialAccount: () => Promise<{ identity: ProviderUsageAccountIdentity; announced: boolean }>): Promise<T>;
 }): Promise<T> {
   const { options } = input;
   if (options.signal.aborted) throw new ProviderUsageReadError("provider_temporarily_unavailable");
@@ -418,6 +418,8 @@ async function withCodexUsageRpc<T>(input: {
   options.signal.addEventListener("abort", abort);
   if (options.signal.aborted) controller.abort();
   let timedOut = false;
+  let awaitingInitialAccount = true;
+  let initialAnnouncement = false;
   const timeout = setTimeout(() => {
     timedOut = true;
     controller.abort();
@@ -436,14 +438,26 @@ async function withCodexUsageRpc<T>(input: {
     onRuntimeSpawned: options.onRuntimeSpawned,
     onRuntimeRootExit: () => undefined,
     onNotification: (notification) => {
-      if (notification.method === "account/updated") options.onProviderAccountChanged?.();
+      if (notification.method !== "account/updated") return;
+      // A fresh app-server announces its login before the first identity read.
+      // A second or later announcement is an unexplained authority change.
+      if (awaitingInitialAccount && !initialAnnouncement) {
+        initialAnnouncement = true;
+        return;
+      }
+      options.onProviderAccountChanged?.();
     },
     maxOutputBytes: 1_048_576,
   });
   try {
     await rpc.initialize();
-    return await input.read(rpc);
+    return await input.read(rpc, async () => {
+      const identity = codexAccountIdentity(await rpc.request("account/read", { refreshToken: false }));
+      awaitingInitialAccount = false;
+      return { identity, announced: initialAnnouncement };
+    });
   } catch (error) {
+    if (awaitingInitialAccount && initialAnnouncement) options.onProviderAccountChanged?.();
     if (timedOut) throw new ProviderUsageReadError("command_timeout", { timedOut: true });
     if (options.signal.aborted) throw new ProviderUsageReadError("provider_temporarily_unavailable");
     throw providerFailure(error, "invalid_provider_response");
@@ -463,9 +477,8 @@ export async function readCodexProviderUsageSnapshot(input: {
 }): Promise<ProviderUsageSnapshot> {
   return withCodexUsageRpc({
     ...input,
-    read: async (rpc) => {
-      const accountBefore = await rpc.request("account/read", { refreshToken: false });
-      const identityBefore = codexAccountIdentity(accountBefore);
+    read: async (rpc, readInitialAccount) => {
+      const { identity: identityBefore } = await readInitialAccount();
       input.options.onAccountIdentity?.(identityBefore);
       const limitsResult = await rpc.request("account/rateLimits/read").then(
         (value) => ({ status: "fulfilled" as const, value }),
@@ -501,7 +514,16 @@ export function readCodexProviderUsageAccountIdentity(input: {
 }): Promise<ProviderUsageAccountIdentity> {
   return withCodexUsageRpc({
     ...input,
-    read: async (rpc) => codexAccountIdentity(await rpc.request("account/read", { refreshToken: false })),
+    read: async (rpc, readInitialAccount) => {
+      const { identity, announced } = await readInitialAccount();
+      if (!announced) return identity;
+      const confirmed = codexAccountIdentity(await rpc.request("account/read", { refreshToken: false }));
+      if (identity.fingerprint !== confirmed.fingerprint) {
+        input.options.onProviderAccountChanged?.();
+        throw new ProviderUsageReadError("provider_temporarily_unavailable");
+      }
+      return confirmed;
+    },
   });
 }
 

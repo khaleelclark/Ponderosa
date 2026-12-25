@@ -156,7 +156,8 @@ test('absent or disabled provider discovery/recheck creates no helpers; reinstal
   registration.adapter.validateModel = async () => { discoveries++; return { valid: true }; };
   const engines = new Map([['claude', registration]]), auth = new EngineAuthStatusCache();
   const availability = { get: () => undefined, denial: () => undefined, record: x => x, servingBuildRevision: 'fixture', servingInstanceId: 'fixture' };
-  const workspace = { cursor: () => 0, getPreferences: () => ({ providerAvailability: { claude: enabled } }) };
+  const workspace = { cursor: () => 0, getPreferences: () => ({ providerAvailability: { claude: enabled } }),
+    updatePreferences(value) { enabled = value.providerAvailability.claude; } };
   const store = { getProject: id => id === project.id ? project : undefined, listAgents: () => [] };
   const plane = createEngineControlPlane({ engines, store, workspace, engineAuthStatuses: auth, engineAvailability: availability, providerUsage: {}, providerEnabled: () => enabled, applyOperatorModelOptions() {}, publishWorkspaceSince() {}, appendWorkspace() {}, activeRuns: new Map(), app, deletingProjectIds: new Set(), isClosed: () => false, providerProcessAuthority: { count:()=>0, register() { assert.fail('Unexpected provider process'); } } });
   registerEngineRoutes(app, { engines, store, workspace, engineDto: plane.engineDto, authStatuses: auth, availability, discoverModelCatalog: plane.discoverEngineModelCatalog, validateModel: plane.validateEngineModel, discoverCapabilities: plane.discoverEngineCapabilities, readCapabilities: plane.readEngineCapabilities, projectDeletionInProgress: () => false, publishWorkspaceSince() {}, notifyScheduler() {}, createOperationalNotification() {}, resolveOperationalNotification() {} });
@@ -171,6 +172,12 @@ test('absent or disabled provider discovery/recheck creates no helpers; reinstal
         const validate = await app.inject({ method: 'POST', url: '/api/projects/presence-project/engine-models/claude/validate', payload: { modelId: 'fixture' } });
         assert.equal(validate.statusCode, 409);
         const recheck = await app.inject({ method: 'POST', url: '/api/engines/claude/recheck' }); assert.equal(recheck.statusCode, 200); assert.equal(recheck.json().intakeReady, false);
+        if (scenario === 'disabled') {
+          const status = await plane.engineDto(registration);
+          assert.equal(status.admissionBlocker.reason, 'disabled');
+          assert.equal(status.admissionBlocker.component, 'configuration');
+          assert.equal(plane.runtimeAdmissionBlocker('claude', registration).reason, 'disabled');
+        }
       }
     }
     assert.equal(discoveries, 0); assert.equal(probes, 0); assert.equal(authReads, 0, 'Absent and disabled providers must not start authentication helpers');
@@ -182,6 +189,14 @@ test('absent or disabled provider discovery/recheck creates no helpers; reinstal
     await plane.engineDto(registration); assert.equal(authReads, reads, 'Repeated absent-provider status reads must not authenticate');
     installed = true;
     const present = await plane.engineDto(registration); assert.equal(present.installed, true); assert.equal(present.intakeReady, true);
+    const toggle = value => app.inject({method:'PATCH',url:'/api/engines/claude',payload:{enabled:value}});
+    const afterInstall = authReads;
+    assert.equal((await toggle(false)).json().admissionBlocker.reason,'disabled');
+    assert.equal(authReads,afterInstall);
+    assert.equal((await toggle(true)).json().intakeReady,true);
+    assert.equal((await toggle(true)).json().intakeReady,true);
+    assert.equal(authReads,afterInstall+1);
+
     const catalog = await app.inject({ method: 'GET', url: '/api/projects/presence-project/engine-models/claude' }); assert.equal(catalog.statusCode, 200); assert.equal(discoveries, 1);
     await app.inject({ method: 'POST', url: '/api/engines/claude/recheck' }); assert.equal(probes, 1);
     installed = false;
@@ -256,6 +271,7 @@ test('deferred sign-in checks stay checking during host pressure and recover wit
     assert.equal(held.authLastKnown.authenticated,true);assert.equal(held.resourceAdmission.state,'held');
     assert.match(held.authDetail,/deferred.*host resources/i);assert.match(held.availabilityDetail,/host resources/i);
     assert.equal(plane.runtimeAdmissionBlocker('claude',registration).kind,'host_resource_pressure');
+    assert.equal(held.admissionBlocker.reason,'host_pressure');
     resources={state:'ready',protected:true,reason:'within_budget'};
     const recovered=await plane.runtimeStatus('claude',registration);
     assert.equal(reads,2);assert.equal(recovered.authentication,'authenticated');assert.equal(recovered.intakeReady,true);
@@ -266,7 +282,10 @@ test('deferred sign-in checks stay checking during host pressure and recover wit
     const checking=await plane.runtimeStatus('claude',registration);
     assert.equal(checking.authentication,'checking');assert.match(checking.authDetail,/pending/);assert.equal(checking.intakeReady,false);
     auth.invalidate('claude');answer={authenticated:false,status:'unknown',reason:'timeout'};
-    assert.equal((await plane.runtimeStatus('claude',registration)).authentication,'error');
+    const inconclusive=await plane.runtimeStatus('claude',registration);
+    assert.equal(inconclusive.authentication,'error');
+    assert.equal(inconclusive.admissionBlocker.reason,'probe_inconclusive');
+    assert.equal(plane.runtimeAdmissionBlocker('claude',registration).reason,'probe_inconclusive');
     auth.invalidate('claude');resources={state:'ready',protected:true,reason:'within_budget'};
     let release,entered;const waiting=new Promise(resolve=>release=resolve),started=new Promise(resolve=>entered=resolve);
     registration.authStatus=async()=>{entered();await waiting;return {authenticated:true}};
@@ -1091,6 +1110,71 @@ test('admitted Run authentication fence ignores diagnostic expiry but retains ob
  cache.invalidate('codex');assert.equal(pendingInvalidated(),false,'explicit invalidation fences authority while diagnostic cleanup remains owned');
  assert.equal(cache.get('codex',async()=>{throw Error('must retain existing pending slot')}),pending);
  release(signedIn);await pending;assert.equal(pendingInvalidated(),false,'the same refreshed credentials cannot revive invalidated work');
+});
+
+test('provider resource admission distinguishes expired measurements from confirmed pressure',async()=>{
+ const {ResourceAdmission}=await import('../../apps/server/dist/resource-admission.js');
+ let now=Date.parse('2026-01-01T00:00:00Z'),memoryFullPercent=0;
+ const admission=new ResourceAdmission({},async()=>({
+  source:'linux_host',availableBytes:8*1024**3,memoryFullPercent,ioFullPercent:0,
+ }),()=>now,'linux');
+ assert.equal((await admission.observe()).state,'ready');
+ assert.equal(admission.capacity(),24);
+ now+=10_001;
+ assert.equal(admission.snapshot().reason,'measurement_stale');
+ assert.equal(admission.capacity(),Infinity);
+ assert.equal((await admission.observe()).state,'ready');
+ assert.equal(admission.capacity(),24);
+ now+=2000;memoryFullPercent=6;
+ assert.equal((await admission.observe()).reason,'host_resource_pressure');
+ assert.equal(admission.capacity(),0);
+ now+=2000;memoryFullPercent=0;
+ assert.equal((await admission.observe()).state,'held');
+ now+=2000;
+ assert.equal((await admission.observe()).state,'ready');
+ assert.equal(admission.capacity(),24);
+});
+
+test('provider auth readiness shares the native check across the 250 ms diagnostic boundary', async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});
+ for(const elapsed of [249,251]){
+  let release,reads=0;
+  const cache=new EngineAuthStatusCache();
+  const load=()=>{reads++;return new Promise(resolve=>{release=resolve;});};
+  const first=cache.read('codex',load);
+  await Promise.resolve();
+  t.mock.timers.tick(elapsed);
+  if(elapsed===249){
+   release({authenticated:true});
+   assert.equal((await first).authenticated,true);
+  }else{
+   assert.equal((await first).reason,'probe_pending');
+   assert.equal(cache.snapshot('codex').state,'unknown');
+   const pending=cache.get('codex',load);
+   release({authenticated:true});
+   assert.equal((await pending).authenticated,true);
+  }
+  assert.equal(reads,1);
+  assert.equal(cache.snapshot('codex').authenticated,true);
+ }
+});
+
+test('provider enable retains historical sign-in and fences a pending pre-enable probe', async ()=>{
+ let release;
+ const cache=new EngineAuthStatusCache();
+ await cache.get('codex',async()=>({authenticated:true}));
+ const pending=cache.refresh('codex',()=>new Promise(resolve=>{release=resolve;}));
+ await Promise.resolve();
+ cache.resetObservation('codex');
+ assert.equal(cache.snapshot('codex').state,'unknown');
+ assert.equal(cache.snapshot('codex').lastKnown.authenticated,true);
+ const held=cache.get('codex',()=>assert.fail('owned diagnostic was replaced'));
+ release({authenticated:true});
+ await pending;
+ assert.equal((await held).status,'unknown');
+ assert.equal(cache.snapshot('codex').state,'unknown');
+ assert.equal((await cache.get('codex',async()=>({authenticated:false}))).authenticated,false);
+ assert.equal(cache.snapshot('codex').authenticated,false);
 });
 
 test('UI035: provider status changes wake once per settled probe and never grant admission from an unknown snapshot', async () => {

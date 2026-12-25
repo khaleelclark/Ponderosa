@@ -53,7 +53,15 @@ export type AgentOperationalReason =
 export interface QueuedAdmissionBlockerDto {
   kind: "provider_disabled" | "authentication_unknown" | "authentication_required" | "provider_unavailable" | "host_resource_pressure";
   providerId: string;
+  reason?: "disabled" | "cli_missing" | "host_pressure" | "probe_pending" | "probe_inconclusive"
+    | "sign_in_required" | "diagnostic_cleanup" | "provider_refusal";
+  component?: "configuration" | "host" | "authentication" | "provider";
+  failureCategory?: import("../provider-failure-summary.js").ProviderFailureCategory;
+  detail?: string;
+  operatorAction?: string;
   observedAt?: string;
+  /** Earliest eligible recheck when the responsible component has a timed hold. */
+  nextAttemptAt?: string;
   resourceAdmission?: import("./provider-engine.js").ResourceAdmissionDto;
   /** At most five minutes old; explicitly not current authentication authority. */
   lastKnownAuthentication?: { authenticated: boolean; observedAt: string };

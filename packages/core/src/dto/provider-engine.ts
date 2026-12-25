@@ -342,6 +342,7 @@ export interface EngineDto {
   /** Scheduler intake may start real provider work. This is admission state,
    * not a claim that a provider request has already succeeded. */
   intakeReady: boolean;
+  admissionBlocker?: import("./common.js").QueuedAdmissionBlockerDto;
   /** Last real provider observation. Authentication alone remains unverified. */
   reachability: "unverified" | "checking" | "reachable" | "degraded";
   /** Positive/negative provider evidence behind reachability and intake. */

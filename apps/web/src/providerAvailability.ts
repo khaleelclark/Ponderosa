@@ -13,8 +13,12 @@ function providerAvailabilityCategory(
 }
 
 export function providerAvailabilityMessage(
-  engine: Pick<EngineDto, "id" | "displayName" | "enabled" | "authentication" | "reachability" | "availabilityDetail" | "availabilityCategory" | "authDetail" | "resourceAdmission">,
+  engine: Pick<EngineDto, "id" | "displayName" | "enabled" | "authentication" | "reachability" | "availabilityDetail" | "availabilityCategory" | "authDetail" | "resourceAdmission" | "admissionBlocker">,
 ): string {
+  if (engine.admissionBlocker?.detail) {
+    const { detail, operatorAction } = engine.admissionBlocker;
+    return `${engine.displayName}. ${detail}${operatorAction ? ` ${operatorAction}` : ""}`;
+  }
   if (engine.enabled === false) {
     return `${engine.displayName} is disabled. Enable it in Settings or choose another provider.`;
   }
