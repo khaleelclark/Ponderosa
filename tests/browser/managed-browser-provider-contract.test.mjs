@@ -9,13 +9,40 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { AgentStore } from '../../packages/agents/dist/index.js';
-import { PONDEROSA_BROWSER_TOOLS, PONDEROSA_COMPUTER_USE_TOOL, computerUseWithoutManagedBrowser } from '../../packages/core/dist/index.js';
+import { CAPABILITY_IDS, PONDEROSA_BROWSER_TOOLS, PONDEROSA_COMPUTER_USE_TOOL, computerUseWithoutManagedBrowser } from '../../packages/core/dist/index.js';
 import { encodeSessionTools } from '../../packages/engines/dist/ponderosa-mcp-contract.js';
 import { until, withFixture } from '../shared/fixture.mjs';
 import { inertClaudeHandoff } from '../shared/inert-claude-handoff.mjs';
 import { inertCodex } from '../shared/inert-codex.mjs';
 
 const oldToolNames = PONDEROSA_BROWSER_TOOLS.map(tool => tool.name);
+
+test('nested Branch catalogs keep the boot-time managed browser policy', { timeout: 30000 }, async t => {
+  const previous = process.env.PONDEROSA_MANAGED_BROWSER;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PONDEROSA_MANAGED_BROWSER;
+    else process.env.PONDEROSA_MANAGED_BROWSER = previous;
+  });
+  process.env.PONDEROSA_MANAGED_BROWSER = 'off';
+  await withFixture(t, async f => {
+    process.env.PONDEROSA_MANAGED_BROWSER = 'on';
+    const branch = f.ok(await f.api('POST', '/api/branches', { name: 'Policy fixture', idempotencyKey: randomUUID() }));
+    const chat = f.ok(await f.api('POST', `/api/branches/${branch.id}/chats`, { label: 'Worker Chat', defaultEngine: 'codex' },
+      { 'idempotency-key': randomUUID() }));
+    const agent = f.ok(await f.api('POST', `/api/branches/engine/projects/${chat.projectId}/agents`,
+      { title: 'Worker', engine: 'codex', conversationId: chat.id, idempotencyKey: randomUUID() }));
+    for (const scope of ['/api/workspace', '/api/branches/engine/workspace', `/api/branches/${branch.id}`,
+      `/api/branches/${branch.id}/chats/${chat.id}`, `/api/branches/${branch.id}/agents/${agent.id}`]) {
+      const { catalog } = f.ok(await f.api('GET', scope + '/capabilities'));
+      assert.doesNotMatch(JSON.stringify(catalog), /ponderosa_browser_|supported browser upload/);
+      for (const id of [CAPABILITY_IDS.browserRead, CAPABILITY_IDS.browserInteract]) {
+        const browser = catalog.find(item => item.id === id);
+        assert.equal(browser?.available, false);
+        assert.match(browser.unavailableReason, /disabled on this installation/);
+      }
+    }
+  });
+});
 
 function checkOffTools(tools, systemPrompt) {
   assert.deepEqual(tools.filter(tool => tool.name.startsWith('ponderosa_browser_')).map(tool => tool.name), []);
