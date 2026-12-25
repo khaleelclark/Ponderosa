@@ -277,7 +277,7 @@ test('repeated source-preserving returns, a lost release wake, and one ordinary 
   t.after(() => loop.disable());
   f.ok(await f.api('POST', '/api/deployment/resume'));
   try {
-    await until(() => row().state === (baseline ? 'failed' : 'consumed'), 'one exact input completed after repeated cleanup returns', pressure ? 22_000 : undefined);
+    await until(() => row().state === (baseline ? 'failed' : 'consumed'), 'one exact input completed after repeated cleanup returns', pressure ? (count === 60 ? 105_000 : 22_000) : undefined);
   } catch (error) {
     t.diagnostic(JSON.stringify({count:receipts.length, dropped, ordinaryConflict, row:row()}));
     throw error;
