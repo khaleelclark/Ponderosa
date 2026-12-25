@@ -231,6 +231,8 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     const select = () => {
       for (const task of tasks.parallelAssignments(current,root.activeEngine,context.readyAssignmentEngines())) {
         if (createdFor !== undefined && createdFor !== task.id) continue;
+        // An exact Workspace builder already owns this assignment.
+        if (task.assignments?.some(binding=>binding.role === 'builder')) continue;
         const runtime = tasks.composerAssignment(task);
         const original = runtime && store.getCommunicationEvent(task.projectId,task.communicationEventId);
         if (runtime && !original) continue;

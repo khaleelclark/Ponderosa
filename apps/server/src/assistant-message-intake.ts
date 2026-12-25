@@ -86,6 +86,12 @@ function correctionInstruction(text: string, names: ReadonlyArray<TaskName>): bo
     (edit.test(command(clause)) || /^(?:depart|prefer)\b/iu.test(command(clause))));
 }
 
+// Keep ambiguous phrasing in the normal lane, even when the classifier says independent.
+function independentQuestionText(text: string): boolean {
+  return /^(?:what|which|when|where|why|who|how)\s+.+[?？]$/isu.test(text.trim()) &&
+    !/\b(?:you|your|it|its|this|that|these|those|first|second|third|last|previous|earlier|other|same|again|instead|add|change|stop|cancel|pause|resume|approve|reject|continue|send|run|update|replace|result|status)\b/iu.test(text);
+}
+
 function namedCorrectionTarget(text: string, candidates: ReadonlyArray<TaskName>,
   target: Pick<Candidate, "id">): boolean {
   const named = namedTasks(text, candidates);
@@ -219,7 +225,7 @@ export function createAssistantMessageIntake(context: {
         source.audience.agentId === owner.agentId) return source;
   }
 
-  const foregroundPairRow = db.prepare(`SELECT payload_json payload, available_at availableAt FROM agent_activations
+  const foregroundPairRow = db.prepare(`SELECT payload_json payload FROM agent_activations
     WHERE id=? AND agent_id=? AND project_id=? AND scope_key=? AND state='pending'
       AND kind='human_message' AND dispatch_policy='next_run' AND available_at<=?`);
   function preferQuestion(acknowledgementId: string, questionId: string, now: string): boolean {
@@ -228,10 +234,10 @@ export function createAssistantMessageIntake(context: {
     if (!owner || !tasks || !currentOwner(owner) || !context.permitsIdleIntake(owner) ||
         context.hasBlockingDecision(owner) || hasIntakePin.get(acknowledgementId) || hasIntakePin.get(questionId)) return false;
     const row = (id: string) => foregroundPairRow.get(id, owner.agentId, owner.projectId,
-      'conversation:' + owner.conversationId, now) as {payload:string; availableAt:string} | undefined;
+      'conversation:' + owner.conversationId, now) as {payload:string} | undefined;
     const ack = row(acknowledgementId);
     const question = row(questionId);
-    if (!ack || !question || Date.parse(now) - Date.parse(ack.availableAt) >= assistantIntakeDeadlineMs) return false;
+    if (!ack || !question) return false;
     const previous = JSON.parse(ack.payload) as {assistantAcknowledgementTaskId?: string; assistantDisposition?: string;
       communication?: CommunicationEvent; decision?: unknown};
     const input = JSON.parse(question.payload) as {assistantClassification?: {kind:string; sourceHash?:string}; communication?: CommunicationEvent; decision?: unknown};
@@ -240,14 +246,15 @@ export function createAssistantMessageIntake(context: {
         !previous.communication || !input.communication) return false;
     const source = humanSource(owner,input.communication.eventId);
     const candidates = tasks.intakeCandidates(owner);
-    if (!source || !completeText(source) || source.attachments?.length ||
+    if (!source || !completeText(source) || source.attachments?.length || !independentQuestionText(source.text) ||
         input.assistantClassification.sourceHash !== createHash("sha256").update(source.text).digest("hex") ||
         tasks.taskForSource(owner,source.eventId) || assistantForegroundControl(source.text,candidates) ||
         namedTasks(source.text,candidates).length || correctionInstruction(source.text,[]) ||
         correctionExchangeForAnswer(db,owner,source.eventId)) return false;
 
     const task = tasks.get(owner,previous.assistantAcknowledgementTaskId);
-    if (!task || task.communicationEventId !== previous.communication.eventId ||
+    if (!task || (task.state !== "open" && task.state !== "waiting") ||
+        task.communicationEventId !== previous.communication.eventId ||
         !humanSource(owner,task.communicationEventId)) return false;
     const correction = task.corrections?.at(-1);
     if (correction && (!correction.requestId || correction.status === 'not_applied')) return false;
@@ -260,6 +267,9 @@ export function createAssistantMessageIntake(context: {
         !['open','in_progress','completed'].includes(request.state) ||
         request.recipientAgentId !== builder.workerAgentId || request.projectId !== builder.destinationProjectId ||
         request.conversationId !== builder.destinationChatId) return false;
+    const delivery = coordination.requestDelivery(request.id)?.deliveryState;
+    if (!delivery || delivery === 'delivery_uncertain' || delivery === 'delivery_failed' ||
+        delivery === 'delivery_cancelled') return false;
     const original = task.assignments?.find(binding=>binding.role === 'builder' &&
       binding.requestId === builder.workspaceActionId && binding.workspaceActionId === builder.workspaceActionId);
     if (!original || original.workerAgentId !== builder.workerAgentId ||
@@ -485,7 +495,7 @@ export function createAssistantMessageIntake(context: {
             }
             fallback(undefined, !namedCorrectionTarget(message.text, candidates, target));
           } else if (proposal.kind === "independent_question" && Object.keys(proposal).length === 1 &&
-              !correction && !names.length && !message.attachments?.length) {
+              !correction && !names.length && !message.attachments?.length && independentQuestionText(message.text)) {
             release.run(now, now, 0, JSON.stringify({kind:"independent_question",startedAt,completedAt:now,
               sourceHash:createHash("sha256").update(message.text).digest("hex")}),
               reservation.id,reservation.availableAt,reservation.activationPayload);
