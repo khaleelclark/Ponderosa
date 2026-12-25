@@ -732,18 +732,18 @@ export class ClaudeStreamSession implements RuntimeSession {
     const map = claudeStreamEventMapper();
     try {
       for await (const raw of this.mediaReplayFraming().parse(stdout as AsyncIterable<Buffer>)) {
-        const frame=raw && typeof raw==='object'?raw as {type?:unknown;request?:{subtype?:unknown}}:undefined;
-        if (this.unconfirmedSteering &&
-            (frame?.type === "control_request" || frame?.type === "assistant" || frame?.type === "stream_event")) {
-          // Until the host commits the echo, these frames cannot be attributed to the original opening.
+        if (this.taskStop.observe(raw)) continue;
+        if (this.controls.observe(raw)) continue;
+        const frame=raw && typeof raw==='object'?raw as {type?:unknown;isReplay?:unknown;request?:{subtype?:unknown}}:undefined;
+        if (this.unconfirmedSteering && frame?.type !== "result") {
+          // Exact echoes commit in the framer. Other replays cannot enter work projection.
+          if (frame?.type === "user" && frame.isReplay === true) continue;
           const closing = this.close();
           void closing.catch(() => undefined);
           yield { type: "error", message: "Claude produced work before steering delivery was confirmed" };
           await closing;
           return;
         }
-        if (this.taskStop.observe(raw)) continue;
-        if (this.controls.observe(raw)) continue;
         const pending=this.verifiedInput;
         if(pending && (frame?.type==='assistant'||frame?.type==='result'||frame?.type==='stream_event'||
            frame?.type==='control_request' && (frame.request?.subtype==='can_use_tool'||frame.request?.subtype==='hook_callback'))){

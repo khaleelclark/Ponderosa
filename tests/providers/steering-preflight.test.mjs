@@ -243,11 +243,18 @@ for (const refusal of [
   });
 }
 
-for (const echo of ['committed', 'host refused', 'wrong input']) {
-  test(`Claude same-chunk callback crosses only a committed steering echo: ${echo}`, async () => {
+const followUpFrames = [
+  { type: 'control_request', request: { subtype: 'can_use_tool' } },
+  { type: 'system', subtype: 'task_started', session_id: 'fixture', task_id: 'native-task', description: 'fixture task' },
+  { type: 'user', session_id: 'fixture', message: { role: 'user',
+    content: [{ type: 'tool_result', tool_use_id: 'fixture-tool', content: 'fixture result' }] } },
+];
+for (const echo of ['committed', 'host refused', 'wrong input']) for (const followUp of followUpFrames) {
+  test(`Claude same-chunk ${followUp.subtype ?? followUp.type} requires a committed steering echo: ${echo}`, async () => {
     const frames = [];
     const observed = [];
     let callbacks = 0;
+    let observedWork = 0;
     let retired = false;
     const runtime = claude(ClaudeStreamSession.prototype.writeInputFrame);
     Object.assign(runtime, {
@@ -261,7 +268,14 @@ for (const echo of ['committed', 'host refused', 'wrong input']) {
       taskStop: { observe: () => false, close() {} },
       controls: { observe: () => false },
       fileHistory: { observe: () => false },
-      taskLifetime: { stopHook: () => undefined, observe: () => [], project: event => [event] },
+      taskLifetime: {
+        stopHook: () => undefined,
+        observe: frame => {
+          if (frame.type === 'system' || (frame.type === 'user' && !frame.isReplay)) observedWork++;
+          return [];
+        },
+        project: event => [event],
+      },
       modelGuard: () => undefined,
       contextObservations: { submit() {}, observe() {} },
       handleNativeRequest: frame => {
@@ -283,10 +297,13 @@ for (const echo of ['committed', 'host refused', 'wrong input']) {
     assert.equal(runtime.activeSteeringTurn(), undefined);
     observed.push({ ...frames[0], uuid: echo === 'wrong input' ? 'foreign-input' : frames[0].uuid,
       isReplay: true, parent_tool_use_id: null });
-    observed.push({ type: 'control_request', request: { subtype: 'can_use_tool' } });
-    for await (const _event of runtime.eventStream()) {}
+    observed.push(followUp);
+    const events = [];
+    for await (const event of runtime.eventStream()) events.push(event);
     assert.equal(await result, echo === 'committed' ? 'accepted' : 'unconfirmed');
-    assert.equal(callbacks, echo === 'committed' ? 1 : 0);
+    assert.equal(callbacks, echo === 'committed' && followUp.type === 'control_request' ? 1 : 0);
+    assert.equal(observedWork, echo === 'committed' && followUp.type !== 'control_request' ? 1 : 0);
+    assert.equal(events.some(event => event.type === 'tool_result'), echo === 'committed' && followUp.type === 'user');
     assert.equal(retired, echo !== 'committed');
   });
 }
