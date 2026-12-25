@@ -19,6 +19,7 @@ import {
 } from "../browser-session-manager.js";
 import { activeChatResourceOwner, retainedRuntimeResources } from "../product-scope.js";
 import { BrowserDriverActionError } from "../chrome-cdp-driver.js";
+import { managedBrowserDisabled } from "../browser-security.js";
 import type { BrowserProfileAuthority } from "../browser-profile-authority.js";
 import type {
   ActiveRun,
@@ -715,6 +716,7 @@ export function registerAgentRuntimeToolRoutes(
     if (deletingProjectIds.has(agent.projectId) || deletingAgentIds.has(agent.id)) {
       return reply.code(409).send({ error: "browser owner deletion is in progress" });
     }
+    if (browserSessions.managedBrowserEnabled === false) return reply.code(503).send(managedBrowserDisabled);
     const requestedSelection = request.body?.browser;
     if (requestedSelection !== undefined && (operation !== "open" ||
         !["saved", "temporary", "chrome", "pine", "chrome_with_pine_fallback"].includes(requestedSelection))) {
