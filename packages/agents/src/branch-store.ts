@@ -4083,13 +4083,14 @@ export class BranchStore {
   }
 
   private readSavedResultCandidate(executionId:string,stepExecutionId:string):SavedBranchResult|undefined {
-    // Bind the exact Request before probing its activation links.
+    // Bind the latest attempt by step and number before probing the exact Request links.
     // Both forms of evidence require one exclusive, acknowledged Request.
     const candidates=this.savedResultCandidates??=this.sqlite.prepare(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
         source.agent_id AS agentId,source.fencing_token AS fence,source.lease_owner AS workerId,source.terminal_at AS terminalAt
       FROM branch_executions execution JOIN branch_step_executions step ON step.execution_id=execution.id
       JOIN branch_paths path ON path.id=step.path_id AND path.step_execution_id=step.id
       JOIN branch_attempts attempt ON attempt.step_execution_id=step.id
+        AND attempt.number=(SELECT MAX(latest.number) FROM branch_attempts latest WHERE latest.step_execution_id=step.id)
       JOIN coordination_requests request ON request.id=attempt.request_id
       CROSS JOIN activation_sources report_link ON report_link.source_kind='request' AND report_link.source_id=request.id
       CROSS JOIN agent_activations report ON report.id=report_link.activation_id AND report.project_id=request.project_id
@@ -4102,7 +4103,6 @@ export class BranchStore {
         AND packet.agent_id=source.agent_id AND packet.project_id=source.project_id
       WHERE execution.id=? AND step.id=? AND execution.cancel_requested=0 AND attempt.cancel_requested=0
         AND step.state='waiting' AND attempt.state='waiting' AND request.state IN ('open','in_progress')
-        AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=step.id AND newer.number>attempt.number)
         AND json_extract(report.payload_json,'$.requestId')=request.id
         AND source.status='completed' AND source.terminal_at IS NOT NULL AND source.prompt_injection_state='injected'
         AND report.state IN ('pending','retry_pending') AND report.dispatch_policy='next_run'
