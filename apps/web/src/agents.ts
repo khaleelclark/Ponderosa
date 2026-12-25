@@ -224,26 +224,26 @@ export function agentStatusPresentation(
     : lastSeenWorking && Number.isFinite(lease) && lease <= (options.now ?? Date.now()) ? "Runtime ownership expired."
     : lastSeenWorking ? "Current provider ownership is unavailable."
     : undefined;
-  const accessibleLabel = [
-    `Agent Status: ${coarseLabel}`,
+  const statusEvidence = [
     backgroundWork ? "Background command still running" : undefined,
     runtimeDetail, lastProgress,
-  ].filter(Boolean).join(detailed ? " · " : "; ");
+  ].filter(Boolean);
+  const accessibleLabel = [`Agent Status: ${coarseLabel}`, ...statusEvidence].join(detailed ? " · " : "; ");
   const admissionDetail = blocker && status === "blocked"
     ? `Held for ${blocker.kind === "host_resource_pressure" ? "host resources" : `${blocker.providerId}: ${blocker.kind.replaceAll("_", " ")}`}. Last observation: ${blocker.observedAt ? new Date(blocker.observedAt).toLocaleString() : "unavailable"}.`
     : undefined;
+  const detailEvidence = [
+    lastSeenWorking && hasConfirmationTime ? `Last confirmed ${confirmedTime.toLocaleString()}` : undefined,
+    admissionDetail,
+    queueDetail,
+  ].filter(Boolean);
   const coarse = {
     status: lastSeenWorking ? "idle" as const : displayStatus,
     lastSeenWorking,
     label: coarseLabel,
     accessibleLabel,
     lastProgress,
-    detail: [
-      accessibleLabel,
-      lastSeenWorking && hasConfirmationTime ? `Last confirmed ${confirmedTime.toLocaleString()}` : undefined,
-      admissionDetail,
-      queueDetail,
-    ].filter(Boolean).join(" · "),
+    detail: [accessibleLabel, ...detailEvidence].join(" · "),
   };
   const phase = health?.phase;
   if (
@@ -279,7 +279,7 @@ export function agentStatusPresentation(
     ].filter(Boolean).join("; ");
     return {
       ...coarse,
-      detail: `${coarse.detail}; Stopping${identities ? `; ${identities}` : ""}`,
+      detail: identities ? `${coarse.detail}; ${identities}` : coarse.detail,
     };
   }
 
@@ -308,13 +308,18 @@ export function agentStatusPresentation(
         return name ? `${name} (${agentId})` : agentId;
       }).join(", ")}`
     : undefined;
-  const detail = [
-    `Agent Status: ${label}`,
+  const phaseLabel = `Agent Status: ${label}`;
+  const dependencyDetail = [
     counterparties,
     identity,
     `${phase.dependencyCount} unresolved ${phase.dependencyCount === 1 ? "request" : "requests"}`,
   ].filter(Boolean).join("; ");
-  return { ...coarse, label, accessibleLabel: `Agent Status: ${label}`, detail: `${coarse.detail}; ${detail}` };
+  return {
+    ...coarse,
+    label,
+    accessibleLabel: phaseLabel,
+    detail: [phaseLabel, ...statusEvidence, ...detailEvidence, dependencyDetail].join(" · "),
+  };
 }
 
 export function relativeTime(iso: string | undefined): string {

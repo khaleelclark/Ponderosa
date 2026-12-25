@@ -40,6 +40,14 @@ function saveJournal(current:ConversationDraftDto|undefined,conversationId:strin
 }
 
 export async function messageTimelineRecoveryMountedRegression():Promise<void>{
+ await messageTimelineRecovery(false);
+}
+
+export async function messageTimelineCanonicalClearsUncertaintyRegression():Promise<void>{
+ await messageTimelineRecovery(true);
+}
+
+async function messageTimelineRecovery(canonicalWhileUncertain: boolean):Promise<void>{
  const host=document.createElement('div');document.body.append(host);const root=createRoot(host),client=new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}});client.setQueryData(queryKeys.assetLimits.all,DEFAULT_ASSET_LIMITS);
  const original={get:api.getConversationDraft,put:api.putConversationDraft};let draft:ConversationDraftDto|undefined,retireFails=false,epoch=0;
  api.getConversationDraft=async(conversationId,ownerId)=>draft??{conversationId,ownerId,revision:0,text:'',attachmentIds:[],attachments:[],updatedAt:'2026-11-10T00:00:00Z'};
@@ -53,6 +61,21 @@ export async function messageTimelineRecoveryMountedRegression():Promise<void>{
  try{
   render();await until(()=>host.querySelector('[aria-label="Message"]')?.textContent?.includes('Original exact')===true,'Draft hydrates');await settle();await settle();press(host,'Send Message');await until(()=>attempts.length===1,'Preparation begins');
   const initial=readCapturedSubmissions(scope)[0],anchor=capturedMessageAnchor(initial.pending.idempotencyKey),node=host.querySelector('#'+anchor);assert(node&&node.textContent?.includes('Original exact captured text')&&node.textContent.includes('Sending'),'Immediate normal bubble renders before actual dispatch');assert(!host.querySelector('[aria-label="Queued Messages"]'),'No normal Send recovery tray');assert(node.querySelector('[aria-label="Copy Whole Message"]'),'Sending retains Copy Whole Message');
+  if(canonicalWhileUncertain){
+   await attempts[0].context.beforeDispatch?.({prefix:'timeline',seed:'exact-operation'});
+   attempts[0].reject(new ApiRequestError(503,'Lost response after actual dispatch'));
+   await until(()=>node.textContent?.includes('Delivery Not Confirmed')===true,'Message uncertainty is visible before canonical arrival');
+   const id='timeline-'+await sha256Bytes(new TextEncoder().encode('exact-operation'));
+   rows=[canonical(id,attempts[0].text)];
+   render();
+   await until(()=>host.querySelectorAll('article').length===1
+     && host.querySelector('#'+anchor)?.textContent?.includes('Delivery Not Confirmed')===false,
+     'One canonical row clears the visible uncertainty at the same anchor');
+   await settle();
+   assert(attempts.length===1,'Canonical arrival did not send again');
+   assert(!host.querySelector('#'+anchor+' button'),'Canonical row has no obsolete recovery action');
+   return;
+  }
   attempts[0].reject(Error('Controlled preparation failure'));await until(()=>host.textContent?.includes('Not Sent')===true,'Predispatch failure remains Not Sent');assert(host.querySelector('#'+anchor)===node,'Failure keeps the same timeline anchor');assert(node.querySelector('[aria-label="Copy Whole Message"]'),'Failed retains Copy Whole Message');assert(node.querySelector('time')?.dateTime===new Date(initial.createdAt).toISOString(),'Failure keeps original capture timestamp');await retryMessage(host);await until(()=>attempts.length===2,'Retry begins once');assert(attempts[1].context.pendingSubmission!.idempotencyKey===initial.pending.idempotencyKey&&attempts[1].text===attempts[0].text,'Retry retains exact identity and text');
   await attempts[1].context.beforeDispatch?.({prefix:'timeline',seed:'exact-operation'});attempts[1].reject(new ApiRequestError(503,'Lost response after actual dispatch'));await until(()=>host.textContent?.includes('Delivery Not Confirmed')===true,'Actual dispatch uncertainty is preserved');assert(![...host.querySelectorAll('button')].some(button=>button.textContent==='Remove'),'Unconfirmed input cannot be removed');
   epoch++;render();await until(()=>host.textContent?.includes('Delivery Not Confirmed')===true,'Reload/navigation projects the existing outbox');await retryMessage(host);await until(()=>attempts.length===3,'Exact retry begins after reload');await attempts[2].context.beforeDispatch?.({prefix:'timeline',seed:'exact-operation'});attempts[2].reject(new ApiRequestError(400,'Later definite rejection'));await until(()=>readCapturedSubmissions(scope)[0]?.error==='Later definite rejection','Later rejection settles');assert(readCapturedSubmissions(scope)[0].status==='unknown','Later rejection cannot erase earlier uncertainty');
