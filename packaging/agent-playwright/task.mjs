@@ -8,8 +8,8 @@ process.env.PLAYWRIGHT_BROWSERS_PATH = fileURLToPath(new URL('./browsers/', impo
 let browser;
 let stage = 'availability';
 try {
-  const { chromium } = await import('./node_modules/playwright-core/index.mjs');
   const selection = await selectBrowser(runtime);
+  const { chromium } = await import('./node_modules/playwright-core/index.mjs');
   stage = 'launch';
   const env = { HOME: tmpdir(), TMPDIR: tmpdir(), PATH: process.env.PATH, LANG: 'C.UTF-8' };
   for (const name of ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {

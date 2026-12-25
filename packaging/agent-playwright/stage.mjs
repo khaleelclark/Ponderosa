@@ -13,16 +13,15 @@ const source = fileURLToPath(new URL('.', import.meta.url));
 const manifestBytes = readFileSync(join(source, 'package-manifest.json'));
 const approved = JSON.parse(manifestBytes);
 
-const systemManifest = Buffer.from(JSON.stringify({ ...approved, chromium: systemChrome }, null, 2) + '\n');
-
 async function verifySystemInstall() {
-  await verifySystemChrome();
+  const systemPathIdentity = await verifySystemChrome();
   const env = { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' };
   const version = execFileSync(systemChrome.path, ['--version'], { env, encoding: 'utf8', timeout: 5000,
     stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   if (version !== 'Google Chrome ' + systemChrome.version) {
     throw new Error('Agent Playwright could not verify the approved system Chrome browser version.');
   }
+  return Buffer.from(JSON.stringify({ ...approved, chromium: systemChrome, systemPathIdentity }, null, 2) + '\n');
 }
 
 export async function treeSha256(root) {
@@ -65,23 +64,24 @@ async function verifyBundledBrowser(browser) {
 async function verifyInstallation(prefix, expectedManifest) {
   const lib = join(prefix, 'lib/ponderosa-agent-playwright');
   const installed = readFileSync(join(lib, 'package-manifest.json'));
+  const system = JSON.parse(installed).chromium?.source === 'system';
+  const approvedManifest = system ? await verifySystemInstall() : manifestBytes;
   if ((expectedManifest && !installed.equals(expectedManifest)) ||
-      (!installed.equals(manifestBytes) && !installed.equals(systemManifest))) {
+      !installed.equals(approvedManifest)) {
     throw new Error('Agent Playwright installed manifest does not match the approved package manifest.');
   }
   await verifyCore(join(lib, approved.core.path));
-  if (installed.equals(systemManifest)) await verifySystemInstall();
-  else await verifyBundledBrowser(join(lib, approved.chromium.path));
+  if (!system) await verifyBundledBrowser(join(lib, approved.chromium.path));
 }
 
-export async function stageAgentPlaywright(prefix, coreDirectory, mode, browserCache) {
+export async function stageAgentPlaywright(prefix, coreDirectory, mode, browserInput) {
   if (process.platform !== 'linux' || process.arch !== 'x64') {
     throw new Error('Agent Playwright staging requires an x64 Linux build host.');
   }
-  const system = mode === '--system' && browserCache === undefined;
-  const bundled = mode === '--bundled' && Boolean(browserCache);
+  const system = mode === '--system' && Boolean(browserInput);
+  const bundled = mode === '--bundled' && Boolean(browserInput);
   if (!system && !bundled) {
-    throw new Error('Usage: node stage.mjs PREFIX PLAYWRIGHT_CORE (--system | --bundled BROWSER_CACHE)');
+    throw new Error('Usage: node stage.mjs PREFIX PLAYWRIGHT_CORE (--system CHROME_DEB | --bundled BROWSER_CACHE)');
   }
   const core = realpathSync(coreDirectory);
   const manifest = JSON.parse(readFileSync(join(core, 'browsers.json'), 'utf8'));
@@ -92,9 +92,12 @@ export async function stageAgentPlaywright(prefix, coreDirectory, mode, browserC
     throw new Error('Agent Playwright staging requires playwright-core 1.63.0 and its revision 1243 headless shell.');
   }
   await verifyCore(core);
-  const browser = bundled ? join(browserCache, shell, 'chrome-headless-shell-linux64') : undefined;
-  if (system) await verifySystemInstall();
-  else await verifyBundledBrowser(browser);
+  const browser = bundled ? join(browserInput, shell, 'chrome-headless-shell-linux64') : undefined;
+  if (system && await fileSha256(browserInput) !== systemChrome.archiveSha256) {
+    throw new Error('Agent Playwright system Chrome archive does not match the authenticated pin.');
+  }
+  const selection = system ? await verifySystemInstall() : manifestBytes;
+  if (bundled) await verifyBundledBrowser(browser);
 
   const lib = join(prefix, 'lib/ponderosa-agent-playwright');
   mkdirSync(lib, { recursive: true });
@@ -104,7 +107,6 @@ export async function stageAgentPlaywright(prefix, coreDirectory, mode, browserC
     mkdirSync(join(lib, 'browsers', shell), { recursive: true });
     cpSync(browser, join(lib, approved.chromium.path), { recursive: true });
   }
-  const selection = system ? systemManifest : manifestBytes;
   writeFileSync(join(lib, 'package-manifest.json'), selection, { flag: 'wx' });
   await verifyInstallation(prefix, selection);
   cpSync(join(source, 'browser-selection.mjs'), join(lib, 'browser-selection.mjs'));
@@ -122,8 +124,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   if (process.argv.length === 4 && process.argv[2] === '--verify') {
     await verifyInstallation(process.argv[3]);
   } else {
-    if (process.argv.length < 5 || process.argv.length > 6) {
-      throw new Error('Usage: node stage.mjs PREFIX PLAYWRIGHT_CORE (--system | --bundled BROWSER_CACHE)');
+    if (process.argv.length !== 6) {
+      throw new Error('Usage: node stage.mjs PREFIX PLAYWRIGHT_CORE (--system CHROME_DEB | --bundled BROWSER_CACHE)');
     }
     await stageAgentPlaywright(...process.argv.slice(2));
   }

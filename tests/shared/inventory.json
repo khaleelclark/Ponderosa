@@ -16,6 +16,13 @@
       "requirements": "Node24, built server, Linux x64 and disposable launcher fixtures"
     },
     {
+      "path": "tests/browser/system-chrome-pin.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, simulated Linux filesystem and installation evidence"
+    },
+    {
       "path": "tests/browser/browser-preflight-fence.test.mjs",
       "feature": "browser",
       "lane": "server",

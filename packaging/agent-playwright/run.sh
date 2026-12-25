@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -u
 
 if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
@@ -6,8 +6,8 @@ if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
   exit 2
 fi
 
-script=$(realpath -- "$1") || exit 1
-runtime=$(dirname "$(readlink -f -- "$0")")
+script=$(/usr/bin/realpath -- "$1") || exit 1
+runtime=$(/usr/bin/dirname "$(/usr/bin/readlink -f -- "$0")")
 case "$runtime" in
   */agent-playwright/lib/ponderosa-agent-playwright)
     node="$runtime/../../../runtime/node"
@@ -25,7 +25,7 @@ if [ ! -x "$runtime/supervisor" ]; then
   exit 1
 fi
 
-unset PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH PLAYWRIGHT_NODEJS_PATH
+unset PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH PLAYWRIGHT_NODEJS_PATH NODE_OPTIONS NODE_PATH
 
 status=0
 "$runtime/supervisor" "$$" "$node" "$runtime/task.mjs" "$script" &
