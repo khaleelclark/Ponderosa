@@ -194,6 +194,8 @@ export interface RuntimeTurnInput {
   /** "standard" clears any provider tier override; other values are provider IDs. */
   speed?: string;
   clientMessageId?: string;
+  /** Exact acknowledged opening that must still be active at the steering write. */
+  expectedOpeningTurnId?: string;
   /** Require the adapter to confirm the native session and this exact input before accepting a managed handoff. */
   requireVerifiedInput?: boolean;
   /** Host opens the exact Run capability after native input verification. */
@@ -367,6 +369,8 @@ export interface RuntimeSession extends RuntimeProcessHandle {
   startNativeGoal?(input: RuntimeTurnInput): Promise<void>;
   /** Pause the current native goal once; uncertain acknowledgement must not be retried automatically. */
   pauseNativeGoal?(): Promise<void>;
+  /** Returns the active opening only when this adapter has exact acceptance evidence. */
+  activeSteeringTurn?(): string | undefined;
   steer(input: RuntimeTurnInput): Promise<RuntimeSteerResult>;
   interrupt(): Promise<void>;
 }

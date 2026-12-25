@@ -488,6 +488,12 @@ export class ClaudeStreamSession implements RuntimeSession {
     }
   }
 
+  activeSteeringTurn(): string | undefined {
+    return this.active && this.isAlive() && !this.verifiedInput && !this.liveControlActive &&
+      !this.controls.uncertain && !this.historyActive && !this.fileHistory.uncertain && !this.nativeCommand &&
+      this.attestedInputId === this.activeInputId ? this.activeInputId : undefined;
+  }
+
   async steer(input: RuntimeTurnInput): Promise<RuntimeSteerResult> {
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
     if (input.nativeAction) return { status: "not_steerable", reason: "Native actions require a supported scheduler-owned turn" };
@@ -498,6 +504,8 @@ export class ClaudeStreamSession implements RuntimeSession {
     const turnId = input.clientMessageId ?? randomUUID();
     const frame = this.inputFrame(input.prompt, turnId, input.inputFiles);
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
+    if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
+      return { status: "not_active", reason: "The acknowledged opening is no longer active" };
     this.contextObservations.submit(turnId);
     this.finalAttestationSuppressed = true;
     await this.writeInputFrame(frame);

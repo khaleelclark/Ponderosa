@@ -118,6 +118,7 @@ export async function fixture({ serverFactory = createServer, suppliedRoot, onPr
         child.kill(); await exited; job.close(); record.close = async () => {}; throw error;
       }
       let closing;
+      let activeTurnId;
       const session = {
         engineAgentId, events,
         ...(providerValidatesResumeBeforeTurn ? { validatesResumeBeforeTurn: true } : {}),
@@ -148,16 +149,26 @@ export async function fixture({ serverFactory = createServer, suppliedRoot, onPr
         contextUsage: () => providerContextUsage
           ? providerContextUsage({ agentId: options.agentId, sessionId: session.engineAgentId })
           : { usedTokens: 1000, windowTokens: 200000 },
-        steer: async input => { steers.push({ agentId: options.agentId, input }); return steeringResponse ? await steeringResponse({agentId:options.agentId,input}) : { status: 'accepted' }; },
+        activeSteeringTurn: () => activeTurnId,
+        steer: async input => {
+          steers.push({ agentId: options.agentId, input });
+          const turnId = activeTurnId;
+          const result = steeringResponse ? await steeringResponse({agentId:options.agentId,input}) : { status: 'accepted' };
+          return result.status === 'accepted' && result.turnId === undefined ? { ...result, turnId } : result;
+        },
         interrupt: async () => { events.push({ type: 'error', terminalStatus: 'interrupted', message: 'Controlled interruption' }); session.finish(); },
         elicit: request => options.handleElicitation(request),
         tool: (name, args, id = randomUUID()) => options.handleDynamicToolCall({ id, name, arguments: args }),
         exitWithDetail: async detail => { record.rootExitDetail = detail; await session.close(); },
-        finish: nativeFinalResult => events.push({ type: 'turn_done', usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28 },
-          ...(nativeFinalResult ? {nativeFinalResult} : {}) }),
+        finish: nativeFinalResult => {
+          activeTurnId = undefined;
+          events.push({ type: 'turn_done', usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28 },
+            ...(nativeFinalResult ? {nativeFinalResult} : {}) });
+        },
         async startTurn(input) {
           const turnId = randomUUID(), plan = (plans.get(options.agentId) ?? []).shift() ?? providerRunPlan?.({agentId:options.agentId,input}) ?? {};
           const turn = { agentId: options.agentId, sessionId: session.engineAgentId, turnId, input, history: options.history };
+          activeTurnId = turnId;
           turns.push(turn);
           setImmediate(async () => {
             if (closing || record.exited) return;

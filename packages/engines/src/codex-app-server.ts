@@ -1279,6 +1279,11 @@ export class CodexAppServerSession implements RuntimeSession {
     return { turnId: response.turn.id };
   }
 
+  activeSteeringTurn(): string | undefined {
+    return this.isAlive() && !this.submittingTurns && this.streamAdmission?.turnId === this.activeTurnId
+      ? this.activeTurnId : undefined;
+  }
+
   async steer(input: RuntimeTurnInput): Promise<RuntimeSteerResult> {
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
     await this.validateBillingMode();
@@ -1286,8 +1291,12 @@ export class CodexAppServerSession implements RuntimeSession {
     if (input.nativeAction) return { status: "not_steerable", reason: "Native actions require a new scheduler-owned turn" };
     const turnId = this.activeTurnId;
     if (!turnId) return { status: this.lastCompletedTurnId ? "turn_ended" : "not_active" };
+    if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
+      return { status: "not_active", reason: "The acknowledged opening is no longer active" };
     const content = codexTurnContent(input);
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
+    if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
+      return { status: "not_active", reason: "The acknowledged opening is no longer active" };
     try {
       const response = await this.rpc.request<SteerResponse>("turn/steer", {
         threadId: this.engineAgentId,

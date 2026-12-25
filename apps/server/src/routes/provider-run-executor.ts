@@ -1035,6 +1035,7 @@ export function startProviderRunExecution(
         coordinationV3!.acknowledgePromptInjection({injectionId:v3InjectionId!,runId:activeRun.v3SchedulerRunId,
           fencingToken:activeRun.v3FencingToken,providerSessionId});
         v3PromptInjected=true;publishMessageDeliveryChanged(agent.id);
+        notifyScheduler();
         if(continuationHandoff&&!continuationHandoffConsumed&&!replacementCandidate)
           continuationHandoffConsumed=store.consumeContinuationHandoff(agent.id,continuationHandoff.id,runId);
       };
@@ -1107,6 +1108,7 @@ export function startProviderRunExecution(
             coordinationV3.bindNativeTurnIdentity({injectionId:v3InjectionId,runId,
               fencingToken:activeRun.v3FencingToken,workerId:coordinationV3WorkerId,providerTurnId:turnId})) {
           nativeTurnId = turnId;
+          if (v3PromptInjected) notifyScheduler();
         }
       };
       const startStream = (sessionId?: string): AsyncIterable<AgentEvent> => sessionId

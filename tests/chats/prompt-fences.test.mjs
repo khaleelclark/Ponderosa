@@ -21,14 +21,15 @@ function fixture(t) {
   const scopeKey = 'conversation:' + conversationId;
   const addRun = (id = randomUUID(), agent = agentId, token = 1) => {
     sqlite.prepare("INSERT INTO scheduler_runs(id,project_id,agent_id,status,lease_owner,lease_expires_at,fencing_token,prompt_injection_state,provider_session_id,heartbeat_at,created_at,updated_at,scope_key) VALUES(?,?,?,'running','fixture',?,?,'injected',?,?,?,?,?)")
-      .run(id,projectId,agent,new Date(Date.now()+60000).toISOString(),token,'session:'+id,now,now,now,scopeKey);
+      .run(id,projectId,agent,new Date(Date.now()+600000).toISOString(),token,'session:'+id,now,now,now,scopeKey);
     return { runId:id,agentId:agent,fencingToken:token };
   };
   const authorization = addRun(), store = new CoordinationV3Store(sqlite);
   const injection = (kind = 'turn', state = 'acknowledged', sequence = 0, auth = authorization) => {
     const id = randomUUID();
-    sqlite.prepare('INSERT INTO scheduler_prompt_injections(id,run_id,kind,sequence,state,prompt_hash,activation_ids_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
-      .run(id,auth.runId,kind,sequence,state,'fixture-hash','[]',now,now);
+    sqlite.prepare('INSERT INTO scheduler_prompt_injections(id,run_id,kind,sequence,state,prompt_hash,activation_ids_json,created_at,updated_at,submitted_at,acknowledged_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+      .run(id,auth.runId,kind,sequence,state,'fixture-hash','[]',now,now,
+        ['submitted','acknowledged'].includes(state)?now:null,state==='acknowledged'?now:null);
     return id;
   };
   const publish = (id, overrides = {}) => store.recordRuntimeCommunication({
@@ -105,6 +106,37 @@ test('passive next-Run communication uses the same acknowledged prompt authority
   assert.equal(f.store.publishAgentNextRunDelivery({...args,idempotencyKey:randomUUID(),steeringInjectionId:steer}).replayed,false);
 });
 
+
+test('opening and live-turn evidence filter steering before the candidate bound', t => {
+  const f = fixture(t);
+  const eligible = f.addRun(undefined, f.otherAgentId);
+  const expected = f.injection('turn', 'acknowledged', 0, eligible);
+  f.sqlite.prepare("UPDATE scheduler_prompt_injections SET provider_turn_id='current-turn' WHERE id=?").run(expected);
+
+  for (let i=0; i<65; i++) {
+    const agentId = randomUUID();
+    const now = new Date().toISOString();
+    f.sqlite.prepare(`INSERT INTO agents(id,project_id,conversation_id,title,handle,active_engine,created_at,updated_at,working_copy_json)
+      VALUES(?,?,?,?,?,'codex',?,?,'{}')`).run(agentId,f.projectId,f.conversationId,agentId,agentId,now,now);
+    f.sqlite.prepare("INSERT INTO agent_conversation_memberships(agent_id,conversation_id,position) VALUES(?,?,0)").run(agentId,f.conversationId);
+    const starting = f.addRun(undefined, agentId);
+    f.injection('turn', i % 2 ? 'pending' : 'submitted', 0, starting);
+    f.store.enqueueMessageActivation({ projectId:f.projectId, agentId, scopeKey:f.scopeKey,
+      messageId:randomUUID(), kind:'human', dispatchPolicy:'steer_or_run', payload:{text:'Startup correction'} });
+  }
+  const available = f.store.enqueueMessageActivation({ projectId:f.projectId, agentId:f.otherAgentId, scopeKey:f.scopeKey,
+    messageId:randomUUID(), kind:'human', dispatchPolicy:'steer_or_run', payload:{text:'Ready correction'} });
+  const openings = [{...eligible, providerSessionId:'session:'+eligible.runId, providerTurnId:'previous-turn'}];
+  assert.equal(f.store.leaseNextSteering({workerId:'fixture',openings}), undefined);
+  openings[0].providerTurnId = 'current-turn';
+  const claim = f.store.leaseNextSteering({workerId:'fixture',openings});
+  assert.deepEqual(claim?.activationIds,[available]);
+  assert.equal(f.store.ownsSteeringOpening(claim,'fixture'),true);
+  assert.equal(f.store.ownsSteeringOpening(claim,'other-worker'),false);
+  f.sqlite.prepare("UPDATE scheduler_runs SET side_effects_fenced_at=updated_at WHERE id=?").run(eligible.runId);
+  assert.equal(f.store.ownsSteeringOpening(claim,'fixture'),false);
+  assert.equal(f.sqlite.prepare("SELECT count(*) n FROM scheduler_prompt_injections WHERE kind='steer'").get().n,1);
+});
 
 for (const activeTurnRefusedSteering of [false, true]) test(
   activeTurnRefusedSteering

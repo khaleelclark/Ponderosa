@@ -17,6 +17,7 @@ import type { CoordinationV3RuntimeScopeAuthority } from "./coordination-v3-runt
 import type { CoordinationV3StoreSupport } from "./coordination-v3-store-support.js";
 import type {
   SteeringLease,
+  SteeringOpening,
   CoordinationV3StoreOptions,
   RunAuthorizationV3,
   SteeringRecoveryDecisionResult,
@@ -25,6 +26,11 @@ import {
   providerActivation,
   type ProviderActivationRow as ActivationRow,
 } from "./coordination-v3-provider-failure-projection.js";
+
+const acknowledgedOpening = (opening: string, run: string): string =>
+  `${opening}.run_id=${run}.id AND ${opening}.sequence=0 AND ${opening}.kind='turn'
+    AND ${opening}.state='acknowledged' AND ${opening}.submitted_at IS NOT NULL
+    AND ${opening}.acknowledged_at IS NOT NULL`;
 
 // Revalidate at claim time, not when the Decision answer was enqueued: its
 // owning Run can finish before another same-Chat task starts. Every coalesced
@@ -154,6 +160,7 @@ export class CoordinationV3SteeringAuthority {
     workerId: string;
     now?: string;
     coalesceLimit?: number;
+    openings?: readonly SteeringOpening[];
   }): SteeringLease | undefined {
     const now = input.now ?? new Date().toISOString();
     const limit = Math.max(1, Math.min(input.coalesceLimit ?? 4, 16));
@@ -165,12 +172,21 @@ export class CoordinationV3SteeringAuthority {
         : branchTables==='partial'?'AND 0':'';
       const candidates = this.sqlite.prepare(`
         SELECT a.id AS activation_id,EXISTS(SELECT 1 FROM activation_sources source WHERE source.activation_id=a.id AND source.source_kind='branch_schedule_update') AS scheduled,a.agent_id, a.project_id, a.scope_key, r.id AS run_id,
-          r.fencing_token, r.provider_session_id
+          r.fencing_token, r.provider_session_id, opening.provider_turn_id
         FROM agent_activations a
         JOIN scheduler_runs r
           ON r.agent_id = a.agent_id AND r.scope_key = a.scope_key
-          AND r.status = 'running'
+          AND r.project_id=a.project_id AND r.status = 'running'
+        JOIN scheduler_prompt_injections opening ON ${acknowledgedOpening('opening', 'r')}
         WHERE a.state IN ('pending', 'retry_pending')
+          AND r.lease_owner=? AND r.lease_expires_at>? AND r.side_effects_fenced_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM agent_run_pauses p WHERE p.agent_id=r.agent_id
+            AND p.state IN ('paused','resume_requested'))
+          ${input.openings === undefined ? '' : `AND EXISTS (SELECT 1 FROM json_each(?) evidence
+            WHERE json_extract(evidence.value,'$.runId')=r.id
+              AND json_extract(evidence.value,'$.fencingToken')=r.fencing_token
+              AND json_extract(evidence.value,'$.providerSessionId')=r.provider_session_id
+              AND json_extract(evidence.value,'$.providerTurnId')=opening.provider_turn_id)`}
           AND NOT ${chatArchiveActivationSql('a')}
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${canonicalRefreshLeaseSql('a')}
@@ -201,7 +217,7 @@ export class CoordinationV3SteeringAuthority {
           )
         ORDER BY a.priority DESC, a.created_at, a.id
         LIMIT 64
-      `).all(now) as Array<{
+      `).all(input.workerId, now, ...(input.openings === undefined ? [] : [JSON.stringify(input.openings)]), now) as Array<{
         activation_id:string;
         scheduled:number;
         agent_id: string;
@@ -210,6 +226,7 @@ export class CoordinationV3SteeringAuthority {
         run_id: string;
         fencing_token: number;
         provider_session_id: string | null;
+        provider_turn_id: string | null;
       }>;
       const sourceIdsByRun = new Map<string, Set<string>>();
       const historicalSources = (row: typeof candidates[number]) => {
@@ -344,10 +361,27 @@ export class CoordinationV3SteeringAuthority {
         ...(candidate.provider_session_id
           ? { providerSessionId: candidate.provider_session_id }
           : {}),
+        openingTurnId: candidate.provider_turn_id ?? undefined,
         activationIds: activations.map((activation) => activation.id),
         activations: activations.map((activation) => providerActivation(this.sqlite, activation)),
       };
     })();
+  }
+
+  ownsSteeringOpening(lease: SteeringLease, workerId: string, now: string): boolean {
+    return Boolean(this.sqlite.prepare(`
+      SELECT 1 FROM scheduler_runs r
+      JOIN scheduler_prompt_injections opening ON ${acknowledgedOpening('opening', 'r')}
+      JOIN scheduler_prompt_injections claim ON claim.run_id=r.id AND claim.kind='steer'
+      WHERE r.id=? AND r.fencing_token=? AND r.lease_owner=? AND r.lease_expires_at>?
+        AND r.agent_id=? AND r.project_id=? AND r.scope_key=? AND r.status='running'
+        AND r.side_effects_fenced_at IS NULL AND r.provider_session_id=?
+        AND opening.provider_turn_id=? AND claim.id=? AND claim.state IN ('pending','submitted')
+        AND NOT EXISTS (SELECT 1 FROM agent_run_pauses p WHERE p.agent_id=r.agent_id
+          AND p.state IN ('paused','resume_requested'))
+    `).get(lease.runId, lease.fencingToken, workerId, now, lease.agentId, lease.projectId,
+      lease.scopeKey, lease.providerSessionId ?? null, lease.openingTurnId ?? null, lease.injectionId)) &&
+      this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(lease.projectId, lease.agentId, lease.scopeKey);
   }
 
   failSteeringForActivationCompilation(input: {

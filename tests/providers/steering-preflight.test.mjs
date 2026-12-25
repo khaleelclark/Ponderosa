@@ -84,3 +84,31 @@ test('an unrelated host validation failure is not classified as a known refusal'
     assert.deepEqual(f.calls,[]);
   } finally {f.dispose();}
 });
+
+test('Codex rejects late opening changes even with an otherwise valid lease', async () => {
+  const f = await codex();
+  try {
+    f.session.isAlive = () => true;
+    assert.equal(f.session.activeSteeringTurn(), 'turn');
+    f.session.validateBillingMode = async () => { f.session.activeTurnId = 'successor'; };
+    const result = await f.session.steer({ ...input(() => {}), expectedOpeningTurnId: 'turn' });
+    assert.equal(result.status, 'not_active');
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.session.activeSteeringTurn(), undefined);
+  } finally { f.dispose(); }
+});
+
+test('Claude steering requires the matching opening echo on the active stream', async () => {
+  const writes = [];
+  const runtime = claude(async frame => writes.push(frame));
+  runtime.isAlive = () => true;
+  runtime.activeInputId = 'opening';
+  runtime.attestedInputId = 'previous';
+  const steering = { ...input(() => {}), expectedOpeningTurnId: 'opening' };
+  assert.equal((await runtime.steer(steering)).status, 'not_active');
+  assert.equal(writes.length, 0);
+  runtime.attestedInputId = 'opening';
+  assert.equal(runtime.activeSteeringTurn(), 'opening');
+  assert.equal((await runtime.steer(steering)).status, 'accepted');
+  assert.equal(writes.length, 1);
+});

@@ -1,5 +1,5 @@
 import type { RuntimeInputFile } from "@ponderosa/core";
-import type { ActivationTerminalOutcome, CoordinationV3Store, ProviderOperation, SchedulerLease, SteeringLease } from "@ponderosa/agents";
+import type { ActivationTerminalOutcome, CoordinationV3Store, ProviderOperation, SchedulerLease, SteeringLease, SteeringOpening } from "@ponderosa/agents";
 
 export interface CoordinationV3DispatchResult {
   accepted: boolean;
@@ -147,6 +147,7 @@ export class CoordinationV3Scheduler {
       leaseMs?: number;
       coalesceLimit?: number;
       maxDeliveryFailures?: number;
+      steeringOpenings?: () => readonly SteeringOpening[];
       dispatchSteering?: (
         lease: SteeringLease,
         prompt: string,
@@ -349,7 +350,9 @@ export class CoordinationV3Scheduler {
       if (this.isLeasingRuns()) this.options.maintainRunAdmission?.();
       if (this.isLeasingRuns() && this.options.dispatchSteering && this.store.activeRunCount() > 0) {
         while (this.isLeasingRuns()) {
-          const steering = this.store.leaseNextSteering({ workerId: this.options.workerId, now });
+          const openings = this.options.steeringOpenings?.();
+          if (openings?.length === 0) break;
+          const steering = this.store.leaseNextSteering({ workerId: this.options.workerId, now, openings });
           if (!steering) break;
           jobs.push(this.trackDispatch(() => this.dispatchSteeringLease(steering)));
         }

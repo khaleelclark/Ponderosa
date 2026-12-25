@@ -60,6 +60,7 @@ export type {
   RequestUpdateV3Result,
   SchedulerLease,
   SteeringLease,
+  SteeringOpening,
   ProviderOperation,
   CancellationResult,
   RuntimeCommunicationV3Input,

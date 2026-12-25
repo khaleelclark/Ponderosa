@@ -405,6 +405,7 @@ export function providerSessionFacade(value: unknown): RuntimeSession {
   let startTurnMethod: (...args: unknown[]) => unknown;
   let startNativeGoalMethod: ((...args: unknown[]) => unknown) | undefined;
   let pauseNativeGoalMethod: ((...args: unknown[]) => unknown) | undefined;
+  let activeSteeringTurnMethod: ((...args: unknown[]) => unknown) | undefined;
   let steerMethod: (...args: unknown[]) => unknown;
   let interruptMethod: (...args: unknown[]) => unknown;
   let contextUsageMethod: ((...args: unknown[]) => unknown) | undefined;
@@ -430,6 +431,7 @@ export function providerSessionFacade(value: unknown): RuntimeSession {
     startNativeGoalMethod = method(raw, "startNativeGoal", false);
     pauseNativeGoalMethod = method(raw, "pauseNativeGoal", false);
     steerMethod = method(raw, "steer")!;
+    activeSteeringTurnMethod = method(raw, "activeSteeringTurn", false);
     interruptMethod = method(raw, "interrupt")!;
     contextUsageMethod = method(raw, "contextUsage", false);
     rateLimitStatusMethod = method(raw, "rateLimitStatus", false);
@@ -478,6 +480,17 @@ export function providerSessionFacade(value: unknown): RuntimeSession {
     ...(pauseNativeGoalMethod ? { pauseNativeGoal: async () => {
       await providerRuntimeOperation("pause native goal", () => Reflect.apply(pauseNativeGoalMethod!, raw, []));
     } } : {}),
+    ...(activeSteeringTurnMethod ? {
+      activeSteeringTurn: () => {
+        try {
+          const id = Reflect.apply(activeSteeringTurnMethod, raw, []);
+          if (id === undefined) return undefined;
+          if (typeof id !== "string" || id.length > 512 || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u.test(id))
+            throw new Error(INVALID_PROVIDER_STRUCTURE);
+          return id;
+        } catch (error) { throw boundaryError("read provider steering opening", error); }
+      },
+    } : {}),
     steer: async (input) => {
       const value = await providerRuntimeOperation(
         "steer provider turn",

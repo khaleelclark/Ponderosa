@@ -88,6 +88,7 @@ import type {
   SettleUnavailableActivationResult,
   CoordinationWaitCycleV3,
   SteeringLease,
+  SteeringOpening,
   CancellationResult,
   SteeringRecoveryDecisionResult,
   ProviderOperation,
@@ -135,6 +136,7 @@ export type {
   SettleUnavailableActivationResult,
   CoordinationWaitCycleV3,
   SteeringLease,
+  SteeringOpening,
   CancellationResult,
   SteeringRecoveryDecisionResult,
   ProviderOperation,
@@ -1315,8 +1317,12 @@ export class CoordinationV3Store {
   branchScheduleUpdateStatus(occurrenceId:string,now?:string) { return this.steeringAuthority.branchScheduleUpdateStatus(occurrenceId,now); }
   cancelUndeliveredBranchScheduleUpdate(occurrenceId:string,now?:string):boolean { return this.steeringAuthority.cancelUndeliveredBranchScheduleUpdate(occurrenceId,now); }
 
-  leaseNextSteering(input: { workerId: string; now?: string; coalesceLimit?: number }): SteeringLease | undefined {
+  leaseNextSteering(input: { workerId: string; now?: string; coalesceLimit?: number; openings?: readonly SteeringOpening[] }): SteeringLease | undefined {
     return this.steeringAuthority.leaseNextSteering(input);
+  }
+
+  ownsSteeringOpening(lease: SteeringLease, workerId: string, now = new Date().toISOString()): boolean {
+    return this.steeringAuthority.ownsSteeringOpening(lease, workerId, now);
   }
 
   deferSteering(input: {

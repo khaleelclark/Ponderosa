@@ -524,6 +524,16 @@ export function createCoordinationScheduler(
     holdUntilStart: true,
     leaseMs: coordinationV3LeaseMs,
     maxDeliveryFailures: opts.communicationV3?.maxDeliveryFailures,
+    steeringOpenings: () => [...activeRuns.values()].flatMap(run => {
+      const { runtimeSession, v3SchedulerRunId, v3FencingToken } = run;
+      if (!runtimeSession || !v3SchedulerRunId || v3FencingToken === undefined ||
+          run.controller.signal.aborted) return [];
+      try {
+        const providerTurnId = runtimeSession.activeSteeringTurn?.();
+        return providerTurnId ? [{ runId: v3SchedulerRunId, fencingToken: v3FencingToken,
+          providerSessionId: readProviderSessionIdentifier(runtimeSession), providerTurnId }] : [];
+      } catch { return []; }
+    }),
     dispatchSteering: async (lease, prompt, compilation) => {
       const run = activeRuns.get(lease.agentId);
       if (!run || run.v3SchedulerRunId !== lease.runId || run.v3FencingToken !== lease.fencingToken || !run.runtimeSession) {
@@ -557,21 +567,18 @@ export function createCoordinationScheduler(
         if (activeRuns.get(lease.agentId) !== run || run.runtimeSession !== session ||
             run.controller.signal.aborted || deletingAgentIds.has(lease.agentId) ||
             run.v3SchedulerRunId !== lease.runId || run.v3FencingToken !== lease.fencingToken ||
-            readProviderSessionIdentifier(session) !== providerSessionId || !session.isAlive())
+            providerSessionId !== lease.providerSessionId ||
+            readProviderSessionIdentifier(session) !== providerSessionId || !session.isAlive() ||
+            session.activeSteeringTurn?.() !== lease.openingTurnId)
           throw new SteeringAuthorityChangedError("Steering lost the current Run or native session");
-        const owned = store.sqlite.prepare(`SELECT 1 FROM scheduler_runs r
-          JOIN scheduler_prompt_injections i ON i.run_id=r.id
-          WHERE r.id=? AND r.agent_id=? AND r.fencing_token=? AND r.status='running'
-          AND r.provider_session_id=? AND r.side_effects_fenced_at IS NULL AND r.lease_expires_at>?
-          AND i.id=? AND i.state='submitted'
-          AND NOT EXISTS (SELECT 1 FROM agent_run_pauses p WHERE p.agent_id=r.agent_id
-            AND p.state IN ('paused','resume_requested'))`)
-          .get(lease.runId, lease.agentId, lease.fencingToken, providerSessionId, new Date().toISOString(), lease.injectionId);
-        if (!owned || !renewExecutionLease(lease.agentId, run)) throw new SteeringAuthorityChangedError("Steering lost current leased authority");
+        if (!coordinationV3.ownsSteeringOpening(lease, coordinationV3WorkerId) ||
+            !renewExecutionLease(lease.agentId, run))
+          throw new SteeringAuthorityChangedError("Steering lost current leased authority");
         requireCurrentRuntimeInputAccess({ files: inputFiles, runId: lease.runId, projectId: lease.projectId, agentId: lease.agentId, store, assets });
         coordinationV3.assertBranchGuidanceSubmission(lease.injectionId,lease.runId);
       };
       try {
+        assertCurrent();
         coordinationV3.markPromptSubmitted({
           injectionId: lease.injectionId,
           runId: lease.runId,
@@ -590,6 +597,7 @@ export function createCoordinationScheduler(
           inputFiles,
           kind: "user_message",
           clientMessageId: lease.injectionId,
+          expectedOpeningTurnId: lease.openingTurnId,
         });
         if (result.status !== "accepted") {
           // A retained provider session can still remember the previous Run's
@@ -608,6 +616,13 @@ export function createCoordinationScheduler(
               : result.status === "unsupported" ? "provider_unsupported" : "provider_not_ready",
           };
         }
+        const expectedReceiptTurnId = run.runtimeEngineId === "claude" ? lease.injectionId : lease.openingTurnId;
+        if (!expectedReceiptTurnId || result.turnId !== expectedReceiptTurnId)
+          return { accepted: false, outcomeUnknown: true, error: "provider steering receipt does not match its claimed turn" };
+        // A fast terminal event can race the RPC response. The receipt still
+        // belongs to the original lease, never to a replacement Run.
+        if (!coordinationV3.ownsSteeringOpening(lease, coordinationV3WorkerId))
+          return { accepted: false, outcomeUnknown: true, error: "provider steering receipt lost the exact leased opening" };
         coordinationV3.acknowledgePromptInjection({
           injectionId: lease.injectionId,
           runId: lease.runId,
