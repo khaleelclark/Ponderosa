@@ -1249,6 +1249,14 @@
       "origin": "UI004/UI008 bounded injection membership and exact receipt equivalence"
     },
     {
+      "path": "tests/chats/required-reply-lineage.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built agents, disposable SQLite; no provider account",
+      "origin": "PR #128 exact initial and final reply recovery preserves sibling custody"
+    },
+    {
       "path": "tests/chats/message-formatting.test.mjs",
       "feature": "chats",
       "lane": "web",
