@@ -229,16 +229,20 @@ test('intake records the classification against the exact question text while an
 
 for (const scenario of [
   {question:'What is two plus two?', preferred:true},
+  {question:'What is two plus two?', preferred:true, interrupted:true},
+  {question:'What is two plus two? Please delete the worksheet?'},
+  {question:'What is two plus two; please delete the worksheet?'},
+  {question:'What is two plus two and please delete the worksheet?'},
   {question:'Could you add ten to the second one?'},
   {question:'I need you to stop the second one'},
-]) test('ordinary Send and Workspace bindings preserve exact foreground order: ' + scenario.question, fixtureTestOptions, async t => {
+]) test('ordinary Send and Workspace bindings preserve exact foreground order: ' + scenario.question + (scenario.interrupted?' after interrupted provisioning':''), fixtureTestOptions, async t => {
   let store;
   const interpreted = [];
   let setCapacity, destinationInstalled = true;
   await withFixture(t, async f => {
     const {app} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
     const destination = await f.createChat('Workspace destination');
-    const workers = await Promise.all(['Rail','Lodging'].map(title=>f.api('POST', `/api/projects/${destination.projectId}/agents`,{
+    const workers = await Promise.all(['Rail','Lodging'].map((title,index)=>scenario.interrupted && index===0 ? undefined : f.api('POST', `/api/projects/${destination.projectId}/agents`,{
       title,engine:'claude',conversationId:destination.id,idempotencyKey:title,
     }).then(f.ok)));
     setCapacity = maxConcurrentAgentRuns => f.api('PATCH','/api/workspace/preferences',{maxConcurrentAgentRuns}).then(f.ok);
@@ -252,8 +256,21 @@ for (const scenario of [
     const session = await until(()=>turns().length===1 && f.sessions.get(app.agentId),'held foreground turn');
     const row = store.sqlite.prepare('SELECT state, available_at ready, payload_json payload FROM agent_activations WHERE id=?');
     const coordination = new CoordinationV3Store(store.sqlite);
+    const foregroundOwner = coordination.activeAgentRun(app.agentId).id;
     const acknowledgements = [];
     const requests = [];
+    let interrupted;
+    const start = args => f.tool(session,'ponderosa_workspace_start_work',args);
+    const verifyBinding = async (taskId, work, workerId) => {
+      const bound = f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'get',taskId})).task;
+      assert.equal(work.requestId,work.actionId);
+      assert.equal(bound.assignments[0].requestId,work.requestId);
+      assert.equal(bound.watches.length,1);
+      assert(bound.watches.some(({target,event,commitment})=>target.id===work.requestId &&
+        event==='terminal' && commitment==='follow_through'));
+      assert.equal(coordination.getRequest(work.requestId).recipientAgentId,workerId);
+      requests.push(work.requestId);
+    };
     for (const [index,text] of ['Prepare the synthetic rail estimate.','Prepare the synthetic lodging estimate.'].entries()) {
       await setCapacity(2);
       const receipt = await send('task-'+index,text);
@@ -273,19 +290,43 @@ for (const scenario of [
       assert.equal(pending.saved.state,'pending');
       const task = f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'get',taskId:pending.taskId})).task;
       assert.equal(task.communicationEventId,receipt.communicationEventId);
-      const work = f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
-        chatId:destination.id,agentId:workers[index].id,text,idempotencyKey:'binding-'+index,
-        taskAssignment:{taskId:task.id,revision:task.revision,role:'builder'},
-      }));
-      const bound = f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'get',taskId:task.id})).task;
-      assert.equal(work.requestId,work.actionId);
-      assert.equal(bound.assignments[0].requestId,work.requestId);
-      assert(bound.watches.some(({target,event,commitment})=>target.id===work.requestId &&
-        event==='terminal' && commitment==='follow_through'));
-      assert.equal(coordination.getRequest(work.requestId).recipientAgentId,workers[index].id);
+      const args = {
+        chatId:destination.id,...(workers[index] ? {agentId:workers[index].id} : {title:'Reserved rail worker',engine:'claude'}),
+        text,idempotencyKey:'binding-'+index,taskAssignment:{taskId:task.id,revision:task.revision,role:'builder'},
+      };
       acknowledgements.push(receipt.deliveryId);
-      requests.push(work.requestId);
+      if (scenario.interrupted && index===0) {
+        store.sqlite.exec(`CREATE TEMP TRIGGER fixture_interrupt_foreground_watch BEFORE INSERT ON assistant_task_watches
+          BEGIN SELECT RAISE(ABORT,'fixture interrupted after provisioning'); END`);
+        try {
+          const refused = await start(args);
+          assert.equal(refused.status,409);
+          assert.match(refused.body.error,/interrupted after provisioning/);
+        } finally {
+          store.sqlite.exec('DROP TRIGGER fixture_interrupt_foreground_watch');
+        }
+        const receipt = JSON.parse(store.sqlite.prepare("SELECT result_json result FROM workspace_agent_actions WHERE idempotency_key='binding-0'").get().result);
+        assert.equal(receipt.pending,true);
+        assert.equal(coordination.getRequest(receipt.actionId),undefined);
+        assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_task_watches WHERE task_id=?').get(task.id).n,0);
+        interrupted = {args,receipt};
+        t.diagnostic('real Workspace provisioning was interrupted before the Request and watch committed');
+        continue;
+      }
+      await verifyBinding(task.id,f.ok(await start(args)),workers[index].id);
       t.diagnostic(JSON.stringify({bound:requests.length,acknowledgement:row.get(receipt.deliveryId).state}));
+    }
+    if (interrupted) {
+      const {args,receipt} = interrupted;
+      assert.equal(coordination.getRequest(receipt.actionId),undefined,'reopened capacity leaves the reservation pending');
+      const committed = f.ok(await start(args));
+      assert.equal(committed.actionId,receipt.actionId);
+      assert.equal(committed.agentId,receipt.agentId);
+      assert.equal(committed.sourceRunId,receipt.sourceRunId);
+      await verifyBinding(args.taskAssignment.taskId,committed,receipt.agentId);
+      assert.equal(store.listAgents(destination.projectId).filter(agent=>agent.title==='Reserved rail worker').length,1);
+      assert.equal(store.sqlite.prepare("SELECT count(*) n FROM coordination_requests WHERE id LIKE 'assistant-assignment:%'").get().n,0);
+      t.diagnostic('reopened capacity and original-key retry preserved one reserved worker, Request and watch');
     }
     await setCapacity(2);
     const question = await send('question',scenario.question);
@@ -299,6 +340,12 @@ for (const scenario of [
     assert.deepEqual(acknowledgements.map(id=>row.get(id).state),['pending','pending']);
     assert.equal(f.turns.length,1,'the single occupied slot prevents any queued work from starting');
     const heldMs = Date.now()-Date.parse(row.get(acknowledgements[1]).ready);
+    if (!scenario.preferred) {
+      assert.equal(coordination.activeAgentRun(app.agentId).id,foregroundOwner);
+      assert.equal(f.turns.length,1,'dependent input did not start an early provider turn');
+      assert.equal(store.sqlite.prepare('SELECT count(*) n FROM workspace_agent_actions').get().n,2,
+        'the classifier did not dispatch any part of the mixed input');
+    }
     f.ok(await f.tool(session,'ponderosa_message',{text:'Fixture state recorded.'}));
     session.finish();
     await until(()=>turns().length===2,'next eligible foreground lease');
@@ -338,4 +385,45 @@ for (const scenario of [
       await setCapacity(1);
       return JSON.stringify({kind:message.text.startsWith('Prepare')?'assignment':'independent_question'});
     }});
+});
+
+test('a busy Claude Assistant preserves accepted ordinary Send at fixed single-slot capacity',fixtureTestOptions,async t=>{
+  let store, probes=0;
+  await withFixture(t,async f=>{
+    const {app} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
+    f.ok(await f.api('PATCH',`/api/branches/engine/agents/${app.agentId}`,{activeEngine:'claude'}));
+    assert.equal(store.getAgent(app.agentId).activeEngine,'claude');
+    const send = (id,text) => f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+      text,idempotencyKey:id,
+    }).then(f.ok);
+    const coordination = new CoordinationV3Store(store.sqlite);
+    await send('busy-claude','Describe the current fixture state.');
+    const session = await until(()=>f.turns.length===1 && f.sessions.get(app.agentId),'sole Claude provider turn');
+    const originalRun = coordination.activeAgentRun(app.agentId);
+    const question = await send('busy-claude-question','What is two plus two?');
+    const replay = await send('busy-claude-question','What is two plus two?');
+    assert.equal(replay.communicationEventId,question.communicationEventId);
+    assert.equal(replay.deliveryId,question.deliveryId);
+    const saved = store.sqlite.prepare('SELECT state,payload_json payload FROM agent_activations WHERE id=?');
+    const pending = saved.get(question.deliveryId);
+    assert.equal(pending.state,'pending');
+    assert.equal(JSON.parse(pending.payload).assistantIntakeRun.id,originalRun.id);
+    assert.equal(coordination.activeRunCount(),1);
+    assert.equal(coordination.activeAgentRun(app.agentId).id,originalRun.id);
+    assert.equal(probes,0);
+    f.ok(await f.tool(session,'ponderosa_message',{text:'Fixture state recorded.'}));
+    session.finish();
+    await until(()=>f.turns.length===2,'queued question reaches the next ordinary Claude turn');
+    const claimed = coordination.activeAgentRun(app.agentId);
+    assert.notEqual(claimed.id,originalRun.id);
+    assert.deepEqual(store.sqlite.prepare('SELECT activation_id id FROM scheduler_run_activations WHERE run_id=?').all(claimed.id),
+      [{id:question.deliveryId}]);
+    const final = JSON.parse(saved.get(question.deliveryId).payload).assistantClassification;
+    assert.equal(final?.kind,'conversation');
+    assert.equal(probes,0,'the classifier could not claim the occupied slot');
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_intake_inputs WHERE activation_id=?').get(question.deliveryId).n,0);
+    t.diagnostic(JSON.stringify({capacity:1,engine:'claude',probes,acceptedSources:1,classification:final.kind,reason:final.reason}));
+  },{storeFactory:dir=>store=new AgentStore(dir),schedulerMaxConcurrentRuns:1,diagnosticProvider:true,
+    providerRunPlan:()=>({hold:true,output:false}),
+    assistantIntakeOracle:async()=>{ probes++; return JSON.stringify({kind:'independent_question'}); }});
 });

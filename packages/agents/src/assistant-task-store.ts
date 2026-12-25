@@ -279,6 +279,13 @@ export class AssistantTaskStore {
     return task.corrections?.at(-1)?.revision ?? task.instructionRevision ?? 1;
   }
 
+  hasPendingWorkspaceBuilder(owner: AssistantTaskOwner, taskId: string, exceptActionId?: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM workspace_agent_actions
+      WHERE source_agent_id=? AND operation='start_work' AND id IS NOT ?
+        AND json_extract(result_json,'$.pending')=1 AND json_extract(result_json,'$.taskAssignment.taskId')=?
+        AND json_extract(result_json,'$.taskAssignment.role')='builder' LIMIT 1`).get(owner.agentId,exceptActionId ?? null,taskId));
+  }
+
   private requireWorkspaceAssignmentSlot(task: AssistantTask, role: AssistantTaskAssignment["role"], workerAgentId?: string): void {
     const builder = this.latestBuilder(task);
     if ((role === "builder" && (builder || this.coordination.getRequest("assistant-assignment:"+task.id))) ||

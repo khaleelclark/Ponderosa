@@ -86,9 +86,10 @@ function correctionInstruction(text: string, names: ReadonlyArray<TaskName>): bo
     (edit.test(command(clause)) || /^(?:depart|prefer)\b/iu.test(command(clause))));
 }
 
-// Keep ambiguous phrasing in the normal lane, even when the classifier says independent.
+// Give only a plain single-clause question the optional foreground preference.
 function independentQuestionText(text: string): boolean {
-  return /^(?:what|which|when|where|why|who|how)\s+.+[?？]$/isu.test(text.trim()) &&
+  return /^(?:what|which|when|where|why|who|how)[ \t]+[\p{L}\p{N}][\p{L}\p{M}\p{N} \t'’+*/=]*[?？]$/iu.test(text.trim()) &&
+    !/\b(?:and|or|then|please)\b/iu.test(text) &&
     !/\b(?:you|your|it|its|this|that|these|those|first|second|third|last|previous|earlier|other|same|again|instead|add|change|stop|cancel|pause|resume|approve|reject|continue|send|run|update|replace|result|status)\b/iu.test(text);
 }
 

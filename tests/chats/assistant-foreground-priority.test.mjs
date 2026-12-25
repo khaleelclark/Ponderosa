@@ -566,6 +566,11 @@ test('a saturated native Codex handoff keeps its exact Task through restart',fix
     const path=`${prefix}/agents/${owner.agentId}/messages`;
     const receipt=f.ok(await f.api('POST',path,input));
     const turn=await until(async()=> (await native.requests()).find(entry=>entry.method==='turn/start'),'sole foreground turn');
+    const inputPayload = JSON.parse(store.sqlite.prepare('SELECT payload_json payload FROM agent_activations WHERE id=?')
+      .get(receipt.deliveryId).payload);
+    assert.equal(inputPayload.assistantForegroundSelection.engine,'codex');
+    assert.equal(inputPayload.assistantClassification,undefined);
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM assistant_intake_inputs WHERE activation_id=?').get(receipt.deliveryId).n,0);
     const threadId=turn.params.threadId;
     await native.sendTool('ponderosa_assistant_task',{operation:'delegate',assignment:{
       communicationEventId:receipt.communicationEventId,outcome:input.text,acceptanceCriteria:['Show the sum.'],

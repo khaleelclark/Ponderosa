@@ -264,10 +264,7 @@ export function registerAgentWorkspaceActions(app:FastifyInstance,context:Contex
    const prepare=(agent?:AgentDto)=>{
     if(!assignment)return;
     if(!chatAllowed(chatId,CAPABILITY_IDS.workspaceRead))throw failure('Destination assignment is unavailable or restricted');
-    if(assignment.role==='builder'&&store.sqlite.prepare(`SELECT 1 FROM workspace_agent_actions
-      WHERE source_agent_id=? AND operation='start_work' AND id<>?
-        AND json_extract(result_json,'$.pending')=1 AND json_extract(result_json,'$.taskAssignment.taskId')=?
-        AND json_extract(result_json,'$.taskAssignment.role')='builder' LIMIT 1`).get(author.id,id,assignment.taskId))
+    if(assignment.role==='builder'&&context.tasks.hasPendingWorkspaceBuilder(assignment.owner,assignment.taskId,id))
      throw failure('The primary builder is being provisioned. Reuse the original workspace key.',409);
     return context.tasks.prepareWorkspaceAssignment(assignment.owner,assignment.taskId,assignment.revision,assignment.role,
      agent?{agentId:agent.id,projectId:chat.projectId,conversationId:chatId}:undefined,reservation?.taskInstructionIdentity);
