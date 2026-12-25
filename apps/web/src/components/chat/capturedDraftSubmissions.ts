@@ -27,6 +27,39 @@ export function capturedQueueReceipt(item:CapturedSubmission,conversationId:stri
    acceptedDeliveryIds:receipts.map(receipt=>receipt!.activationId)}};
 }
 
+/** An explicit Retry can adopt the original receipt before preparing assets
+ * or sending. An empty read is never presented as successful delivery. */
+export async function readCapturedSendReceipt(item: CapturedSubmission): Promise<CapturedSubmission | undefined> {
+ const namespace = productApiPath('/api/conversations');
+ if (!item.dispatchStarted || item.status === 'failed' || item.newAgentRequested ||
+     !item.communicationId || item.apiNamespace !== namespace) return;
+ const signal = AbortSignal.timeout(15_000);
+ const agentId = item.scope.startsWith('agent:') ? item.scope.slice(6) : undefined;
+ const conversationId = item.pending.request?.conversationId ??
+   (!agentId && !item.scope.startsWith('local:') ? item.scope : undefined);
+ if (conversationId) {
+  const response = await api.activeMessageDeliveryReceipts(conversationId, {
+   communicationEventIds: [item.communicationId], activationIds: [],
+  }, signal);
+  if (productApiPath('/api/conversations') !== namespace) throw new CapturedDraftScopeChanged('The original message destination is no longer active.');
+  const original = response.items.find(row => row.communicationEventId === item.communicationId);
+  if (!original) return;
+  if (item.action === 'queue' || item.pending.request?.runtime.activeRunDelivery === 'queue') {
+   const accepted = capturedQueueReceipt(item, conversationId, { ...original, conversationId }).accepted;
+   if (!accepted) throw new Error('The original message exists, but delivery to every recipient has not been confirmed.');
+   return accepted;
+  }
+  return { ...item, status: 'accepted', error: undefined };
+ }
+ if (agentId && item.action === 'send' && item.pending.request?.runtime.activeRunDelivery !== 'queue') {
+  const original = await api.getAgent(agentId, 1, undefined, item.communicationId, { signal, foreground: true });
+  if (productApiPath('/api/conversations') !== namespace) throw new CapturedDraftScopeChanged('The original message destination is no longer active.');
+  if (original.agent.id === agentId && original.messages.some(row => row.communicationEventId === item.communicationId)) {
+   return { ...item, status: 'accepted', error: undefined };
+  }
+ }
+}
+
 export function capturedDraftSubmissions(scope:string,ownerId:string,current?:ConversationDraftDto):DraftPendingSubmissionDto[]{
  const byId=new Map((current?.pendingSubmissions??[]).filter(item=>!draftPendingSubmissionRetired(current!,item)).map(item=>[item.idempotencyKey,item]));
  for(const item of readCapturedSubmissions(scope,ownerId)){
@@ -92,7 +125,7 @@ export function reconcileAcceptedCapture(client:QueryClient,item:CapturedSubmiss
   if(!resume||productApiPath('/api/conversations')!==namespace||!retryableRetirementError(previous.error)&&!deferred)return Promise.reject(previous.error);
   void client.resetQueries({queryKey,exact:true});
  }
- return client.fetchQuery({queryKey,staleTime:Infinity,
+ return client.fetchQuery({queryKey,staleTime:Infinity,meta:{skipStreamRefresh:true},
   queryFn:async()=>{
    if(item.status!=='accepted')throw new Error('Only accepted message bookkeeping may be reconciled automatically.');
    if(productApiPath('/api/conversations')!==namespace)throw new CapturedDraftScopeChanged('The original message product is not active.');

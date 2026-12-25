@@ -167,7 +167,7 @@ import { ConversationChromeContext } from "../ConversationChromeContext";
 import { DictationControls } from "../speech/DictationControls";
 import { insertSpeechText } from "../speech/speechText";
 import { CapturedSubmissionOrderError, removeRejectedCapturedSubmission, capturedSubmissionRunning, capturedSubmissionRetired, readCapturedSubmissions, runCapturedSubmission, saveCapturedSubmission, removeCapturedSubmission, type CapturedSubmission } from "./submissionOutbox";
-import { persistCapturedDraftSubmission, reconcileAcceptedCapture, withCapturedDraftSubmissions } from "./capturedDraftSubmissions";
+import { persistCapturedDraftSubmission, readCapturedSendReceipt, reconcileAcceptedCapture, withCapturedDraftSubmissions } from "./capturedDraftSubmissions";
 import { useOutgoingMessage } from "./OutgoingMessage";
 
 const DRAFT_OWNER_ID = /^[A-Za-z0-9_-]{1,128}$/u;
@@ -2339,6 +2339,16 @@ export function Composer({
       previouslyDispatched = current.dispatchStarted === true && current.status !== "failed";
       loadedUnderLock = true;
       if(item.status==='accepted')return;
+      if (previouslyDispatched) {
+        const receipt = await readCapturedSendReceipt(item);
+        if (receipt) {
+          item = receipt;
+          saveCapturedSubmission(item);
+          if (outgoingId) outgoing?.accepted(outgoingId, item.communicationId);
+          notify({key:feedbackKey,message:"",dismiss:true});
+          return;
+        }
+      }
       item = { ...item, status: "pending", error: undefined };
       saveCapturedSubmission(item);
       if (item.pending.fingerprint === "0".repeat(64)) {

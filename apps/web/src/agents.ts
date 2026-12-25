@@ -1,3 +1,4 @@
+import { hasAgentProviderEvidence, type RetainedAgentHealth } from "./agentHealthEvidence";
 import { agentDisplayStatus, AGENT_DISPLAY_STATUS_LABELS, type AgentDisplayStatus } from "@ponderosa/core";
 // Agent is the stable identity presented to the user. This module centralizes the
 // user-facing status vocabulary so the Agents tab, sidebar, and detail view
@@ -148,6 +149,7 @@ export interface AgentStatusPresentation {
   accessibleLabel: string;
   /** Recorded progress, independent of current runtime ownership. */
   lastProgress?: string;
+  lastSeenWorking?: boolean;
   /** Evidence detail suitable for a title or tooltip. */
   detail: string;
 }
@@ -158,6 +160,8 @@ export function agentStatusPresentation(
     status?: AgentStatus;
     connectionStatus?: AgentStatusConnection;
     phaseEvidenceFresh?: boolean;
+    confirmedAt?: string;
+    now?: number;
     agentNameForId?: (agentId: string) => string | undefined;
   } = {},
 ): AgentStatusPresentation {
@@ -168,8 +172,14 @@ export function agentStatusPresentation(
   const fresh = options.connectionStatus === "live" && options.phaseEvidenceFresh === true;
   const detailed = options.connectionStatus !== undefined;
   const lease = Date.parse(health.leaseExpiresAt ?? "");
-  const connected = fresh && status === "running" && health.runtimeOwnership === "running"
-    && Boolean(health.executionId && health.providerSessionLive) && lease > Date.now();
+  const hasProviderEvidence = hasAgentProviderEvidence(health);
+  const connected = status === "running" && hasProviderEvidence && lease > (options.now ?? Date.now());
+  const lastSeenWorking = detailed && status === "running" && !connected && health.runtimeOwnership !== "cancelling";
+  const retainedConfirmation = (health as RetainedAgentHealth).lastVerifiedWorkingAt;
+  const confirmedTime = new Date(hasProviderEvidence
+    ? options.confirmedAt ?? health.statusTimestamp ?? ""
+    : retainedConfirmation ?? "");
+  const hasConfirmationTime = Number.isFinite(confirmedTime.valueOf());
   const progressAt = ("runtimeActivity" in health ? health.runtimeActivity?.lastActivityAt : undefined)
     ?? health.lastMeaningfulActivityAt;
   const progressTime = progressAt ? new Date(progressAt) : undefined;
@@ -183,7 +193,9 @@ export function agentStatusPresentation(
     : detailed && health.reason === "provider_capacity_unavailable" ? "Waiting for provider capacity"
     : detailed && health.reason === "provider_admission_blocked" ? "Waiting for admission"
     : detailed && status === "running" && health.runtimeOwnership === "cancelling" ? "Stopping"
-    : detailed && status === "running" && !connected ? "Run status unverified"
+    : lastSeenWorking ? hasConfirmationTime
+      ? `Last seen working · ${confirmedTime.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`
+      : "Status unavailable"
     : AGENT_DISPLAY_STATUS_LABELS[displayStatus];
   const backgroundWork = health.reason === "waiting_on_background_tasks" && displayStatus === "working";
   const runtimeDetail = connected ? "Provider connected"
@@ -194,7 +206,8 @@ export function agentStatusPresentation(
     : health.reason === "context_recovery_cleanup" ? "Waiting for the previous session to close."
     : health.reason === "context_recovery_running" ? "Restoring the provider session."
     : health.reason === "context_recovery_required" ? "Session recovery needs review."
-    : status === "running" && health.runtimeOwnership !== "cancelling" ? "Current provider connection could not be verified."
+    : lastSeenWorking && Number.isFinite(lease) && lease <= (options.now ?? Date.now()) ? "Runtime ownership expired."
+    : lastSeenWorking ? "Current provider ownership is unavailable."
     : undefined;
   const accessibleLabel = [
     `Agent Status: ${coarseLabel}`,
@@ -202,25 +215,27 @@ export function agentStatusPresentation(
     runtimeDetail, lastProgress,
   ].filter(Boolean).join(detailed ? " · " : "; ");
   const coarse = {
-    status: detailed && status === "running" && !connected ? "waiting" as const : displayStatus,
+    status: lastSeenWorking ? "idle" as const : displayStatus,
+    lastSeenWorking,
     label: coarseLabel,
     accessibleLabel,
     lastProgress,
-    detail: blocker && status === "blocked"
+    detail: lastSeenWorking && hasConfirmationTime
+      ? `${accessibleLabel} · Last confirmed ${confirmedTime.toLocaleString()}`
+      : blocker && status === "blocked"
       ? `${accessibleLabel}; queued for ${blocker.kind === "host_resource_pressure" ? "host resources" : `${blocker.providerId}: ${blocker.kind.replaceAll("_", " ")}`}. Last observation: ${blocker.observedAt ? new Date(blocker.observedAt).toLocaleString() : "unavailable"}.`
       : accessibleLabel,
   };
   const phase = health?.phase;
   if (
     !phase
-    || !fresh
-    || health.status !== status
+    || !(connected || fresh)
   ) {
     return coarse;
   }
 
   if (phase.kind === "running_command" || phase.kind === "using_tool") {
-    if (status !== "running" || health.executionId !== phase.executionId) return coarse;
+    if (!connected || health.executionId !== phase.executionId) return coarse;
     const label = phase.kind === "running_command" ? "Running command" : "Using tool";
     const identities = [
       `Execution ${phase.executionId}`,

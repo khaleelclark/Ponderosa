@@ -680,9 +680,10 @@ export const realApi = {
   getConversation(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, read?: RouteRead): Promise<ConversationDetailDto> {
     return requestJson<ConversationDetailDto>("/api/conversations/" + encodeURIComponent(conversationId) + toQuery({ limit: String(limit), cursor, focusId }), read);
   },
-  getCollaborationView(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, operationCursor?: string): Promise<CollaborationViewDto> {
+  getCollaborationView(conversationId: string, limit: number = 100, cursor?: string, focusId?: string, operationCursor?: string, signal?: AbortSignal): Promise<CollaborationViewDto> {
     return requestJson<CollaborationViewDto>(
       "/api/conversations/" + encodeURIComponent(conversationId) + "/collaboration" + toQuery({ limit: String(limit), cursor, focusId, operationCursor }),
+      signal ? { signal } : undefined,
     );
   },
   updateConversation(conversationId: string, patch: UpdateConversationRequest): Promise<ConversationDto> {

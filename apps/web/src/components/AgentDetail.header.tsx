@@ -1,3 +1,4 @@
+import { useAgentLeaseClock } from "./useAgentLeaseClock";
 import {ConversationChromeContext} from './ConversationChromeContext';
 import {createPortal} from 'react-dom';
 import {useWorkspaceReadOnly} from "./WorkspaceReadOnlyContext";
@@ -59,6 +60,7 @@ function AgentRunState({
   statusLoading,
   connectionStatus,
   phaseEvidenceFresh,
+  healthConfirmedAt,
   startedAt,
   agentNameForId,
   paused, accessRestricted, visibleMobileLabel = false, contact = false, assistantWorkerActive = false,
@@ -73,61 +75,52 @@ function AgentRunState({
   statusLoading?: boolean;
   connectionStatus: WorkspaceConnectionStatus;
   phaseEvidenceFresh: boolean;
+  healthConfirmedAt?: string;
   startedAt?: string;
   agentNameForId(agentId: string): string | undefined;
 }): JSX.Element {
   const mobile = useMediaQuery("(max-width: 899.95px)");
   const [detailAnchor, setDetailAnchor] = useState<HTMLElement | null>(null);
-  const now = useAgentRunClock(startedAt);
+  const healthNow = useAgentLeaseClock(health ? [health] : []);
   const presentation = paused ? {
     status: "waiting" as const,
     label: accessRestricted ? "Access review" : "Paused",
     detail: accessRestricted ? "Work is held because an access restriction was requested. Earlier context requires review." : "Paused by you. Unfinished work is held until Resume; Stop ends the held work.",
     lastProgress: undefined,
+    lastSeenWorking: false,
     accessibleLabel: accessRestricted ? "Work is held because an access restriction was requested. Earlier context requires review." : "Paused by you. Unfinished work is held until Resume; Stop ends the held work.",
   } : agentStatusPresentation(health, {
     status,
     connectionStatus,
     phaseEvidenceFresh,
+    confirmedAt: healthConfirmedAt,
+    now: healthNow,
     agentNameForId,
   });
-  const elapsed = !paused && startedAt ? formatExecutionElapsed(startedAt, now) : undefined;
+  const now = useAgentRunClock(presentation.lastSeenWorking ? undefined : startedAt);
+  const elapsed = !paused && !presentation.lastSeenWorking && startedAt ? formatExecutionElapsed(startedAt, now) : undefined;
   const runState = elapsed
     ? `${presentation.label} · ${elapsed}`
     : presentation.label;
-  const connectionState = connectionStatus === "live" && phaseEvidenceFresh
-    ? "Live"
-    : connectionStatus === "live" ? "Refreshing status"
-    : connectionStatus === "stale"
-      ? "Stale"
-      : connectionStatus === "unavailable"
-        ? "Unavailable"
-        : connectionStatus === "connecting"
-          ? "Connecting"
-          : "Reconnecting";
   const details = [
-    presentation.detail === presentation.accessibleLabel ? undefined : presentation.detail,
+    presentation.detail,
     health?.latestRun && health.latestRun.runId !== health.executionId ? `Latest Run: ${agentStatusLabel(health.latestRun.status)} · ${new Date(health.latestRun.updatedAt).toLocaleString()}` : undefined,
     health?.assignedWorkOutcome ? "Assigned Work: " + agentStatusLabel(health.assignedWorkOutcome.status) : undefined,
     health?.attention ? "Needs attention: " + agentStatusLabel(health.attention.status) : undefined,
   ];
   const visibleLabel = runState;
-  // UI037: brief reconnect/refresh stays quiet; only stale or unavailable evidence is
-  // de-emphasized, and real failures or attention states are never faded.
-  const faded = (connectionStatus === "stale" || connectionStatus === "unavailable")
-    && !["error", "failed", "needs_attention", "needs_decision", "blocked"].includes(presentation.status);
-  const accessibleDetail = [presentation.accessibleLabel, elapsed, ...details, `Workspace status: ${connectionState}`].filter(Boolean).join(" · ");
+  const accessibleDetail = [...details, elapsed].filter(Boolean).join(" · ");
   if (!paused && statusLoading) return <Typography component="span" variant="caption" role="status">Loading status…</Typography>;
   if (contact) {
     const workerOnly = presentation.status === "idle" && assistantWorkerActive;
     const label = workerOnly ? "Working" : presentation.label;
     const detail = workerOnly ? "An Assistant worker is active." : accessibleDetail;
-    return <Tooltip title={detail}><Box component="span" role="status" tabIndex={0} aria-label={detail} sx={{display:'flex',alignItems:'center',justifyContent:'center',gap:.75,minWidth:0,minHeight:24,color:'text.secondary',opacity:faded?.65:1}}>
+    return <Tooltip title={detail}><Box component="span" role="status" tabIndex={0} aria-label={detail} sx={{display:'flex',alignItems:'center',justifyContent:'center',gap:.75,minWidth:0,minHeight:24,color:'text.secondary'}}>
       <Typography component="span" variant="caption" noWrap>{label}</Typography>
       <Box component="span" aria-hidden="true" sx={{width:7,height:7,flex:'0 0 7px',borderRadius:'50%',bgcolor:theme=>semanticStatusColorToken(workerOnly ? "working" : presentation.status,theme.palette.mode)}}/>
     </Box></Tooltip>;
   }
-  const showMobileLabel = visibleMobileLabel || presentation.status === "needs_decision";
+  const showMobileLabel = visibleMobileLabel || presentation.status === "needs_decision" || presentation.lastSeenWorking;
   if (mobile && !paused) return <>
     <Tooltip title={accessibleDetail}><IconButton size="small" aria-label={accessibleDetail}
       onClick={event => setDetailAnchor(event.currentTarget)} sx={{ width: showMobileLabel ? "auto" : 44, minWidth: 44, height: 44, gap: 0.5, borderRadius: showMobileLabel ? 1 : "50%" }}>
@@ -140,7 +133,7 @@ function AgentRunState({
     </Popover>
   </>;
   return (
-    <Stack direction="row" gap={0.5} flexWrap="wrap" alignItems="center" sx={{ minWidth: 0, flexShrink: 1, opacity: faded ? .65 : 1 }}>
+    <Stack direction="row" gap={0.5} flexWrap="wrap" alignItems="center" sx={{ minWidth: 0, flexShrink: 1 }}>
       <SemanticStatus
         status={presentation.status}
         label={visibleLabel}
@@ -166,6 +159,7 @@ interface AgentDetailHeaderProps {
   statusLoading?: boolean;
   connectionStatus: WorkspaceConnectionStatus;
   phaseEvidenceFresh: boolean;
+  healthConfirmedAt?: string;
   startedAt?: string;
   agentNameForId(agentId: string): string | undefined;
   tab: AgentTab;
@@ -201,6 +195,7 @@ export function AgentDetailHeader({
   status,
   connectionStatus,
   phaseEvidenceFresh,
+  healthConfirmedAt,
   startedAt,
   agentNameForId,
   tab,
@@ -225,9 +220,9 @@ export function AgentDetailHeader({
   const notify=useMutationNotification();
   // Pause/Resume and Stop live only in the composer's Run Controls menu.
   if(standalone)return <><Stack direction="row" spacing={1} sx={{alignItems:'center',px:1,minWidth:0,flexWrap:'wrap',...(conversationChrome?.statusHost&&tab==='chat'?{height:0,minHeight:0,overflow:'hidden'}:{})}}>
-    {!conversationChrome?.statusHost&&<Box sx={{flex:1,minWidth:0}}><AgentRunState assistantWorkerActive={assistantWorkerActive} contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} statusLoading={statusLoading} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/></Box>}
+    {!conversationChrome?.statusHost&&<Box sx={{flex:1,minWidth:0}}><AgentRunState assistantWorkerActive={assistantWorkerActive} contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} statusLoading={statusLoading} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} healthConfirmedAt={healthConfirmedAt} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/></Box>}
     {tab!=='chat'&&<Button color="inherit" variant="text" onClick={()=>onTabChange('chat')}>Back To Chat</Button>}
-  </Stack>{conversationChrome?.statusHost&&createPortal(<AgentRunState assistantWorkerActive={assistantWorkerActive} contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} statusLoading={statusLoading} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/>,conversationChrome.statusHost)}</>;
+  </Stack>{conversationChrome?.statusHost&&createPortal(<AgentRunState assistantWorkerActive={assistantWorkerActive} contact={conversationChrome?.assistantAgentId===agent.id} status={status} paused={paused} accessRestricted={accessRestricted} health={health} statusLoading={statusLoading} connectionStatus={connectionStatus} phaseEvidenceFresh={phaseEvidenceFresh} healthConfirmedAt={healthConfirmedAt} startedAt={startedAt} agentNameForId={agentNameForId} visibleMobileLabel/>,conversationChrome.statusHost)}</>;
   const renderMenu = (compact: boolean, openUsage?: (anchor: HTMLElement) => void) => <ChatOverflowMenu
     label="Agent Chat Actions"
     transcriptMarkdown={transcriptMarkdown}
@@ -345,6 +340,7 @@ export function AgentDetailHeader({
           statusLoading={statusLoading}
           connectionStatus={connectionStatus}
           phaseEvidenceFresh={phaseEvidenceFresh}
+          healthConfirmedAt={healthConfirmedAt}
           startedAt={startedAt}
           agentNameForId={agentNameForId}
         />

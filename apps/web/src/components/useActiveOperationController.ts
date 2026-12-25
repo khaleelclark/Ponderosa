@@ -70,7 +70,8 @@ export function useActiveOperationController({
       activeReceiptIdentity.communicationEventIds.join("\0"),
       activeReceiptIdentity.activationIds.join("\0"),
     ),
-    queryFn: () => api.activeMessageDeliveryReceipts(activeScopeId!, activeReceiptIdentity),
+    queryFn: ({ signal }) => api.activeMessageDeliveryReceipts(activeScopeId!, activeReceiptIdentity,
+      AbortSignal.any([signal, AbortSignal.timeout(15_000)])),
     enabled: Boolean(activeScopeId) &&
       (activeReceiptIdentity.communicationEventIds.length > 0 || activeReceiptIdentity.activationIds.length > 0),
     // The workspace stream is primary. A visible, scoped five-second fallback

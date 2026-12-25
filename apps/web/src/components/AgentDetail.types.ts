@@ -32,6 +32,7 @@ export interface AgentDetailProps {
   projectedStatus?: AgentStatus;
   statusLoading?: boolean;
   projectedHealth?: AgentHealthDto;
+  healthConfirmedAt?: string;
   statusByAgentId: ReadonlyMap<string, AgentStatus>;
   healthByAgentId: ReadonlyMap<string, AgentHealthDto>;
   agents: AgentDto[];

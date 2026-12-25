@@ -5,11 +5,10 @@ import { Button, IconButton, Paper, Stack, TextField, Tooltip, Typography } from
 import { alpha } from "@mui/material/styles";
 import type { QueuedConversationMessageDto } from "@ponderosa/core";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {useQueryClient} from '@tanstack/react-query';
 import { flushSync } from "react-dom";
 import { afterPaintBackgroundTask } from "../../afterPaintBackgroundTask";
 import { capturedSubmissionRunning, readCapturedSubmissions, saveCapturedSubmission, submissionOutboxEvent, type CapturedSubmission } from "./submissionOutbox";
-import {capturedQueueReceipt,reconcileAcceptedCapture} from './capturedDraftSubmissions';
+import {capturedQueueReceipt} from './capturedDraftSubmissions';
 import {useMessageDeliveryReceipts} from '../useMessageDeliveryReceipts';
 import { productApiPath } from "../../api/productScope";
 import { composerTraySx } from "./Composer.styles";
@@ -25,7 +24,6 @@ function QueuedMessageTrayComponent({ messages, scope, conversationId=scope?.sta
   onDelete(message: QueuedConversationMessageDto): Promise<unknown> | unknown;
 }): JSX.Element | null {
   const namespace=productApiPath('/api/conversations');
-  const queryClient=useQueryClient();
   const identity=useRef<{scope?:string;namespace:string;keys:Map<string,string>}>({scope,namespace,keys:new Map()});
   if(identity.current.scope!==scope||identity.current.namespace!==namespace)identity.current={scope,namespace,keys:new Map()};
   const remember=()=>{
@@ -65,9 +63,8 @@ function QueuedMessageTrayComponent({ messages, scope, conversationId=scope?.sta
       const latest=readCapturedSubmissions(scope,item.ownerId).find(value=>value.pending.idempotencyKey===item.pending.idempotencyKey);
       if(!latest||latest.pending.captureRevision!==item.pending.captureRevision||latest.pending.fingerprint!==item.pending.fingerprint||latest.communicationId!==item.communicationId)continue;
       if(latest.status!=='accepted')try{saveCapturedSubmission(confirmed);}catch{/* Canonical proof remains visible while quiet storage cleanup retries. */}
-      void reconcileAcceptedCapture(queryClient,latest.status==='accepted'?latest:confirmed).catch(()=>undefined);
     }
-  },[scope,namespace,queryClient,recoverable,proofs]);
+  },[scope,namespace,recoverable,proofs]);
   // React keys only: never a second queue, delivery record or dispatch authority.
   remember();
   const keys=identity.current.keys;

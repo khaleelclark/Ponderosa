@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { BranchContextDto, ChatFolderDto, WorkspaceNotificationProjectionDto, WorkspacePreferencesDto } from "@ponderosa/core";
+import type { AgentHealthProjectionDto, BranchContextDto, ChatFolderDto, WorkspaceNotificationProjectionDto, WorkspacePreferencesDto } from "@ponderosa/core";
+import { currentAgentHealthProjection } from "../agentHealthEvidence";
 import { useSyncExternalStore } from "react";
 import { api } from "../api";
 import { requestJson } from "../api/real";
@@ -199,11 +200,23 @@ export function useConversations(projectId: string | undefined, enabled = true) 
   });
 }
 
+export function agentHealthRead(projectId: string | undefined, client: QueryClient) {
+  const queryKey = queryKeys.agents.health(projectId);
+  return {
+    queryKey,
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      const next = await api.getAgentHealth(projectId ?? "", AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+      signal.throwIfAborted();
+      return currentAgentHealthProjection(projectId ?? "", client.getQueryData<AgentHealthProjectionDto>(queryKey), next);
+    },
+  };
+}
+
 export function useAgentHealth(projectId: string | undefined, enabled = true) {
   const connected = useWorkspaceConnection().status === "live";
+  const client = useQueryClient();
   return useQuery({
-    queryKey: queryKeys.agents.health(projectId),
-    queryFn: ({ signal }) => api.getAgentHealth(projectId ?? "", AbortSignal.any([signal, AbortSignal.timeout(15_000)])),
+    ...agentHealthRead(projectId, client),
     enabled: Boolean(projectId) && enabled,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
@@ -247,7 +260,8 @@ export function useConversation(conversationId: string | undefined, limit = 100,
 export function useCollaborationView(conversationId: string | undefined, limit = 100, enabled = true) {
   return useQuery({
     queryKey: queryKeys.collaboration(conversationId, limit),
-    queryFn: () => api.getCollaborationView(conversationId ?? "", limit),
+    queryFn: ({ signal }) => api.getCollaborationView(conversationId ?? "", limit, undefined, undefined, undefined,
+      AbortSignal.any([signal, AbortSignal.timeout(15_000)])),
     enabled: Boolean(conversationId) && enabled,
   });
 }

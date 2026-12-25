@@ -6,8 +6,9 @@ import type {
   WorkspacePreferencesDto,
   WorkspaceProjectDirectoryItemDto,
 } from "@ponderosa/core";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
+import { currentAgentDirectoryPage } from "../agentHealthEvidence";
 import { api } from "../api";
 import { queryKeys } from "../queryKeys";
 import { normalizeResetPages } from "../collections";
@@ -74,10 +75,11 @@ export function useWorkspaceDirectory<T extends WorkspaceDirectoryItemDto>(
     options.summary,
   ), ...(options.folders || options.maxPages !== undefined ? [options.maxPages] : []),
     ...(options.folders ? ["folders"] : [])] as const;
+  const client = useQueryClient();
   const query = useInfiniteQuery({
     queryKey,
-    queryFn: ({ pageParam, signal }) =>
-      api.getWorkspaceDirectory<T>(kind, {
+    queryFn: async ({ pageParam, signal }) => {
+      const next = await api.getWorkspaceDirectory<T>(kind, {
         limit: WORKSPACE_DIRECTORY_PAGE_SIZE,
         cursor: pageParam as string | undefined,
         search: search || undefined,
@@ -89,7 +91,12 @@ export function useWorkspaceDirectory<T extends WorkspaceDirectoryItemDto>(
         outcomes: options.recentOutcomes,
         summary: options.summary,
         folders: options.folders,
-      }, signal),
+      }, signal);
+      signal.throwIfAborted();
+      if (kind !== "agent") return next;
+      const previous = client.getQueryData<InfiniteData<WorkspaceDirectoryPageDto<T>>>(queryKey);
+      return currentAgentDirectoryPage(previous?.pages ?? [], next);
+    },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (
       lastPage: WorkspaceDirectoryPageDto<T>,

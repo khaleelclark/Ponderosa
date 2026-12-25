@@ -1,3 +1,4 @@
+import { useAgentLeaseClock } from "./useAgentLeaseClock";
 import {WorkspaceQueryError} from "./WorkspaceQueryError";
 import {workspaceRead} from "../workspaceAvailability";
 import { HomeLayout, HomeFirstItem, HomeSection as Section, HomeSummaryCard as SummaryCard, HomeItemCard as ItemCard, homeItemsGridSx, homeSummaryGridSx } from "./HomeView.parts";
@@ -28,7 +29,7 @@ import {
   useWorkspaceDirectory,
 } from "../hooks/useWorkspaceDirectory";
 import type { Route } from "../routing";
-import { useWorkspaceConnection } from "./WorkspaceConnectionContext";
+import { phaseResourceFresh, useWorkspaceConnection } from "./WorkspaceConnectionContext";
 import {
   semanticAgentStatus,
 } from "./SemanticStatus";
@@ -67,6 +68,7 @@ export function HomeView({
   const activeAgentQuery = useWorkspaceDirectory<WorkspaceAgentDirectoryItemDto>("agent", {
     active: true,
   });
+  const healthNow = useAgentLeaseClock(activeAgentQuery.data?.pages.flatMap(page => page.items.map(item => item.health)) ?? []);
   const outcomeItems = outcomeQuery.data?.pages.flatMap(page => page.items) ?? [];
   const activeItems = activeAgentQuery.data?.pages.flatMap(page => page.items) ?? [];
   const agentNamesById = new Map(
@@ -170,7 +172,9 @@ export function HomeView({
                 {working.slice(0, 8).map(item => {
                   const presentation = agentStatusPresentation(item.health, {
                     connectionStatus: workspaceConnection.status,
-                    phaseEvidenceFresh: workspaceConnection.phaseEvidenceFresh,
+                    phaseEvidenceFresh: phaseResourceFresh(workspaceConnection, "Agent Statuses"),
+                    confirmedAt: item.healthConfirmedAt,
+                    now: healthNow,
                     agentNameForId: agentId => agentNamesById.get(agentId),
                   });
                   return (

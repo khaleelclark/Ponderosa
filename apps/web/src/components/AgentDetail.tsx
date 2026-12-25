@@ -134,6 +134,7 @@ export function AgentDetail({
   projectedStatus,
   statusLoading,
   projectedHealth,
+  healthConfirmedAt,
   statusByAgentId,
   healthByAgentId,
   agents,
@@ -1006,6 +1007,7 @@ export function AgentDetail({
         lineageLabel={lineageLabel}
         status={status}
         health={projectedHealth}
+        healthConfirmedAt={healthConfirmedAt}
         statusLoading={statusLoading}
         connectionStatus={agentConnectionStatus}
         phaseEvidenceFresh={phaseResourceFresh(workspaceConnection,'Agent Statuses')}
@@ -1097,6 +1099,7 @@ export function AgentDetail({
         engines={engines}
         statusByAgentId={statusByAgentId}
         healthByAgentId={healthByAgentId}
+        healthConfirmedAt={healthConfirmedAt}
         decisionReviewAction={decisionReviewAction}
         operatorProfile={preferencesQuery.data?.profile}
         agentNameForId={agentNameForId}

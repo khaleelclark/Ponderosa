@@ -246,33 +246,37 @@ export async function queuedTrayLostAcknowledgementDeletionRegression():Promise<
  assert(!capturedQueueReceipt(capture,conversationId,source).accepted,'Another product cannot adopt core capture evidence');setStandaloneProductScope(undefined);
  const host=document.createElement('div');document.body.append(host);let root=createRoot(host);
  let client=new QueryClient({defaultOptions:{queries:{retry:false,refetchOnWindowFocus:false,gcTime:Infinity}}});
- const nativeFetch=globalThis.fetch;let reads=0,writes=0,hold=true,release:(()=>void)|undefined;
+ const nativeFetch=globalThis.fetch;let reads=0,retirementReads=0,writes=0,hold=true,release:(()=>void)|undefined;
  const json=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status,headers:{'content-type':'application/json'}});
  globalThis.fetch=async(raw,init)=>{
   const url=new URL(String(raw),location.origin),method=init?.method??'GET';
   if(method==='POST'&&url.pathname===`/api/conversations/${conversationId}/message-delivery-receipts`){
    const body=JSON.parse(String(init?.body));assert(JSON.stringify(body.communicationEventIds)===JSON.stringify([capture.communicationId])&&body.activationIds.length===0,'Only the exact captured source is read');reads++;const stale=hold;if(hold)await new Promise<void>(resolve=>{release=resolve;});return json({items:[{communicationEventId:capture.communicationId,deliveryReceipts:[stale?queued:deleted]}]});
   }
-  if(method==='GET'&&url.pathname===`/api/agents/lost-queue-agent/queued-messages`)return json([]);
-  if(method==='GET'&&decodeURIComponent(url.pathname)===`/api/conversations/${scope}/draft`)return json({conversationId:scope,ownerId:capture.ownerId,revision:4,text:'Newer editable draft stays intact',attachmentIds:[],pendingSubmissions:[capture.pending]});
-  if(method==='PUT'&&decodeURIComponent(url.pathname)===`/api/conversations/${scope}/draft`){
-   writes++;const body=JSON.parse(String(init?.body));assert(body.captureMetadataOnly&&body.text==='Newer editable draft stays intact'&&body.retirePendingSubmissionIds.length===1&&body.retirePendingSubmissionIds[0]===id,'Retirement preserves newer text and selects only the original capture');return json({error:'Controlled retirement storage failure'},400);
+  if(method==='GET'&&url.pathname==='/api/agents/lost-queue-agent/queued-messages')return json([]);
+  if(method==='GET'&&decodeURIComponent(url.pathname)===`/api/conversations/${scope}/draft`){
+   retirementReads++;
+   return json({conversationId:scope,ownerId:capture.ownerId,revision:4,text:'Newer editable draft stays intact',attachmentIds:[],pendingSubmissions:[capture.pending]});
   }
+  if(method==='PUT'&&decodeURIComponent(url.pathname)===`/api/conversations/${scope}/draft`){
+   writes++;
+   return json({error:'Controlled retirement rejection'},400);
+  }
+  if(method!=='GET')writes++;
   throw Error('Unexpected lost-queue request '+method+' '+url.pathname);
  };
  const render=()=>flushSync(()=>root.render(<QueryClientProvider client={client}><QueuedMessageTray scope={scope} conversationId={conversationId} messages={[]} onSteer={()=>{throw Error('No automatic Steer');}} onEdit={()=>{throw Error('No automatic Edit');}} onDelete={()=>{throw Error('No automatic Delete');}}/></QueryClientProvider>));
  const tray=()=>host.querySelector('[aria-label="Queued Messages"]');
- const retirementKey=['captured-retirement','/api/conversations',scope,capture.ownerId,id];
  try{
   saveCapturedSubmission(capture);render();await until(()=>Boolean(release),'Exact cold lost-response read begins');assert(tray(),'Unproved capture remains visible');
   applyQueuedMessageCancellation(client,{cancelled:true,replayed:false,status:'cancelled',message:{conversationId,communicationEventId:capture.communicationId!,deliveryReceipts:[deleted]}});
   await until(()=>!tray()&&readCapturedSubmissions(scope)[0]?.status==='accepted','Exact deletion hides the row and acknowledges the original capture');
-  await until(()=>client.getQueryState(retirementKey)?.status==='error','Quiet retirement failure is retained without retrying work');
-  assert(readCapturedSubmissions(scope)[0]?.text===capture.text&&!host.querySelector('[role="alert"]'),'Failed metadata cleanup retains original bytes without a user interruption');
+  assert(readCapturedSubmissions(scope)[0]?.text===capture.text&&!host.querySelector('[role="alert"]'),'Passive receipt acceptance retains original bytes without a user interruption');
   hold=false;release!();await tick();assert(!tray(),'Late queued response cannot revive the canonically deleted row');
   root.unmount();client.clear();client=new QueryClient({defaultOptions:{queries:{retry:false,refetchOnWindowFocus:false,gcTime:Infinity}}});root=createRoot(host);render();
-  await until(()=>reads===2&&!tray()&&client.getQueryState(retirementKey)?.status==='error','Cold accepted capture re-obtains deletion proof even when cleanup still fails');
-  assert(writes===2&&readCapturedSubmissions(scope)[0]?.pending.idempotencyKey===id,'No replay, new operation identity or premature local removal');
+  await until(()=>reads===2&&!tray(),'Cold accepted capture re-obtains deletion proof');
+  window.dispatchEvent(new Event('online'));window.dispatchEvent(new Event('focus'));await tick();
+  assert(retirementReads===0&&writes===0&&readCapturedSubmissions(scope)[0]?.pending.idempotencyKey===id,'Readback never writes or changes the original operation identity');
  }finally{release?.();root.unmount();client.clear();globalThis.fetch=nativeFetch;host.remove();removeCapturedSubmission(id);setStandaloneProductScope(undefined);}
 }
 
