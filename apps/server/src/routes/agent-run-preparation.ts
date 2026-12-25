@@ -56,6 +56,7 @@ import {
   boundedHistoryOmitted,
   continuationPrompt,
   runtimeManagedRules,
+  runtimeInstructionRevision,
   runtimePromptCompatibilityHash,
   matchesRuntimePromptTarget,
   conversationPrompt,
@@ -2150,8 +2151,19 @@ export async function prepareAgentRun(
       !recoveryContract || stableJson(recoveryContract) !== stableJson(submittedRuntimeContract))) {
     throw new Error("context rollover recovery lacks the exact verified runtime contract");
   }
+  // A handoff uses the old packet. Never ascribe today's guidance to an
+  // old system prompt, including a legacy prompt without typed provenance.
+  const instructionRevision = acceptedHandoffPacket?.exactSystemPrompt === effectiveSystemPrompt &&
+      acceptedHandoffPacket?.sourceManifest.schemaVersion === 3
+    ? acceptedHandoffPacket.sourceManifest.instructionRevision
+    : runtimePromptCompatibilityHash(effectiveSystemPrompt) === runtimePromptCompatibilityHash(currentSystemPrompt)
+      ? runtimeInstructionRevision(agent, globalInstructions, projectInstructions, operatorProfile, communicationPrompt, environmentPrompt)
+      : undefined;
   for (const manifest of [effectiveProviderInputManifest, effectiveFreshProviderInputManifest]) {
-    if (manifest.schemaVersion === 3 && !recoveryManifest) manifest.normalRuntimeContract = submittedRuntimeContract;
+    if (manifest.schemaVersion === 3 && !recoveryManifest) {
+      manifest.normalRuntimeContract = submittedRuntimeContract;
+      if (instructionRevision) manifest.instructionRevision = instructionRevision;
+    }
   }
   const assertOrdinaryResumeCurrent = nativeAdapter && internalV3Dispatch && !retainedVerifiedContext &&
       !transitionActivation && !preflightActiveRollover && !replacementCandidateRollover && !pauseRecovery &&

@@ -14,7 +14,7 @@ import type { PonderosaServer, CreateServerOptions, EngineRegistration } from '.
 import type { EngineAuthStatusCache } from './engine-auth-cache.js';
 import type { createOperationalNotifications } from './operational-notifications.js';
 import { localMemoryFor } from './local-memory.js';
-import { runtimeManagedRules, runtimeSystemPrompt, runtimePromptCompatibilityHash } from './prompts.js';
+import { changedRuntimeInstructionSources, runtimeInstructionRevision, runtimeManagedRules, runtimeSystemPrompt, runtimePromptCompatibilityHash } from './prompts.js';
 import { runtimeEnvironmentFacts, environmentFactsPrompt } from './runtime-environment-facts.js';
 import { evaluateContextRolloverPressure } from './context-rollover-pressure.js';
 import { assertRetainedNativeAuthentication, communicationV3SessionPrompt, concreteRuntimeSelection, effectiveConnectedToolApprovals, effectiveProviderToolHash, normalizedRuntimeSelection, retainedRuntimeTools, providerDynamicTools, computerUseToolEnabled, assistantToolsEnabled, settingsHandoffContractHash, providerToolContractHash } from './runtime-selection.js';
@@ -35,10 +35,18 @@ export function settingsTransitionTarget(agent:AgentDto,project:ProjectDto,adapt
  return {targetModel,targetEffort,targetSpeed};
 }
 
-async function transitionSystemPrompt(agent:AgentDto,project:ProjectDto,preferences:ReturnType<WorkspaceStore['getPreferences']>,opts:CreateServerOptions):Promise<string>{
+async function transitionInstructionSnapshot(agent:AgentDto,project:ProjectDto,preferences:ReturnType<WorkspaceStore['getPreferences']>,opts:CreateServerOptions){
  const environment=environmentFactsPrompt(await runtimeEnvironmentFacts({cwd:agent.workingCopy.rootPath,agentId:agent.id,allowedImportRoots:opts.allowedImportRoots}));
- return runtimeSystemPrompt(agent,runtimeManagedRules(agent,preferences.globalInstructions.trim(),
-  project.instructions?.trim()??'',preferences.profile,communicationV3SessionPrompt(),environment));
+ const global=preferences.globalInstructions.trim(),chat=project.instructions?.trim()??'';
+ const communication=communicationV3SessionPrompt();
+ return {
+  systemPrompt:runtimeSystemPrompt(agent,runtimeManagedRules(agent,global,chat,preferences.profile,communication,environment)),
+  revision:()=>runtimeInstructionRevision(agent,global,chat,preferences.profile,communication,environment),
+ };
+}
+
+async function transitionSystemPrompt(...args:Parameters<typeof transitionInstructionSnapshot>):Promise<string>{
+ return (await transitionInstructionSnapshot(...args)).systemPrompt;
 }
 
 const unrecordedHolds=new WeakMap<CoordinationV3Store,Map<string,string>>();
@@ -866,7 +874,8 @@ export async function requestSettingsTransition(input: {
    const changed=modelChanged||targetEffort!==contract.effort||targetSpeed!==(contract.speed??'standard');
    // A same-scope instruction change must bridge the old provider context,
    // even when model settings themselves are unchanged.
-   const targetSystemPrompt=await transitionSystemPrompt(agent,project,workspace.getPreferences(),opts);
+   const targetInstructions=await transitionInstructionSnapshot(agent,project,workspace.getPreferences(),opts);
+   const targetSystemPrompt=targetInstructions.systemPrompt;
    const targetSystemPromptCompatibilityHash=runtimePromptCompatibilityHash(targetSystemPrompt);
    if(initialFingerprint!==transitionFingerprint(input,pending.projectId,pending.agentId,pending.id))return false;
    const promptChanged=targetSystemPromptCompatibilityHash!==runtimePromptCompatibilityHash(packet.exactSystemPrompt);
@@ -914,6 +923,9 @@ export async function requestSettingsTransition(input: {
    if(oldHash!==contract.contractHash)return hold('The saved provider contract cannot yet be verified. Ponderosa retains this message without repeating earlier work.',true);
    const contractChanges = [toolsChanged && 'dynamic_tools', promptChanged && 'system_prompt', modelChanged && 'model',
     targetEffort!==contract.effort && 'effort', targetSpeed!==(contract.speed??'standard') && 'speed', grantExpansion && 'permissions'].filter((code):code is string=>Boolean(code));
+   const targetInstructionRevision=promptChanged ? targetInstructions.revision() : undefined;
+   const instructionSources=targetInstructionRevision ? changedRuntimeInstructionSources(
+    packet.sourceManifest.schemaVersion===3 ? packet.sourceManifest.instructionRevision : undefined,targetInstructionRevision) : undefined;
    const acceptedTail=store.acceptedProviderSessionCommunicationEventIds(agent.id);if(!acceptedTail)return hold('The prior context boundary is unavailable. The original work remains queued; review the Agent’s context before retrying.');
    const direct=toolsChanged&&pending.kind==='human_message' ? verifyDirectMessageRecovery(input,agent,boundary.executionId,accepted.sessionId).result : {code:'not_applicable' as const};
    if (direct.code !== 'not_applicable' && !('proof' in direct)) {
@@ -956,11 +968,11 @@ export async function requestSettingsTransition(input: {
     compactionCutoffOrdinal:frozen.canonicalOrdinal,compactionCutoffEventId:frozen.communicationEventId,recentTail:frozen.recentTail,
     settingsTransition:{reason:changed||grantExpansion?'settings':'prompt',targetSystemPromptCompatibilityHash,
       targetSystemPromptHash:grantExpansion?systemPromptHash:createHash('sha256').update(targetSystemPrompt).digest('hex'),targetRestrictionsHash:createHash('sha256').update(JSON.stringify(restrictions)).digest('hex'),targetToolApprovalsHash,activationId:pending.id,sourceRunId:boundary.executionId,sourceFence:boundary.fencingToken,oldContractHash:contract.contractHash,oldSessionId:accepted.sessionId,engineId:agent.activeEngine,model:contract.model!,...(contract.effort?{effort:contract.effort}:{}),...(contract.speed?{speed:contract.speed}:{}),targetModel,...(targetEffort?{targetEffort}:{}),targetSpeed,...(authorization?{authorizationSignatureHash:authorization.signature,authorizationOriginRunId:memoryOrigin}:{}),
-      diagnostics:{contractChanges,historyProof:'proof' in direct?direct.code:'existing_tail',...('proof' in direct&&(direct.code==='legacy_recovered'||direct.proof.document)?{derivedDirectMessage:direct.proof}:{}),
+      diagnostics:{contractChanges,...(targetInstructionRevision?{instructionSources,targetInstructionRevision}:{}),historyProof:'proof' in direct?direct.code:'existing_tail',...('proof' in direct&&(direct.code==='legacy_recovered'||direct.proof.document)?{derivedDirectMessage:direct.proof}:{}),
         ...(recoveredDirectActivationIds.length?{recoveredDirectActivationIds}:{})}},
    });
    store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_retry_pending'").run(pending.id);
-   app.log.info({agentId:agent.id,activationId:pending.id,contractChanges,historyProof:direct.code},'Verified settings transition reserved');
+   app.log.info({agentId:agent.id,activationId:pending.id,contractChanges,instructionSources,historyProof:direct.code},'Verified settings transition reserved');
    return true;
    })();
    return reserved;

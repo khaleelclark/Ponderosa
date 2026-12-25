@@ -8,6 +8,7 @@ import {
   TERMINAL_REQUEST_STATES,
   type CoordinationReplyAuthority,
   type CoordinationRequestState,
+  type ProviderInstructionRevision,
   type RuntimeCapabilityRestrictions,
   type RuntimeInputFile,
 } from "@ponderosa/core";
@@ -47,6 +48,8 @@ export interface SettingsTransition {
   targetModel:string; targetEffort?:string; targetSpeed?:string;
   authorizationSignatureHash?:string; authorizationOriginRunId?:string;
   diagnostics?: { contractChanges: string[]; historyProof: "legacy_recovered" | "manifest_verified" | "existing_tail";
+    instructionSources?: Array<keyof ProviderInstructionRevision["components"] | "unclassified">;
+    targetInstructionRevision?: ProviderInstructionRevision;
     derivedDirectMessage?: DirectMessageHistoryProof; recoveredDirectActivationIds?: string[] };
 }
 

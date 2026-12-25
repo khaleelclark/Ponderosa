@@ -3,6 +3,7 @@ import type {
   AgentDto,
   ConversationMessageDto,
   MessageDto,
+  ProviderInstructionRevision,
 } from "@ponderosa/core";
 import {
   RICH_MESSAGE_FORMAT_INSTRUCTIONS,
@@ -202,6 +203,42 @@ export function runtimePromptCompatibilityHash(prompt: string): string {
   } catch {
     return exactPromptHash(prompt);
   }
+}
+
+export function runtimeInstructionRevision(
+  agent: AgentDto,
+  globalInstructions: string,
+  projectInstructions: string,
+  profile: { displayName: string; handle: string },
+  communicationPrompt: string[],
+  environmentPrompt: string[],
+): ProviderInstructionRevision {
+  const hostRules = runtimeManagedRules({ ...agent, role: "" }, "", "", profile, communicationPrompt, environmentPrompt);
+  return {
+    version: 1,
+    agentId: agent.id,
+    projectId: agent.projectId,
+    conversationId: agent.conversationId,
+    components: {
+      global: exactPromptHash(globalInstructions),
+      chat: exactPromptHash(projectInstructions),
+      role: exactPromptHash(agent.role || ""),
+      host: runtimePromptCompatibilityHash(runtimeSystemPrompt(agent, hostRules)),
+    },
+  };
+}
+
+export function changedRuntimeInstructionSources(
+  previous: ProviderInstructionRevision | undefined,
+  current: ProviderInstructionRevision,
+): Array<keyof ProviderInstructionRevision["components"] | "unclassified"> {
+  if (previous?.version !== current.version || previous.agentId !== current.agentId ||
+      previous.projectId !== current.projectId || previous.conversationId !== current.conversationId ||
+      !previous.components) return ["unclassified"];
+  const sources = ["global", "chat", "role", "host"] as const;
+  if (sources.some(source => !/^[a-f0-9]{64}$/u.test(previous.components[source]))) return ["unclassified"];
+  const changed = sources.filter(source => previous.components[source] !== current.components[source]);
+  return changed.length ? changed : ["unclassified"];
 }
 
 export function matchesRuntimePromptTarget(prompt: string, exactHash: string, compatibilityHash?: string): boolean {

@@ -73,6 +73,14 @@
       "origin": "Settings transition scheduler reservations and exact activation lookups"
     },
     {
+      "path": "tests/context-recovery/live-instruction-revision.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; isolated state and inert native Codex",
+      "origin": "Scoped operator instruction provenance and exact settings handoff"
+    },
+    {
       "path": "tests/chats/cold-cache-admission.test.mjs",
       "feature": "chats",
       "lane": "server",

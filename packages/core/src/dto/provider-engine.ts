@@ -64,6 +64,15 @@ export interface RetainedNormalRuntimeContract {
   capabilityRestrictions?: import("../capability-policy.js").RuntimeCapabilityRestrictions;
 }
 
+/** Host-derived fingerprints for the exact system instructions of a provider input. */
+export interface ProviderInstructionRevision {
+  version: 1;
+  agentId: string;
+  projectId: string;
+  conversationId: string;
+  components: Record<"global" | "chat" | "role" | "host", string>;
+}
+
 export interface ProviderInputSourceManifestV3 {
   /** Challenge IDs rendered for each moderator reminder in this exact packet. */
   moderatorChallengeScope?: Record<string, string[]>;
@@ -74,6 +83,7 @@ export interface ProviderInputSourceManifestV3 {
   /** Exact original/representation digests; bytes stay in managed storage, not logs. */
   inputFiles?: RuntimeInputFile[];
   normalRuntimeContract?: RetainedNormalRuntimeContract;
+  instructionRevision?: ProviderInstructionRevision;
   /** Frozen authorization and selection evidence for this exact accepted packet. */
   historyContext?: {
     boundary?: { canonicalOrdinal: number; communicationEventId?: string };
