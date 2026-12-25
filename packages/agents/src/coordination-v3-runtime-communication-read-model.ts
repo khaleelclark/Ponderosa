@@ -1,3 +1,4 @@
+import { deliveryInjectionOrder, mappedSteeringRecoveryJoins, mappedSteeringRecoverySettledSql } from "./coordination-v3-steering-recovery-read.js";
 import { readSchedulerDeliveryEligibility } from "./coordination-v3-scheduler-lease-authority.js";
 import { settingsTransitionDeliveryHolds } from "./coordination-v3-settings-transition-hold.js";
 import {heldTaskDecisionRepairs,heldTaskDecisionRepairRuns} from './coordination-v3-task-decision-repair-hold.js';
@@ -591,7 +592,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           SELECT member.value AS activation_id, injection.id, injection.run_id, injection.kind,
             injection.state, injection.updated_at, injection.acknowledged_at,
             ROW_NUMBER() OVER (PARTITION BY member.value
-              ORDER BY injection.created_at DESC, injection.sequence DESC) AS receipt_rank
+              ORDER BY ${deliveryInjectionOrder}) AS receipt_rank
           FROM scheduler_prompt_injections injection, json_each(injection.activation_ids_json) member
           WHERE member.value IN (SELECT value FROM json_each(?))
         )
@@ -613,9 +614,6 @@ export class CoordinationV3RuntimeCommunicationReadModel {
     };
     const selected = [...latestByCommunication.values()].flatMap(recipients =>
       [...recipients.values()].map(({ activation }) => activation));
-    const pendingEligibility = new Map(readSchedulerDeliveryEligibility(this.sqlite, {
-      projectId, activationIds: selected.filter(row => ["pending", "retry_pending", "attached", "outcome_unknown"].includes(row.state)).map(row => row.id),
-    }).map(row => [row.activationId, row.eligibility]));
     const heldRollovers = heldHumanRollovers(this.sqlite,projectId,selected.map(activation=>({
       activationId:activation.id,communicationEventId:activation.communication_event_id,
     })));
@@ -632,12 +630,9 @@ export class CoordinationV3RuntimeCommunicationReadModel {
       const recovery = injection
           ? this.sqlite.prepare(`
             SELECT recovery.state, recovery.recover_at, recovery.updated_at,
-              mapping.recovery_activation_id, recovery_activation.state AS recovery_activation_state
-            FROM scheduler_steering_recoveries recovery
-            LEFT JOIN scheduler_steering_recovery_activations mapping
-              ON mapping.injection_id = recovery.injection_id AND mapping.source_activation_id = ?
-            LEFT JOIN agent_activations recovery_activation
-              ON recovery_activation.id = mapping.recovery_activation_id
+              mapping.recovery_activation_id, recovery_activation.state AS recovery_activation_state,
+              (${mappedSteeringRecoverySettledSql}) AS settled
+            ${mappedSteeringRecoveryJoins("?")}
             WHERE recovery.injection_id = ?
           `).get(activation.id, injection.id) as {
             state: "grace_period" | "wait_for_run" | "recovery_queued";
@@ -645,10 +640,16 @@ export class CoordinationV3RuntimeCommunicationReadModel {
             updated_at: string;
             recovery_activation_id: string | null;
             recovery_activation_state: string | null;
+            settled: number | null;
           } | undefined
           : undefined;
       return [activation.id, recovery] as const;
     }));
+    const settledSteering = new Set([...recoveries].flatMap(([activationId, recovery]) =>
+      recovery?.settled ? [activationId] : []));
+    const pendingEligibility = new Map(readSchedulerDeliveryEligibility(this.sqlite, {
+      projectId, activationIds: selected.filter(row => ["pending", "retry_pending", "attached", "outcome_unknown"].includes(row.state)).map(row => row.id),
+    }, settledSteering).map(row => [row.activationId, row.eligibility]));
     const recoveryInjections = latestInjections([...recoveries.values()].flatMap(recovery =>
       recovery?.recovery_activation_id ? [recovery.recovery_activation_id] : []));
     for (const [communicationEventId, latestByRecipient] of latestByCommunication) {
@@ -683,7 +684,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           else if (recovery.state === "grace_period" ||
             (injection?.kind === "steer" && injection.state === "outcome_unknown" &&
              ["pending","retry_pending"].includes(recovery.recovery_activation_state ?? ""))) state = "unconfirmed";
-          else if (recovery.recovery_activation_state === "consumed") state = "recovered";
+          else if (recovery.settled) state = "recovered";
           else if (
             ["failed", "outcome_unknown", "cancelled"]
               .includes(recovery.recovery_activation_state ?? "")

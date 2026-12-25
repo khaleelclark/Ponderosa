@@ -295,3 +295,74 @@ test('legacy mixed-source uncertain recoveries stay held while unrelated work re
   assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(peerRetry).state,'pending');
  },{storeFactory:dataDir=>(store=new AgentStore(dataDir)),steeringResponse:async()=>{throw Error('Controlled ambiguous steer');}});
 });
+
+test('exact mapped steering recovery retires the original health hold across reopen', { timeout: 30000 }, async t => {
+ let store;
+ await withFixture(t, async f => {
+  const chat = await f.createChat('Historical mapped recovery'), agent = await f.createIdleAgent(chat, 'Recovery owner');
+  const scopeKey = 'conversation:' + chat.id;
+  const v3 = () => new CoordinationV3Store(store.sqlite);
+  await f.api('POST', '/api/deployment/resume').then(f.ok);
+  const session = await f.hold(agent.id);
+  const sourceRun = (await f.detail(agent.id)).runs[0].id;
+  const sent = await f.send(agent.id, 'Retain the exact steering delivery.', { activeRunDelivery: 'steer' });
+  const original = await until(() => store.sqlite.prepare(`SELECT id, activation_ids_json FROM scheduler_prompt_injections
+    WHERE run_id=? AND kind='steer' AND state='acknowledged'`).get(sourceRun), 'acknowledged steering');
+  const [activationId] = JSON.parse(original.activation_ids_json);
+  assert.equal(v3().recoverOrphanedRuns('isolated-fixture-worker').outcomeUnknown, 1);
+  session.finish();
+  await f.api('POST', '/api/deployment/drain').then(f.ok);
+  await f.reopen();
+  const receipt = async () => f.ok(await f.api('POST', `/api/conversations/${chat.id}/message-delivery-receipts`,
+    { communicationEventIds: [sent.communicationEventId], activationIds: [] })).items[0].deliveryReceipts[0];
+  const health = async () => f.ok(await f.api('GET', `/api/conversations/${chat.id}/agent-health`))
+    .agents.find(row => row.agentId === agent.id);
+  const scoped = () => v3().activationDeliveryEligibility({ projectId: chat.projectId, scopeKey, activationIds: [activationId] });
+  assert.equal((await receipt()).eligibility.state, 'held');
+  assert.equal((await health()).deliveryQueue.held, 2);
+
+  // Seed only the historical mapping and successor. The current product does
+  // not synthesize retries for ambiguous steering.
+  const now = new Date().toISOString();
+  const recoveryId = v3().enqueueMessageActivation({ projectId: chat.projectId, agentId: agent.id, scopeKey,
+    messageId: randomUUID(), kind: 'ordinary', payload: { text: 'Inspect the separately settled fixture state.' }, now });
+  store.sqlite.prepare("UPDATE agent_activations SET kind='steering_recovery' WHERE id=?").run(recoveryId);
+  store.sqlite.prepare(`INSERT INTO scheduler_steering_recoveries
+    (injection_id,run_id,agent_id,state,recover_at,created_at,updated_at)
+    VALUES(?,?,?,'recovery_queued',?,?,?)`).run(original.id, sourceRun, agent.id, now, now, now);
+  store.sqlite.prepare('INSERT INTO scheduler_steering_recovery_activations VALUES(?,?,?)').run(original.id, activationId, recoveryId);
+  const queued = await receipt();
+  assert.equal(queued.state, 'recovery_queued');
+  assert.equal(queued.recoveryActivationId, recoveryId);
+  assert.deepEqual(scoped()[0].eligibility, queued.eligibility);
+  assert.equal((await health()).deliveryQueue.held, 2);
+  assert.equal(v3().peekNextRunnable()?.activationId, recoveryId);
+  assert.equal(v3().leaseNextRun({ workerId: 'never-original', expectedActivationId: activationId }), undefined);
+  const lease = v3().leaseNextRun({ workerId: 'historical-recovery', expectedActivationId: recoveryId });
+  assert.deepEqual(lease?.activationIds, [recoveryId]);
+  const injection = { injectionId: lease.injectionId, runId: lease.runId, fencingToken: lease.fencingToken };
+  v3().preparePromptInjection({ ...injection, prompt: 'Previously recorded fixture recovery.' });
+  v3().markPromptSubmitted(injection);
+  v3().acknowledgePromptInjection(injection);
+  v3().completeRun(lease.runId, lease.fencingToken);
+  assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(recoveryId).state, 'consumed');
+
+  const settled = async () => {
+   const delivery = await receipt();
+   assert.equal(delivery.activationId, activationId);
+   assert.equal(delivery.recoveryActivationId, recoveryId);
+   assert.equal(delivery.state, 'recovered');
+   assert.equal(delivery.eligibility.state, 'finished');
+   assert.equal((await health()).deliveryQueue?.held ?? 0, 1);
+   assert.deepEqual(scoped(), []);
+   assert.equal(v3().peekNextRunnable(), undefined);
+   assert.equal(v3().leaseNextRun({ workerId: 'must-not-replay', expectedActivationId: activationId }), undefined);
+   assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(activationId).state, 'outcome_unknown');
+  };
+  await settled();
+  await f.reopen();
+  await settled();
+  assert.equal(f.turns.length, 1);
+  assert.equal(f.steers.length, 1);
+ }, { startDrained: true, storeFactory: dir => (store = new AgentStore(dir)) });
+});

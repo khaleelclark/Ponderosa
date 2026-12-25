@@ -1,3 +1,6 @@
+import { heldHumanRollovers, heldHumanRolloverKey } from "./coordination-v3-rollover-held-task.js";
+import { heldTaskDecisionRepairs } from "./coordination-v3-task-decision-repair-hold.js";
+import { settledSteeringDeliveries } from "./coordination-v3-steering-recovery-read.js";
 import { branchAdmissionHoldActivationSql } from "./branch-admission-hold.js";
 import { assistantMemoryRefreshUnsubmittedSql } from "./coordination-v3-transition-unsubmitted.js";
 import { assertCanonicalRefreshDispatch, canonicalRefreshCandidateEligible, canonicalRefreshLeaseSql, hasCanonicalRefreshReviewSql } from "./coordination-v3-canonical-refresh.js";
@@ -166,7 +169,7 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
   agentIds?: readonly string[];
   activationIds?: readonly string[];
   now?: string;
-}): { activationId: string; agentId: string; scopeKey: string; engine?: string; deliveryKey?: string; eligibility: DeliveryEligibilityDto }[] {
+}, settledSteering?: ReadonlySet<string>): { activationId: string; agentId: string; scopeKey: string; engine?: string; deliveryKey?: string; eligibility: DeliveryEligibilityDto }[] {
   if (!(input.agentIds?.length || input.activationIds?.length)) return [];
   const now = input.now ?? new Date().toISOString();
   const rows = sqlite.prepare(`
@@ -206,7 +209,19 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
   }) as { id: string; agent_id: string; scope_key: string; state: string; updated_at: string; available_at: string;
     canonical_review: number; engine: string | null; delivery_key: string | null; reason: DeliveryEligibilityDto["reason"] | null }[];
   const scope = new CoordinationV3RuntimeScopeAuthority(sqlite);
-  return rows.map(row => {
+  // A consumed successor settles only its exact latest steering mapping.
+  const settled = settledSteering ?? settledSteeringDeliveries(sqlite, rows
+    .filter(row => row.state === "outcome_unknown").map(row => row.id));
+  const settledCandidates = rows.filter(row => row.state === "outcome_unknown" &&
+    row.reason === "recovery_required" && settled.has(row.id)).map(row => ({
+    activationId: row.id, communicationEventId: row.delivery_key ?? undefined,
+  }));
+  const rolloverHolds = heldHumanRollovers(sqlite, input.projectId, settledCandidates);
+  const decisionHolds = heldTaskDecisionRepairs(sqlite, input.projectId, settledCandidates);
+  const retired = new Set(settledCandidates.filter(({ activationId, communicationEventId }) =>
+    !rolloverHolds.has(heldHumanRolloverKey(activationId, communicationEventId)) &&
+    !decisionHolds.has(activationId)).map(row => row.activationId));
+  return rows.filter(row => !retired.has(row.id)).map(row => {
     const candidate = { activationId: row.id, agentId: row.agent_id, scopeKey: row.scope_key };
     const reason = row.reason ?? (row.state !== "attached" && row.canonical_review &&
       !canonicalRefreshCandidateEligible(sqlite, scope, { ...candidate, projectId: input.projectId }) ? "scheduler_hold" : undefined);
