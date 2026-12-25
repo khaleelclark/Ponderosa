@@ -112,3 +112,27 @@ test('Claude steering requires the matching opening echo on the active stream', 
   assert.equal((await runtime.steer(steering)).status, 'accepted');
   assert.equal(writes.length, 1);
 });
+
+test('Codex refuses an account update after read and before steering writes', async () => {
+  const f = await codex();
+  try {
+    f.session.isAlive = () => true;
+    f.session.expectedBillingMode = 'subscription';
+    f.session.rpc.request = async (method) => {
+      f.calls.push(method);
+      return { account: { type: 'chatgpt', email: 'fixture@example.invalid', planType: 'plus' } };
+    };
+    let checks = 0;
+    let submitted = false;
+    const result = await f.session.steer({
+      ...input(() => {
+        if (++checks === 3) f.session.observeNotification({ method: 'account/updated' });
+      }),
+      expectedOpeningTurnId: 'turn',
+      beforeSubmit: () => { submitted = true; },
+    });
+    assert.equal(result.status, 'not_active');
+    assert.equal(submitted, false);
+    assert.deepEqual(f.calls, ['account/read']);
+  } finally { f.dispose(); }
+});

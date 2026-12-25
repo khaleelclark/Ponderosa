@@ -595,6 +595,7 @@ export class CodexAppServerSession implements RuntimeSession {
     private readonly cliVersion: string,
     private readonly expectedBillingMode?: "subscription" | "api",
     private readonly openedAccount?: CodexAccountObservation,
+    private readonly openedAccountBoundary?: RuntimeTurnInput["codexAccountBoundary"],
   ) {
     this.backgroundTasks = new CodexBackgroundTasks(engineAgentId, (method, params) => rpc.request(method, params));
     this.processIdentity = rpc.processIdentity;
@@ -813,6 +814,7 @@ export class CodexAppServerSession implements RuntimeSession {
       cliVersion,
       opts.expectedBillingMode,
       openedAccount,
+      accountBoundary,
     );
     return session;
   }
@@ -1286,7 +1288,12 @@ export class CodexAppServerSession implements RuntimeSession {
 
   async steer(input: RuntimeTurnInput): Promise<RuntimeSteerResult> {
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
-    await this.validateBillingMode();
+    let assertAccountCurrent: () => void;
+    try {
+      assertAccountCurrent = await this.validateBillingMode(input.codexAccountBoundary ?? this.openedAccountBoundary);
+    } catch {
+      return { status: "not_active", reason: "Codex account continuity is unconfirmed" };
+    }
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
     if (input.nativeAction) return { status: "not_steerable", reason: "Native actions require a new scheduler-owned turn" };
     const turnId = this.activeTurnId;
@@ -1297,6 +1304,11 @@ export class CodexAppServerSession implements RuntimeSession {
     if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
     if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
       return { status: "not_active", reason: "The acknowledged opening is no longer active" };
+    try {
+      assertAccountCurrent();
+    } catch {
+      return { status: "not_active", reason: "Codex account continuity is unconfirmed" };
+    }
     try {
       const response = await this.rpc.request<SteerResponse>("turn/steer", {
         threadId: this.engineAgentId,
