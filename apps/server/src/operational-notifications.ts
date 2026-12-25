@@ -411,6 +411,7 @@ export function createOperationalNotifications(context: OperationalNotifications
           agentId: candidate.agentId,
           focusId,
           limit: 200,
+          omitRunFailureDetails: true,
         });
         const items = new Map(inspector.items.map((item) => [item.id, item]));
         // The exact Request/Join owns the outcome; a graph's display state or
