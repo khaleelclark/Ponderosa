@@ -573,6 +573,7 @@ export async function prepareAgentRun(
     ? coordinationV3.runScopeKey(v3SchedulerRunId, agent.id) : undefined;
   const runtimeAuthentication = runContext.engineAuthStatuses.snapshot(runtimeEngineId);
   const authenticationUnchanged = runContext.engineAuthStatuses.captureAuthentication(runtimeEngineId);
+  const codexAccountBoundary = runtimeEngineId === "codex" ? runContext.engineAuthStatuses.codexAccountBoundary() : undefined;
   const acceptedPacket = preflightResumeSessionState && internalV3Dispatch && !settingsTransition &&
       !folderTransition && !pauseRecovery && schedulerRunScopeKey === `conversation:${agent.conversationId}`
     ? store.acceptedProviderSessionInput(agent.id) : undefined;
@@ -2206,6 +2207,7 @@ export async function prepareAgentRun(
     systemPromptHash: effectiveSystemPromptHash,
     runtimeSessionContractHash: submittedRuntimeContractHash,
     assertOrdinaryResumeCurrent,
+    codexAccountBoundary,
     memoryRefreshSession: memoryRefresh ? acceptedState?.sessionId : undefined,
     retainedVerifiedContext,
     assertIndependentWorkflowRefresh: independentWorkflowRefresh ? (openedSessionId?:string) => {

@@ -357,6 +357,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   store.recoverInterruptedExecutions();
   let closed = false;
   const diagnosticOperations = new Map<Promise<unknown>, string>();
+  const activeCodexDiagnosticIds = new Set<string>();
   const trackDiagnostic = (operation: Promise<unknown>, purpose: string): void => {
     diagnosticOperations.set(operation, purpose);
     void operation.then(() => diagnosticOperations.delete(operation), () => diagnosticOperations.delete(operation));
@@ -365,12 +366,18 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     const diagnostic = <T>(kind: string, probe: (options?: import("@ponderosa/core").EngineProbeOptions) => Promise<T>) => (options?: import("@ponderosa/core").EngineProbeOptions): Promise<T> => {
       if (closed) return Promise.reject(new Error("Server is shutting down"));
       const purpose = `${engine.adapter.id} ${kind} diagnostic`;
+      const processIds = new Set<string>();
+      let settled = false;
       const operation = (async () => {
         await providerProcessAuthority.terminatePurpose(purpose);
         if (closed) throw new Error("Server is shutting down");
         try {
           return await probe({ ...options, onRuntimeSpawned: (raw: RuntimeProcessHandle) => {
-            providerProcessAuthority.register(providerProcessHandleFacade(raw), { purpose });
+            const id = providerProcessAuthority.register(providerProcessHandleFacade(raw), { purpose });
+            if (!settled && engine.adapter.id === "codex" && id) {
+              processIds.add(id);
+              activeCodexDiagnosticIds.add(id);
+            }
             if (closed) throw new Error("Server is shutting down");
           } });
         } finally {
@@ -382,7 +389,11 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
           try { providerProcessAuthority.pruneExited(); }
           catch { app.log.warn({ engineId: engine.adapter.id, purpose }, "provider diagnostic exit could not be confirmed"); }
         }
-      })();
+      })().finally(() => {
+        settled = true;
+        // Any receipt that survives probe settlement still fences admission.
+        for (const id of processIds) activeCodexDiagnosticIds.delete(id);
+      });
       trackDiagnostic(operation, purpose);
       return operation;
     };
@@ -1162,6 +1173,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     deletingProjectIds,
     isClosed: () => closed,
     providerProcessAuthority,
+    activeCodexDiagnosticIds,
   });
 app.server.on("upgrade", linkPreviewUpgrade);
   const workingCopies = new AgentWorkingCopyService(opts.dataDir, store);

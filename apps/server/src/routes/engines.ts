@@ -53,7 +53,7 @@ interface EngineRoutesContext {
   updateWorkspacePreferences: WorkspaceStore["updatePreferences"];
   captureProviderAvailability(id: string): () => boolean;
   notifyScheduler(): void;
-  authStatuses: Pick<EngineAuthStatusCache, "invalidate" | "get">;
+  authStatuses: Pick<EngineAuthStatusCache, "invalidate" | "get" | "recheck">;
   availability: Pick<EngineAvailabilityStore, "denial" | "record">;
   createOperationalNotification(input: OperationalNotificationInput): unknown;
   resolveOperationalNotification(dedupeKey: string): void;
@@ -192,12 +192,14 @@ export function registerEngineRoutes(
       const canRecheck = () => availabilityIsCurrent() && workspace.getPreferences().providerAvailability[request.params.id] !== false;
       const operation = (async (): Promise<EngineDto> => {
       if (!canRecheck() || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.() || !canRecheck()) return engineDto(registration);
-      authStatuses.invalidate(request.params.id);
+      const { id } = request.params;
+      if (id !== "codex") authStatuses.invalidate(id);
       let auth: EngineAuthStatus;
       try {
-        auth = registration.authStatus
-          ? await authStatuses.get(request.params.id, registration.authStatus)
-          : { authenticated: true };
+        auth = !registration.authStatus ? { authenticated: true }
+          : await (id === "codex"
+            ? authStatuses.recheck(id, registration.authStatus)
+            : authStatuses.get(id, registration.authStatus));
       } catch {
         return engineDto(registration);
       }

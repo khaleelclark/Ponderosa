@@ -177,7 +177,14 @@ export interface SeedOptions extends RunOptionsBase {
 
 export type RuntimeDeliveryKind = "user_message" | "collaboration" | "system";
 
+/** Process-local fence. This carries no provider account data. */
+export interface CodexAccountBoundary {
+  prepared: number;
+  current(): number;
+}
+
 export interface RuntimeTurnInput {
+  codexAccountBoundary?: CodexAccountBoundary;
   /** Authorized current-delivery files; adapters preserve their native modality. */
   inputFiles?: RuntimeInputFile[];
   prompt: string;
@@ -380,6 +387,7 @@ export interface ProviderRootExitDetail {
 }
 
 export interface OpenRuntimeSessionOptions {
+  codexAccountBoundary?: CodexAccountBoundary;
   /** Host-side authority must still match before native thread setup. */
   assertRuntimeCurrent?: () => void;
   /** Host-only exact scheduler ownership of the process start. */

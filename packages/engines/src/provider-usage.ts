@@ -383,7 +383,7 @@ export function normalizeCodexProviderUsage(
   };
 }
 
-function codexAccountIdentity(accountResponse: unknown): ProviderUsageAccountIdentity {
+export function codexAccountIdentity(accountResponse: unknown): ProviderUsageAccountIdentity {
   const account = record(record(accountResponse)?.account);
   const stableIdentity = ["id", "accountId", "userId", "email"]
     .flatMap((key) => {

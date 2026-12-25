@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withFixture, until } from '../shared/fixture.mjs';
+import { holdInertDiagnostic, withFixture, until } from '../shared/fixture.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import net from 'node:net';
@@ -1119,6 +1119,39 @@ test('admitted Run authentication fence ignores diagnostic expiry but retains ob
  release(signedIn);await pending;assert.equal(pendingInvalidated(),false,'the same refreshed credentials cannot revive invalidated work');
 });
 
+test('Codex Recheck returns fresh evidence while retaining only unexpired sign-in proof', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-01-01T00:00:00Z') });
+  const cache = new EngineAuthStatusCache();
+  const signedIn = { authenticated: true, billingMode: 'subscription' };
+  const inconclusive = { authenticated: false, status: 'unknown', reason: 'timeout' };
+  await cache.get('codex', async () => signedIn);
+  const original = cache.snapshot('codex').observedAt;
+  const captured = cache.captureAuthentication('codex');
+  const probe = Promise.withResolvers();
+  const recheck = cache.recheck('codex', () => probe.promise);
+  assert.equal(cache.snapshot('codex').observedAt, original);
+  assert.equal(captured(), true);
+  assert.equal(cache.recheck('codex', () => assert.fail('Recheck must share active probe')), recheck);
+  probe.resolve(inconclusive);
+  assert.equal((await recheck).status, 'unknown');
+  assert.equal(cache.snapshot('codex').observedAt, original);
+  assert.equal(cache.snapshot('codex').authenticated, true);
+  t.mock.timers.tick(30_001);
+  const expired = Promise.withResolvers();
+  const next = cache.recheck('codex', () => expired.promise);
+  assert.equal(cache.snapshot('codex').state, 'unknown');
+  assert.equal(cache.snapshot('codex').reason, 'probe_pending');
+  expired.resolve({ authenticated: false });
+  await next;
+  assert.equal(cache.snapshot('codex').authenticated, false);
+  assert.equal(captured(), false);
+  await cache.recheck('codex', async () => signedIn);
+  const freshCapture = cache.captureAuthentication('codex');
+  await cache.recheck('codex', async () => ({ authenticated: false }));
+  assert.equal(cache.snapshot('codex').authenticated, false);
+  assert.equal(freshCapture(), false);
+});
+
 test('provider resource admission distinguishes expired measurements from confirmed pressure',async()=>{
  const {ResourceAdmission}=await import('../../apps/server/dist/resource-admission.js');
  let now=Date.parse('2026-01-01T00:00:00Z'),memoryFullPercent=0;
@@ -1188,11 +1221,11 @@ for (const path of ['/api/engines/codex', '/api/workspace/preferences']) {
   test(`Recheck followed by disable and re-enable via ${path} holds the activation until fresh sign-in`, { timeout: 30_000 }, async t => {
     const old = Promise.withResolvers();
     const fresh = Promise.withResolvers();
-    let invalidated = false;
-    const originalInvalidate = EngineAuthStatusCache.prototype.invalidate;
-    t.mock.method(EngineAuthStatusCache.prototype, 'invalidate', function (id) {
-      originalInvalidate.call(this, id);
-      if (id === 'codex') invalidated = true;
+    let rechecking = false;
+    const originalRecheck = EngineAuthStatusCache.prototype.recheck;
+    t.mock.method(EngineAuthStatusCache.prototype, 'recheck', function (id, load) {
+      if (id === 'codex') rechecking = true;
+      return originalRecheck.call(this, id, load);
     });
     const healthy = { authenticated: true, billingMode: 'subscription', source: 'cli_status' };
     let store, held = false, starts = 0;
@@ -1225,7 +1258,7 @@ for (const path of ['/api/engines/codex', '/api/workspace/preferences']) {
           recheck = recheckProvider();
           await until(() => starts === 1, 'pre-disable auth probe');
         }
-        await until(() => invalidated, 'Recheck invalidation');
+        await until(() => rechecking, 'Recheck joined existing auth');
         assert.equal((await toggle(false)).admissionBlocker.reason, 'disabled');
         activation ??= await queueDelivery();
         // An omitted entry is effectively enabled in the full preference map.
@@ -1279,38 +1312,48 @@ test('UI035: provider status changes wake once per settled probe and never grant
   assert.deepEqual(changed, ['codex'], 'Cached reads cannot re-trigger the wake (no scheduler loop)');
 });
 
-test('Codex proactive refresh shares one probe and holds intake while its process is owned',async t=>{
+test('Codex proactive refresh shares one probe and distinguishes active from retained receipts',async t=>{
  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
  const app=Fastify({logger:false}),auth=new EngineAuthStatusCache();
  const registration=defaultEngineRegistrations().find(r=>r.adapter.id==='codex');
- const receipts=new Set();
+ const receipts=new Set(), activeCodexDiagnosticIds=new Set();
  let enabled=true,deny=false,reads=0,complete;
  registration.isInstalled=()=>true;
  registration.authStatus=async options=>{
   reads++;
   if(!options?.proactiveAuthRefresh)return {authenticated:true};
   receipts.add('current-probe');
-  return new Promise(resolve=>{complete=value=>{receipts.delete('current-probe');resolve(value)}});
+  activeCodexDiagnosticIds.add('current-probe');
+  return new Promise(resolve=>{complete=value=>{receipts.delete('current-probe');activeCodexDiagnosticIds.clear();resolve(value)}});
  };
  const plane=createEngineControlPlane({engines:new Map([['codex',registration]]),store:{listAgents:()=>[]},workspace:{getPreferences:()=>({})},
   engineAuthStatuses:auth,engineAvailability:{get(){},denial(){return deny?{detail:'Credentials expired',failureCategory:'authentication'}:undefined}},providerUsage:{},
   providerEnabled:()=>enabled,applyOperatorModelOptions(){},publishWorkspaceSince(){},appendWorkspace(){},activeRuns:new Map(),app,
   deletingProjectIds:new Set(),isClosed:()=>false,
-  providerProcessAuthority:{count({purpose}){return purpose.includes('authentication')?receipts.size:0;}}});
+  activeCodexDiagnosticIds, providerProcessAuthority:{count({purpose}, excluded){
+    return purpose.includes('authentication') ? [...receipts].filter(id => !excluded?.has(id)).length : 0;
+  }}});
  try{
   assert.equal((await plane.runtimeStatus('codex',registration)).intakeReady,true);
   const original=auth.snapshot('codex').observedAt;
   t.mock.timers.tick(25_000);
   const fresh=await Promise.all([plane.runtimeStatus('codex',registration),plane.runtimeStatus('codex',registration)]);
-  assert.ok(fresh.every(status=>!status.intakeReady));assert.equal(reads,2);
+  assert.ok(fresh.every(status=>status.intakeReady));assert.equal(reads,2);
   assert.equal(auth.snapshot('codex').observedAt,original);
-  assert.equal(plane.runtimeAdmissionBlocker('codex',registration).kind,'provider_unavailable');
+  assert.equal(plane.runtimeAdmissionBlocker('codex',registration),undefined);
   receipts.add('retained-cleanup');
   assert.equal(plane.runtimeAdmissionBlocker('codex',registration).kind,'provider_unavailable');
   receipts.delete('retained-cleanup');
-  deny=true;assert.equal((await plane.runtimeStatus('codex',registration)).intakeReady,false);deny=false;
+  deny=true;
+  const refusal = await plane.runtimeStatus('codex', registration);
+  assert.equal(refusal.intakeReady, false);
+  assert.equal(refusal.admissionBlocker.reason, 'provider_refusal');
+  deny=false;
   enabled=false;assert.equal(plane.runtimeAdmissionBlocker('codex',registration).kind,'provider_disabled');enabled=true;
   t.mock.timers.tick(5000);
+  receipts.add('retained-cleanup');
+  assert.equal(plane.runtimeAdmissionBlocker('codex',registration).reason,'diagnostic_cleanup');
+  receipts.delete('retained-cleanup');
   assert.equal(plane.runtimeAdmissionBlocker('codex',registration).kind,'authentication_unknown');
   const pending=plane.runtimeStatus('codex',registration);
   complete({authenticated:false});
@@ -1557,3 +1600,200 @@ test('Claude Assistant interpretation uses an isolated tool-free invocation and 
   assert.equal(claimCount(),2);
   assert.throws(() => requireProviderStartsDrained(store.sqlite,agent.id), /unsettled or unknown/);
 });
+
+for (const phase of ['Recheck auth', 'Recheck availability', 'proactive', 'final claim']) {
+  test(`healthy Codex ${phase} does not hold the exact eligible input`, {
+    timeout: 18_000, skip: process.platform !== 'linux',
+  }, async t => {
+    const healthy = { authenticated: true, billingMode: 'subscription' };
+    const release = Promise.withResolvers();
+    let store, armed = false, recheck, owned, probeStarts = 0, finalDecision;
+    let agentId;
+    const dormant = 'Wait for one eligible input during the healthy diagnostic.';
+    const diagnostic = options => holdInertDiagnostic(options, handle => {
+      owned = handle;
+      probeStarts++;
+    }, release.promise);
+    const originalDrain = CoordinationV3Scheduler.prototype.drainOnce;
+    const traced = new WeakSet();
+    if (phase === 'final claim') {
+      t.mock.method(CoordinationV3Scheduler.prototype, 'drainOnce', function () {
+        if (!traced.has(this)) {
+          traced.add(this);
+          const options = this.options;
+          const { prepareRunAdmission, revalidateRunAdmission } = options;
+          options.prepareRunAdmission = async excluded => {
+            const candidate = await prepareRunAdmission(excluded);
+            const owner = candidate && store.sqlite.prepare('SELECT agent_id FROM agent_activations WHERE id=?').get(candidate);
+            if (armed && owner?.agent_id === agentId && !recheck) {
+              recheck = startRecheck();
+              await until(() => owned, 'owned healthy diagnostic', 3_000);
+            }
+            return candidate;
+          };
+          options.revalidateRunAdmission = candidate => {
+            const allowed = revalidateRunAdmission(candidate);
+            if (owned?.isAlive()) {
+              finalDecision = { candidate, allowed };
+            }
+            return allowed;
+          };
+        }
+        return originalDrain.call(this);
+      });
+    }
+    let startRecheck;
+    await withFixture(t, async f => {
+      const agent = await f.createIdleAgent(await f.createChat('Healthy diagnostic overlap'), 'Idle worker');
+      agentId = agent.id;
+      const status = async () => f.ok(await f.api('GET', '/api/engines')).find(engine => engine.id === 'codex');
+      startRecheck = () => f.api('POST', '/api/engines/codex/recheck');
+      assert.equal((await status()).intakeReady, true);
+      armed = true;
+      let concurrentRecheck;
+      try {
+        if (phase === 'proactive') {
+          await status();
+          t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+          t.mock.timers.tick(26_000);
+          await status();
+        } else if (phase !== 'final claim') {
+          recheck = startRecheck();
+        }
+        if (phase !== 'final claim') {
+          await until(() => owned, 'owned healthy diagnostic', 3_000);
+          const during = await status();
+          if (phase === 'Recheck auth') concurrentRecheck = startRecheck();
+          t.diagnostic(JSON.stringify({ phase, authentication: during.authentication,
+            reason: during.admissionBlocker?.reason, intakeReady: during.intakeReady }));
+          assert.equal(during.authentication, 'authenticated');
+          assert.equal(during.intakeReady, true);
+        }
+        const accepted = await f.send(agent.id, dormant);
+        // Use a failing final decision as a readiness signal so the baseline
+        // receipt identifies this gate instead of timing out in the fixture.
+        const observation = await until(() => finalDecision?.allowed === false ? finalDecision
+          : f.turns.find(turn => turn.agentId === agent.id && turn.input.prompt.includes(dormant)), 'one native turn during the diagnostic', 3_000);
+        if (phase === 'final claim') assert.equal(finalDecision?.allowed, true,
+          'the original final admission callback must allow the exact queued activation');
+        assert.ok(observation.input);
+        assert.ok(owned?.isAlive(), 'the eligible input started before probe settlement');
+        const pending = store.sqlite.prepare("SELECT purpose FROM provider_process_authority WHERE purpose LIKE 'codex % diagnostic'").all();
+        assert.equal(pending.length, 1);
+        assert.equal(probeStarts, 1);
+        release.resolve();
+        if (recheck) assert.equal(f.ok(await recheck).intakeReady, true);
+        if (concurrentRecheck) assert.equal(f.ok(await concurrentRecheck).intakeReady, true);
+        assert.equal(f.providerProbes.length, phase === 'proactive' ? 0 : 1);
+        const detail = await f.settled(agent.id);
+        assert.equal(detail.runs.filter(run => run.status === 'completed').length, 1);
+        assert.equal(f.turns.filter(turn => turn.agentId === agent.id && turn.input.prompt.includes(dormant)).length, 1);
+        const attachments = store.sqlite.prepare(`
+          SELECT a.id FROM agent_activations a
+          JOIN scheduler_run_activations link ON link.activation_id=a.id WHERE a.agent_id=?
+        `).all(agent.id);
+        assert.deepEqual(attachments, [{ id: accepted.deliveryId }]);
+        if (phase === 'final claim') assert.equal(finalDecision.candidate, attachments[0].id);
+        t.diagnostic(JSON.stringify({ phase, activationId: attachments[0].id, claims: 1, turns: 1, finalDecision }));
+      } finally {
+        release.resolve();
+        await Promise.all([recheck, concurrentRecheck]);
+      }
+    }, {
+      schedulerMaxConcurrentRuns: 1,
+      storeFactory: dataDir => store = new AgentStore(dataDir),
+      providerAuthStatus: async (_id, options) => {
+        if (armed && (phase === 'Recheck auth' || (phase === 'proactive' && options?.proactiveAuthRefresh))) {
+          await diagnostic(options);
+        }
+        return healthy;
+      },
+      codexAvailabilityProbe: async options => {
+        if (phase === 'Recheck availability' || phase === 'final claim') await diagnostic(options);
+        return { available: true };
+      },
+    });
+  });
+}
+
+for (const outcome of ['same', 'changed', 'unknown', 'unbound']) {
+  test(`prepared native Codex input checks account continuity through actual Recheck: ${outcome}`, {
+    timeout: 25_000, skip: process.platform !== 'linux',
+  }, async t => {
+    let native, store;
+    const availabilityEntered = Promise.withResolvers();
+    const availabilityExit = Promise.withResolvers();
+    await withFixture(t, async f => {
+      const chat = await f.createChat('Synthetic account continuity');
+      const agent = await f.createIdleAgent(chat, 'Native account continuity fixture');
+      await native.setAccountEvidence({ type: 'chatgpt', id: crypto.randomUUID() });
+      if (outcome === 'unbound') await native.holdAccountRead(1);
+      else await native.holdNextThreadStart();
+      const turnCount = async () => (await native.requests()).filter(entry => entry.method === 'turn/start').length;
+      let recheck;
+      try {
+        const accepted = await f.send(agent.id, 'One exact input prepared for the native provider.');
+        await until(async () => (await native.requests()).some(entry =>
+          entry.method === (outcome === 'unbound' ? 'account/read' : 'thread/start')), 'prepared native input paused');
+        if (outcome === 'changed') await native.setAccountEvidence({ type: 'chatgpt', id: crypto.randomUUID() });
+        if (outcome === 'unknown') await native.setAccountEvidence({ type: 'chatgpt' });
+        recheck = f.api('POST', '/api/engines/codex/recheck');
+        if (outcome === 'same') {
+          await availabilityEntered.promise;
+          const status = f.ok(await f.api('GET', '/api/engines')).find(engine => engine.id === 'codex');
+          assert.equal(status.intakeReady, true, 'healthy account and active diagnostics preserve intake');
+        } else {
+          assert.equal(f.ok(await recheck).intakeReady, true);
+        }
+        assert.equal(await turnCount(), 0);
+        await native.releaseThread();
+        if (outcome === 'same') {
+          await until(async () => await turnCount() === 1, 'one native turn after same-account recheck');
+          await native.sendTool('ponderosa_message', { text: 'Synthetic same-account result.' });
+        } else {
+          await until(async () => await turnCount() > 0 ||
+            (await f.detail(agent.id)).runs.some(run => run.status === 'failed'), 'native rejection or unintended start');
+          assert.equal(await turnCount(), 0, 'unverified continuity must stop the native request');
+        }
+        availabilityExit.resolve();
+        assert.equal(f.ok(await recheck).intakeReady, true);
+        assert.equal(f.providerProbes.length, 1);
+        const detail = outcome === 'same' ? await f.settled(agent.id) : await f.detail(agent.id);
+        assert.equal(await turnCount(), outcome === 'same' ? 1 : 0);
+        const claims = store.sqlite.prepare('SELECT count(*) AS n FROM scheduler_run_activations WHERE activation_id=?')
+          .get(accepted.deliveryId).n;
+        assert.equal(claims, 1);
+        assert.equal(detail.runs.filter(run => run.status === 'completed').length, outcome === 'same' ? 1 : 0);
+        if (outcome !== 'same') {
+          assert.equal(detail.runs.filter(run => run.status === 'failed').length, 1);
+          assert.equal(store.sqlite.prepare(`
+            SELECT count(*) n FROM scheduler_prompt_injections i JOIN scheduler_runs r ON r.id=i.run_id
+            WHERE r.agent_id=? AND i.submitted_at IS NOT NULL
+          `).get(agent.id).n, 0);
+        }
+        t.diagnostic(JSON.stringify({ outcome, claims, nativeStarts: await turnCount() }));
+      } finally {
+        availabilityExit.resolve();
+        await native.releaseThread();
+        await recheck;
+      }
+    }, {
+      storeFactory: dataDir => store = new AgentStore(dataDir),
+      nativeAdapterForEngine: async root => {
+        native = await inertCodex(root, { advertiseModels: true });
+        const adapter = native.adapter;
+        if (outcome === 'unbound') {
+          const open = adapter.openSession.bind(adapter);
+          adapter.openSession = options => open({ ...options, expectedBillingMode: 'subscription' });
+        }
+        return adapter;
+      },
+      codexAvailabilityProbe: async options => {
+        if (outcome === 'same') {
+          await holdInertDiagnostic(options, availabilityEntered.resolve, availabilityExit.promise);
+        }
+        return { available: true };
+      },
+    });
+  });
+}

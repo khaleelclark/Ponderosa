@@ -30,7 +30,7 @@ import { commandOutcome, mapFileChangeKind, providerErrorCodeFromDetail, codexEr
 import { JsonRpcOutputLimitError, JsonRpcProcess, type JsonRpcNotification } from "./json-rpc-process.js";
 import { renderSeedPrompt } from "./seed-history.js";
 import { normalizeCodexProviderDiscovery } from "./capabilities.js";
-import { codexRateLimitBuckets } from "./provider-usage.js";
+import { codexAccountIdentity, codexRateLimitBuckets } from "./provider-usage.js";
 
 /** Query the exact persisted goal before resuming and at native turn boundaries.
  * Unsupported is limited to explicit protocol/feature refusals; transport and
@@ -594,6 +594,7 @@ export class CodexAppServerSession implements RuntimeSession {
     private readonly onCapabilitiesChanged: (() => void) | undefined,
     private readonly cliVersion: string,
     private readonly expectedBillingMode?: "subscription" | "api",
+    private readonly openedAccount?: CodexAccountObservation,
   ) {
     this.backgroundTasks = new CodexBackgroundTasks(engineAgentId, (method, params) => rpc.request(method, params));
     this.processIdentity = rpc.processIdentity;
@@ -743,7 +744,14 @@ export class CodexAppServerSession implements RuntimeSession {
       }
       if (tools.size || disableConfiguredAppsMcp || disableGeneratedCua) sessionConfig = { ...restrictedConfig, mcp_servers: servers };
     }
-    if (opts.expectedBillingMode) await requireCodexBillingMode(rpc, opts.expectedBillingMode);
+    const accountBoundary = opts.codexAccountBoundary;
+    const openedAccount = opts.expectedBillingMode || accountBoundary
+      ? await observeCodexAccount(rpc, opts.expectedBillingMode) : undefined;
+    // A cold harness first observed after a Recheck cannot prove the account
+    // under which the older input was prepared.
+    if (accountBoundary && accountBoundary.current() !== accountBoundary.prepared)
+      throw new Error("Codex account continuity could not be verified; input retained");
+
     opts.assertRuntimeCurrent?.();
     const fork = opts.transcriptFork ? await forkCodexTranscript(rpc,opts.transcriptFork.sourceSessionId,opts.transcriptFork.throughId,() => {
       if (opts.signal.aborted) throw new Error("Fork lost Run authority");
@@ -804,6 +812,7 @@ export class CodexAppServerSession implements RuntimeSession {
       opts.onCapabilitiesChanged,
       cliVersion,
       opts.expectedBillingMode,
+      openedAccount,
     );
     return session;
   }
@@ -1133,11 +1142,22 @@ export class CodexAppServerSession implements RuntimeSession {
     this.onCapabilitiesChanged?.();
   }
 
-  private async validateBillingMode(): Promise<void> {
-    if (!this.expectedBillingMode) return;
+  private async validateBillingMode(boundary?: RuntimeTurnInput["codexAccountBoundary"]): Promise<() => void> {
+    if (!this.expectedBillingMode && !boundary) return () => {};
     const generation = this.accountGeneration;
-    await requireCodexBillingMode(this.rpc, this.expectedBillingMode);
-    if (generation !== this.accountGeneration) throw new Error("Native account changed during billing-mode admission; no new input was authorized");
+    const recheck = boundary?.current();
+    const current = await observeCodexAccount(this.rpc, this.expectedBillingMode);
+    const assertCurrent = () => {
+      if (generation !== this.accountGeneration || recheck !== boundary?.current())
+        throw new Error("Native account changed during admission; input retained");
+      const prior = this.openedAccount;
+      if ((prior?.mode && current.mode && prior.mode !== current.mode) ||
+          (prior?.fingerprint && prior.fingerprint !== current.fingerprint) ||
+          (boundary && recheck !== boundary.prepared && (!prior?.fingerprint || !prior.mode || !current.mode)))
+        throw new Error("Codex account continuity could not be verified; input retained");
+    };
+    assertCurrent();
+    return assertCurrent;
   }
 
   async startNativeGoal(input: RuntimeTurnInput): Promise<void> {
@@ -1192,7 +1212,7 @@ export class CodexAppServerSession implements RuntimeSession {
   async startTurn(input: RuntimeTurnInput): Promise<{ turnId: string }> {
     input.assertCurrent?.();
     if (this.nativeTaskHold) throw new Error("Native terminal work still owns the source Run");
-    await this.validateBillingMode();
+    let assertAccountCurrent = await this.validateBillingMode(input.codexAccountBoundary);
     input.assertCurrent?.();
     if (this.nativeTaskHold) throw new Error("Native terminal work still owns the source Run");
     this.nativeTaskReceiptSeen = false;
@@ -1203,6 +1223,8 @@ export class CodexAppServerSession implements RuntimeSession {
     if (input.nativeAction?.kind === "review") {
       if (input.inputFiles?.length) throw new Error("Native review does not accept typed attachments; submit them in a separate turn");
       if (this.activeTurnId) throw new Error("Native review requires an idle session");
+      assertAccountCurrent();
+      input.beforeSubmit?.();
       const turnId = await startCodexReview(this.rpc, this.engineAgentId, input.nativeAction);
       this.activeTurnId = this.lastCompletedTurnId === turnId ? undefined : turnId;
       this.streamAdmission = { turnId };
@@ -1217,10 +1239,12 @@ export class CodexAppServerSession implements RuntimeSession {
       const model = input.model || this.activeModel;
       if (!model) throw new Error("Native plan mode requires the selected provider model");
       await setCodexPlanMode(this.rpc, this.engineAgentId, input.nativeAction, model, input.effort);
+      assertAccountCurrent = await this.validateBillingMode(input.codexAccountBoundary);
       input.assertCurrent?.();
       content = codexTurnContent(input, prompt);
     }
     input.assertCurrent?.();
+    assertAccountCurrent();
     this.seedHistory.splice(0);
     const providerModelGeneration = this.providerModelGeneration;
     input.beforeSubmit?.();
@@ -1885,10 +1909,21 @@ export function mapCodexAppServerNotification(
 
 /** Observe the executing harness, not the host status cache. No account fields
  * or credentials cross the adapter boundary. This RPC is not a turn transaction. */
-async function requireCodexBillingMode(rpc: JsonRpcProcess, expected: "subscription" | "api"): Promise<void> {
-  const response = object(await rpc.request("account/read", { refreshToken: false }));
-  const account = object(response?.account);
+type CodexAccountObservation = { mode?: "subscription" | "api"; fingerprint?: string };
+
+async function observeCodexAccount(
+  rpc: JsonRpcProcess, expected?: "subscription" | "api",
+): Promise<CodexAccountObservation> {
+  const response = expected
+    ? await rpc.request("account/read", { refreshToken: false })
+    : await optionalRequest(rpc, "account/read", { refreshToken: false });
+  const account = object(object(response)?.account);
   const mode = account?.type === "apiKey" ? "api"
     : account?.type === "chatgpt" || account?.type === "chatgptAuthTokens" ? "subscription" : undefined;
-  if (mode !== expected) throw new Error("Executing Codex harness billing mode is unavailable or differs from the human selection; input retained");
+  if (expected && mode !== expected)
+    throw new Error("Executing Codex harness billing mode is unavailable or differs from the human selection; input retained");
+  let fingerprint: string | undefined;
+  try { fingerprint = codexAccountIdentity(response).fingerprint; }
+  catch { /* No verified identity is available for continuity across a Recheck. */ }
+  return { mode, fingerprint };
 }

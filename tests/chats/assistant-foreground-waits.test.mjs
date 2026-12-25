@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {AgentStore, CoordinationV3Store} from '@ponderosa/agents';
-import {fixtureTestOptions, until, withFixture} from '../shared/fixture.mjs';
+import {fixtureTestOptions, holdInertDiagnostic, until, withFixture} from '../shared/fixture.mjs';
 
 test('an ordinary Assistant send records scheduler capacity and drain in its delivery receipt', fixtureTestOptions, async t => {
   await withFixture(t, async f => {
@@ -36,7 +36,8 @@ test('an ordinary Assistant send records scheduler capacity and drain in its del
 });
 
 test('the scheduler reserves the final effective slot for Assistant conversation and workers still progress', fixtureTestOptions, async t => {
-  let store;
+  let store, diagnostic;
+  const diagnosticExit = Promise.withResolvers();
   await withFixture(t, async f => {
     const chat = await f.createChat('Independent worker sessions');
     const workers = await Promise.all([
@@ -58,9 +59,12 @@ test('the scheduler reserves the final effective slot for Assistant conversation
     await delay(550);
     assert.deepEqual(attached(second.id, workerInput.communicationEventId), [], 'the second worker cannot borrow idle conversational headroom');
     assert.equal(coordination.activeRunCount(), 1);
-    const detail = await f.detail(second.id);
-    const receipt = detail.messages.find(message => message.communicationEventId===workerInput.communicationEventId)
-      ?.deliveryReceipts?.find(row => row.targetAgentId===second.id);
+    const readWorkerReceipt = async () => {
+      const detail = await f.detail(second.id);
+      return detail.messages.find(message => message.communicationEventId===workerInput.communicationEventId)
+        ?.deliveryReceipts?.find(row => row.targetAgentId===second.id);
+    };
+    const receipt = await readWorkerReceipt();
     assert.equal(receipt?.queueWaitReason,'scheduler_capacity');
     assert.equal(receipt?.eligibility?.state,'held');
 
@@ -74,7 +78,13 @@ test('the scheduler reserves the final effective slot for Assistant conversation
       await release.promise;
     }}]);
     const agentRoute = '/api/branches/engine/agents/' + assistant.agentId;
+    let recheck;
     try {
+      if (process.platform === 'linux') {
+        recheck = f.api('POST', '/api/engines/codex/recheck');
+        await until(() => diagnostic, 'healthy Codex availability diagnostic');
+        assert.equal((await readWorkerReceipt()).queueWaitReason, 'scheduler_capacity');
+      }
       question = f.ok(await f.api('POST', agentRoute + '/messages', {
         text:'What is two plus two?', idempotencyKey:'assistant-reserved-question',
       }));
@@ -89,11 +99,16 @@ test('the scheduler reserves the final effective slot for Assistant conversation
       const [background] = attached(second.id, workerInput.communicationEventId);
       assert(background && background.claimed >= foreground.claimed);
       assert.equal(attached(assistant.agentId, question.communicationEventId).length, 1);
+      assert.equal(attached(second.id, workerInput.communicationEventId).length, 1);
+      const diagnosticStillOwned = diagnostic?.isAlive();
+      if (recheck) assert.equal(diagnosticStillOwned, true);
       t.diagnostic(JSON.stringify({capacity:2, foregroundClaimedAt:foreground.claimed,
-        backgroundClaimedAt:background.claimed, queuedWhileHeadroomWasIdleMs:550}));
+        backgroundClaimedAt:background.claimed, queuedWhileHeadroomWasIdleMs:550, diagnosticStillOwned}));
     } finally {
       release.resolve();
+      diagnosticExit.resolve();
     }
+    if (recheck) assert.equal(f.ok(await recheck).intakeReady, true);
     await f.settled(assistant.agentId, [], '/api/branches/engine');
     const replies = store.sqlite.prepare(`
       SELECT reply.state, reply.satisfied_communication_id AS id FROM required_reply_obligations reply
@@ -103,7 +118,12 @@ test('the scheduler reserves the final effective slot for Assistant conversation
     assert.equal(replies.length, 1);
     assert.equal(replies[0].state, 'satisfied');
     assert(replies[0].id);
-  }, {schedulerMaxConcurrentRuns:2, storeFactory: dir => store=new AgentStore(dir)});
+  }, {schedulerMaxConcurrentRuns:2, storeFactory: dir => store=new AgentStore(dir),
+    codexAvailabilityProbe: async options => {
+      await holdInertDiagnostic(options, handle => { diagnostic = handle; }, diagnosticExit.promise);
+      return { available: true };
+    },
+  });
 });
 
 test('at one slot an accepted question takes the first safe lease before a worker callback', fixtureTestOptions, async t => {

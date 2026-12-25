@@ -63,6 +63,7 @@ interface EngineControlPlaneContext {
   deletingProjectIds: ReadonlySet<string>;
   isClosed(): boolean;
   providerProcessAuthority: ProviderProcessAuthority;
+  activeCodexDiagnosticIds: ReadonlySet<string>;
 }
 
 export class ProviderAdapterBoundaryError extends Error {
@@ -148,7 +149,9 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
   };
   const diagnosticCleanupPending = (id: string): boolean =>
     ["authentication", "availability"].some((kind) =>
-      context.providerProcessAuthority.count({ purpose: `${id} ${kind} diagnostic` }) > 0);
+      context.providerProcessAuthority.count(
+        { purpose: `${id} ${kind} diagnostic` }, id === "codex" ? context.activeCodexDiagnosticIds : undefined,
+      ) > 0);
   type AdmissionBlocker = import("@ponderosa/core").QueuedAdmissionBlockerDto;
   const runtimeAdmissionBlocker = (
     id: string,
@@ -169,7 +172,7 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     if (auth.state === "unknown") return { kind: "authentication_unknown", providerId, component: "authentication", observedAt: auth.observedAt ?? now(),
       ...(auth.lastKnown ? { lastKnownAuthentication: auth.lastKnown } : {}),
       ...(auth.nextAttemptAt ? { nextAttemptAt: auth.nextAttemptAt } : {}),
-      ...(auth.reason === "cleanup_failed"
+      ...(auth.reason === "cleanup_failed" || (id === "codex" && cleanupPending)
         ? { reason: "diagnostic_cleanup", detail: "Provider diagnostic cleanup is pending.", operatorAction: "Wait for the owned process to exit." }
         : auth.reason === "probe_pending"
           ? { reason: "probe_pending", detail: "Provider sign-in check is pending.", operatorAction: "Wait for the shared check to settle." }

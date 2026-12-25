@@ -149,6 +149,7 @@ export interface ProviderRunExecutionInput {
   runtimeSessionContractHash: string;
   retainedVerifiedContext: boolean;
   assertOrdinaryResumeCurrent?: () => void;
+  codexAccountBoundary?: RuntimeTurnInput["codexAccountBoundary"];
   assertRetainedContextPolicy?:()=>void;
   memoryRefreshSession?:string;
   assertIndependentWorkflowRefresh?:(openedSessionId?:string)=>void;
@@ -273,6 +274,7 @@ export function startProviderRunExecution(
     runtimeSessionContractHash,
     retainedVerifiedContext,
     assertOrdinaryResumeCurrent,
+    codexAccountBoundary,
     assertRetainedContextPolicy,
     assertIndependentWorkflowRefresh,
     memoryRefreshSession,
@@ -635,6 +637,7 @@ export function startProviderRunExecution(
         assertSettingsTransitionPolicy?.();
         const rawSession = await providerRuntimeOperation("open provider session", () => engine.adapter.openSession!({
           agentId: agent.id,
+          codexAccountBoundary,
           ...(v3FencingToken !== undefined ? {providerRun:{runId,fence:v3FencingToken}} : {}),
           assertRuntimeCurrent: () => {
             if (controller.signal.aborted || isClosed() || deletingAgentIds.has(agent.id) ||
@@ -1075,8 +1078,17 @@ export function startProviderRunExecution(
         });
         publishMessageDeliveryChanged(agent.id);
       };
+      const guardedCodexTurn = codexAccountBoundary && persistentRuntime?.nativeCodexModelChange &&
+        input.nativeAction?.kind !== "goal-create" && input.nativeAction?.kind !== "goal-resume";
+      const scheduledInputUnsubmitted = () =>
+        Boolean(activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected);
       const startOrdinaryTurn = async (runtimeInput: RuntimeTurnInput): Promise<void> => {
-        if (moderatorChallengeScope && !runtimeInput.beforeSubmit) {
+        if (guardedCodexTurn) {
+          if (scheduledInputUnsubmitted() && !v3InjectionId)
+            throw new Error("Prepared Codex input is missing its exact scheduler submission");
+          runtimeInput = { ...runtimeInput, codexAccountBoundary };
+        }
+        if ((moderatorChallengeScope || guardedCodexTurn && scheduledInputUnsubmitted()) && !runtimeInput.beforeSubmit) {
           const beforeSubmit = () => submitInput(readProviderSessionIdentifier(persistentRuntime!.session));
           if (persistentRuntime!.nativeCodexModelChange || persistentRuntime!.nativeClaudeVerifiedInput)
             runtimeInput = {...runtimeInput,beforeSubmit};
@@ -1320,7 +1332,7 @@ export function startProviderRunExecution(
         if (assertOrdinaryResumeCurrent && !(persistentRuntime?.nativeCodexModelChange || persistentRuntime?.nativeClaudeVerifiedInput))
           throw new Error("Retained prompt admission requires a guarded provider submission transport.");
         checkOrdinaryResume();
-        if (!moderatorChallengeScope && !guardedRefresh && !assertOrdinaryResumeCurrent && activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected) {
+        if (!moderatorChallengeScope && !guardedRefresh && !assertOrdinaryResumeCurrent && !guardedCodexTurn && scheduledInputUnsubmitted()) {
           submitInput(sessionId ?? (persistentRuntime
             ? readProviderSessionIdentifier(persistentRuntime.session)
             : undefined));

@@ -22,6 +22,7 @@ type PublishAuthProbe = (authenticated: boolean, billingMode?: EngineAuthStatus[
  * spawning a new CLI process for every health poll.
  */
 export class EngineAuthStatusCache {
+  private codexRechecks = 0;
   private readonly entries = new Map<string, CachedStatus>();
   private readonly authentication = new Map<string, { authenticated: boolean; billingMode?: EngineAuthStatus["billingMode"] }>();
   constructor(
@@ -145,6 +146,21 @@ export class EngineAuthStatusCache {
     const current = this.entries.get(id);
     if (current) current.expiresAt = 0;
     return this.get(id, load);
+  }
+
+  codexAccountBoundary(): import("@ponderosa/core").CodexAccountBoundary {
+    return { prepared: this.codexRechecks, current: () => this.codexRechecks };
+  }
+
+  recheck(id: string, load: () => Promise<EngineAuthStatus>): Promise<EngineAuthStatus> {
+    if (id === "codex") this.codexRechecks++;
+    const current = this.entries.get(id);
+    // Collect a fresh result without expiring still-valid sign-in proof. The
+    // Recheck caller receives the probe result itself, not the fallback.
+    if (current?.value?.authenticated && !current.value.diagnosticFailure && current.expiresAt > Date.now()) {
+      return this.load(id, load, true);
+    }
+    return this.refresh(id, load);
   }
 
   confirmDiagnosticExit(id: string, observedAt: string): boolean {

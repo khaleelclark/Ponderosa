@@ -167,14 +167,22 @@ export class ProviderProcessAuthority {
     return removed;
   }
 
-  count(scope: { projectId?: string; agentId?: string; runId?: string; purpose?: string } = {}): number {
+  count(
+    scope: { projectId?: string; agentId?: string; runId?: string; purpose?: string } = {},
+    excludedIds?: ReadonlySet<string>,
+  ): number {
     const clauses: string[] = [];
     const params: string[] = [];
     if (scope.projectId) { clauses.push("project_id = ?"); params.push(scope.projectId); }
     if (scope.agentId) { clauses.push("agent_id = ?"); params.push(scope.agentId); }
     if (scope.runId) { clauses.push("run_id = ?"); params.push(scope.runId); }
     if (scope.purpose) { clauses.push("purpose = ?"); params.push(scope.purpose); }
-    const nativeCount = [...this.nativeHandles.values()].filter(({scope: owned}) =>
+    if (excludedIds?.size) {
+      clauses.push(`id NOT IN (${Array.from(excludedIds, () => "?").join(",")})`);
+      params.push(...excludedIds);
+    }
+    const nativeCount = [...this.nativeHandles.values()].filter(({id, scope: owned}) =>
+      !excludedIds?.has(id) &&
       Object.entries(scope).every(([key, value]) => owned[key as keyof ProviderProcessScope] === value)).length;
     return nativeCount + (this.sqlite.prepare(`SELECT COUNT(*) AS count FROM provider_process_authority${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""}`)
       .get(...params) as { count: number }).count;

@@ -160,7 +160,7 @@ export type AgentMessageRunContext =
   Pick<CommunicationDocumentAuthority, "agentCanReadRuntimeArtifact" | "authoritativeCommunicationDocument"> &
   Pick<OperationalNotifications,
     "createOperationalNotification" | "resolveOperationalNotification"> & {
-    engineAuthStatuses: Pick<import("../engine-auth-cache.js").EngineAuthStatusCache, "snapshot" | "captureAuthentication">;
+    engineAuthStatuses: Pick<import("../engine-auth-cache.js").EngineAuthStatusCache, "snapshot" | "captureAuthentication" | "codexAccountBoundary">;
     opts: CreateServerOptions;
     assistantTaskStore(): import("@ponderosa/agents").AssistantTaskStore | undefined;
     assistantAssignmentWait(engineId: string, agentId: string): "capacity" | "provider" | "access" | undefined;
@@ -1194,6 +1194,7 @@ export function registerAgentMessageRunRoute(
         runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
         retainedVerifiedContext,
         assertOrdinaryResumeCurrent: preparedOrdinaryResumeCheck,
+        codexAccountBoundary,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
         memoryRefreshSession,
@@ -1511,6 +1512,7 @@ export function registerAgentMessageRunRoute(
         runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
         retainedVerifiedContext,
         assertOrdinaryResumeCurrent,
+        codexAccountBoundary,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
         memoryRefreshSession,
