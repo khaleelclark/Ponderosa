@@ -1,3 +1,4 @@
+import { unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
 import { deliveryInjectionOrder, mappedSteeringRecoveryJoins, mappedSteeringRecoverySettledSql } from "./coordination-v3-steering-recovery-read.js";
 import { readSchedulerDeliveryEligibility } from "./coordination-v3-scheduler-lease-authority.js";
 import { settingsTransitionDeliveryHolds } from "./coordination-v3-settings-transition-hold.js";
@@ -623,6 +624,9 @@ export class CoordinationV3RuntimeCommunicationReadModel {
     })));
     const decisionRepairRuns = heldTaskDecisionRepairRuns(this.sqlite,projectId,[...new Set([...heldRollovers.values()].map(held=>held.candidate_run_id))]);
     const injections = latestInjections(selected.map(activation => activation.id));
+    const unresolvedSteering = new Set((this.sqlite.prepare(`
+      SELECT value id FROM json_each(?) selected WHERE ${unresolvedSteeringForActivationSql('selected.value')}
+    `).all(JSON.stringify(selected.map(activation => activation.id))) as Array<{id:string}>).map(row => row.id));
     const settingsHolds = settingsTransitionDeliveryHolds(this.sqlite,projectId,selected.map(activation=>activation.id));
     const failures = this.deliveryProviderFailures(projectId, selected.map(activation => activation.id));
     const recoveries = new Map(selected.map(activation => {
@@ -696,7 +700,9 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           else {
             state = recovery.state === "wait_for_run" ? "waiting_for_run" : "recovery_queued";
           }
-        } else if (activation.state === "failed") state = "failed";
+        } else if (unresolvedSteering.has(activation.id) &&
+          (activation.state === "pending" || activation.state === "retry_pending" || activation.state === "failed")) state = "unconfirmed";
+        else if (activation.state === "failed") state = "failed";
         else if (activation.state === "consumed") state = "processed";
         else if (injection?.state === "acknowledged") state = "delivered";
         else if (
@@ -768,7 +774,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           ...(
             ((settingsHold?.retryable === true) || (!settingsHold &&
               (state === "undelivered" || state === "run_unconfirmed" || state === "retry_exhausted" || state === "failed")))
-            && !decisionRepair && (!settingsHold || !heldRollover)
+            && !unresolvedSteering.has(activation.id) && !decisionRepair && (!settingsHold || !heldRollover)
             && (!heldRollover || canRetryHeldHumanRollover(heldRollover))
             && recipientCurrentlyAuthorized
             && this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(

@@ -1,3 +1,4 @@
+import { unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
 import { settingsTransitionDeliveryHolds, retrySettingsTransitionHold, unsettledSettingsTransitionPredecessor } from "./coordination-v3-settings-transition-hold.js";
 import {heldTaskDecisionRepairs,heldTaskDecisionRepairRuns} from './coordination-v3-task-decision-repair-hold.js';
 import type Database from "better-sqlite3";
@@ -277,13 +278,12 @@ export class CoordinationV3ActivationCommandAuthority {
       let retryMayDuplicate = false;
       let providerAcknowledged = false;
       let retryable = original.state === "failed";
+      if ((this.sqlite.prepare(`SELECT ${unresolvedSteeringForActivationSql("@activationId")} held`)
+        .get({activationId:original.id}) as {held:number}).held) return {
+        accepted:false,replayed:false,state:"not_retryable",rejectionReason:"not_terminal",
+      };
       if (original.state === "outcome_unknown") {
         retryMayDuplicate = true;
-        if (this.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections injection,
-          json_each(injection.activation_ids_json) member
-          WHERE member.value=? AND injection.kind='steer' AND injection.state='outcome_unknown' LIMIT 1`).get(original.id)) return {
-          accepted:false,replayed:false,state:"not_retryable",rejectionReason:"not_terminal",
-        };
         const recovery = this.sqlite.prepare(`
           SELECT recovery.state, recovery_activation.state AS activation_state,
             injection.state AS injection_state

@@ -1,3 +1,4 @@
+import { pendingPromptUnsubmittedSql, refusedSteeringAttemptSql, returnPendingSteering, unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
 import { heldHumanRollovers, heldHumanRolloverKey } from "./coordination-v3-rollover-held-task.js";
 import { heldTaskDecisionRepairs } from "./coordination-v3-task-decision-repair-hold.js";
 import { settledSteeringDeliveries } from "./coordination-v3-steering-recovery-read.js";
@@ -85,6 +86,7 @@ function runnableActivationSql(sqlite: Database.Database): string {
           AND NOT ${branchAdmissionHoldActivationSql(sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
+          AND NOT ${unresolvedSteeringForActivationSql('a.id')}
           AND ${canonicalRefreshLeaseSql('a')}
           ${installationFence}
           AND NOT ${generationExitHoldSql('a.agent_id',"CASE WHEN a.scope_key LIKE 'conversation:%' THEN substr(a.scope_key,14) END")}
@@ -183,7 +185,7 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
       CASE
         WHEN a.state='attached' THEN NULL
         WHEN ${settingsTransitionActivationHoldSql("a")} THEN 'settings_transition'
-        WHEN a.state='outcome_unknown' THEN 'recovery_required'
+        WHEN a.state='outcome_unknown' OR ${unresolvedSteeringForActivationSql('a.id')} THEN 'recovery_required'
         WHEN ${pausedActivationSql} THEN 'scope_paused'
         WHEN NOT (${noActiveRunSql}) THEN 'current_run'
         WHEN (1=1 ${runnableActivationSql(sqlite)}) THEN NULL
@@ -284,8 +286,8 @@ export class CoordinationV3SchedulerLeaseAuthority {
     return Boolean(this.sqlite.prepare(`SELECT 1 FROM scheduler_runs run WHERE run.id=?
       AND ((run.prompt_injection_state='not_injected' AND run.started_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM provider_inputs WHERE scheduler_run_id=run.id)
-      AND NOT EXISTS (SELECT 1 FROM scheduler_prompt_injections WHERE run_id=run.id
-        AND state NOT IN ('pending','cancelled'))) OR ${assistantMemoryRefreshUnsubmittedSql('run')})`).get(runId));
+      AND NOT EXISTS (SELECT 1 FROM scheduler_prompt_injections attempt WHERE attempt.run_id=run.id
+        AND NOT (attempt.kind='turn' AND ${pendingPromptUnsubmittedSql('attempt')} OR ${refusedSteeringAttemptSql('attempt')}))) OR ${assistantMemoryRefreshUnsubmittedSql('run')})`).get(runId));
   }
 
   recoverOrphanedRuns(
@@ -313,6 +315,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
       }
       for (const run of runs) {
         if(this.containPauseRecovery(run.id,"Recovery execution ownership expired or the server restarted")){outcomeUnknown+=1;continue;}
+        returnPendingSteering(this.sqlite,run.id,now);
         if (retryableRunIds.has(run.id)) {
           this.sqlite.prepare(`
             UPDATE scheduler_runs
@@ -602,6 +605,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
+          AND NOT ${unresolvedSteeringForActivationSql('a.id')}
           AND ${canonicalRefreshLeaseSql('a')}
           AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery WHERE recovery.agent_id=a.agent_id AND recovery.state='unsupported_fenced')
           AND NOT EXISTS(SELECT 1 FROM agent_run_pauses pause WHERE pause.agent_id=a.agent_id
@@ -875,7 +879,8 @@ export class CoordinationV3SchedulerLeaseAuthority {
     let retried = 0;
     let outcomeUnknown = 0;
     for (const run of runs) {
-        if(this.containPauseRecovery(run.id,"Recovery execution ownership expired or the server restarted")){outcomeUnknown+=1;continue;}
+      if(this.containPauseRecovery(run.id,"Recovery execution ownership expired or the server restarted")){outcomeUnknown+=1;continue;}
+      returnPendingSteering(this.sqlite,run.id,now);
       if (this.canRetryUninjectedRun(run.id)) {
         this.sqlite.prepare(`
           UPDATE scheduler_runs

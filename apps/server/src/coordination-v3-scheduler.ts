@@ -10,6 +10,7 @@ export interface CoordinationV3DispatchResult {
   retrySteering?: boolean;
   activeTurnRefusedSteering?: boolean;
   providerTurnEnded?: boolean;
+  steeringDeliveryEvidence?: "not_written" | "rejected";
   steeringWaitReason?: "provider_not_ready" | "provider_unsupported" | "preparation_retry";
   terminalOutcome?: Exclude<ActivationTerminalOutcome, "retry_exhausted">;
   outcomeUnknown?: boolean;
@@ -510,6 +511,7 @@ export class CoordinationV3Scheduler {
           providerTurnEnded: result.providerTurnEnded,
           preserveSteering: result.retrySteering === true,
           activeTurnRefusedSteering: result.activeTurnRefusedSteering,
+          deliveryEvidence: result.steeringDeliveryEvidence,
           waitReason: result.steeringWaitReason,
         });
       } catch (error) {

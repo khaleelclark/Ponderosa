@@ -495,17 +495,18 @@ export class ClaudeStreamSession implements RuntimeSession {
   }
 
   async steer(input: RuntimeTurnInput): Promise<RuntimeSteerResult> {
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
-    if (input.nativeAction) return { status: "not_steerable", reason: "Native actions require a supported scheduler-owned turn" };
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
+    if (input.nativeAction) return { status: "not_steerable", deliveryEvidence: "not_written", reason: "Native actions require a supported scheduler-owned turn" };
     if (this.liveControlActive || this.controls.uncertain) throw new Error("Claude native control is active or uncertain");
     if (input.model && input.model !== this.selectedModel) throw new Error("Change model at a turn boundary");
     if (input.effort && input.effort !== this.opts.effort) throw new Error("Claude effort change requires reopening the retained session");
-    if (this.closed || this.historyActive || this.fileHistory.uncertain || this.nativeCommand || !this.active) return { status: "not_active" };
+    if (this.closed || this.historyActive || this.fileHistory.uncertain || this.nativeCommand || !this.active) return { status: "not_active", deliveryEvidence: "not_written" };
     const turnId = input.clientMessageId ?? randomUUID();
     const frame = this.inputFrame(input.prompt, turnId, input.inputFiles);
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
     if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
-      return { status: "not_active", reason: "The acknowledged opening is no longer active" };
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "The acknowledged opening is no longer active" };
+    input.beforeSubmit?.();
     this.contextObservations.submit(turnId);
     this.finalAttestationSuppressed = true;
     await this.writeInputFrame(frame);

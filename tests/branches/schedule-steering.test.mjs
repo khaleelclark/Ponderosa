@@ -61,7 +61,7 @@ test('no fallback Run or retargeting after the exact workflow Request ends, incl
 
 test('known non-delivery is cancellable; submitted or unknown steering cannot be replayed or automatically recovered',t=>{
  const f=fixture(t);f.occurrence();f.queue();const first=f.steer();prepare(f,first);f.coordination.markPromptSubmitted({...first,now:f.now});
- f.coordination.deferSteering({...first,preserveSteering:true,waitReason:'provider_unsupported',now:f.now});
+ f.coordination.deferSteering({...first,preserveSteering:true,deliveryEvidence:'rejected',waitReason:'provider_unsupported',now:f.now});
  assert.equal(f.coordination.branchScheduleUpdateStatus('tick',f.now).state,'not_delivered');assert.equal(f.steer(),undefined,'Known rejection must not auto-steer the same event again');assert.equal(f.coordination.cancelUndeliveredBranchScheduleUpdate('tick',f.now),true);
  f.occurrence('next');const queued=f.queue('next'),second=f.steer();prepare(f,second);f.coordination.markPromptSubmitted({...second,now:f.now});
  f.coordination.markSteeringOutcomeUnknown({...second,now:f.now});assert.equal(f.coordination.branchScheduleUpdateStatus('next',f.now).state,'outcome_unknown');

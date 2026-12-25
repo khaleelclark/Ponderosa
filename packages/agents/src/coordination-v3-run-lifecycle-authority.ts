@@ -22,6 +22,7 @@ import {
   MAX_PROVIDER_RECOVERY_ATTEMPTS,
   providerRecoveryDelay,
 } from "@ponderosa/core";
+import { pendingPromptUnsubmittedSql, refusedSteeringAttemptSql, returnPendingSteering } from "./coordination-v3-prompt-evidence.js";
 import { providerRecoveryAttempts } from "./coordination-v3-provider-recovery.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { CoordinationIdempotencyConflictError } from "./coordination-v3-errors.js";
@@ -109,8 +110,13 @@ export class CoordinationV3RunLifecycleAuthority {
       const unstarted = preparedWorkerId === undefined && run.status === "leased" && run.started_at === null && !packet;
       if ((!unstarted && !prepared) || run.prompt_injection_state !== "not_injected" ||
           this.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections WHERE run_id = ?
-            AND (state <> 'pending' OR submitted_at IS NOT NULL OR acknowledged_at IS NOT NULL
-              OR provider_turn_id IS NOT NULL) LIMIT 1`).get(runId)) {
+            AND NOT (
+              kind='turn' AND ${pendingPromptUnsubmittedSql('scheduler_prompt_injections')}
+              OR ${refusedSteeringAttemptSql('scheduler_prompt_injections')}
+                AND NOT EXISTS (SELECT 1 FROM json_each(scheduler_prompt_injections.activation_ids_json) member
+                  JOIN scheduler_run_activations attached ON attached.run_id=scheduler_prompt_injections.run_id
+                    AND attached.activation_id=member.value)
+            ) LIMIT 1`).get(runId)) {
         throw new Error("only an exact uninjected scheduler claim can be deferred");
       }
       this.restoreUninjectedDecisionRoots(runId, now);
@@ -334,7 +340,7 @@ export class CoordinationV3RunLifecycleAuthority {
         SET state = 'submitted',
           submitted_at = COALESCE(submitted_at, ?), updated_at = ?
         WHERE id = ? AND run_id = ?
-          AND state IN ('pending', 'submitted') AND prompt_hash <> ''
+          AND (state='pending' OR kind='turn' AND state='submitted') AND prompt_hash <> ''
       `).run(
         now,
         now,
@@ -346,7 +352,10 @@ export class CoordinationV3RunLifecycleAuthority {
       }
       this.sqlite.prepare(`
         UPDATE scheduler_runs
-        SET prompt_injection_state = 'injecting',
+        SET prompt_injection_state = CASE WHEN EXISTS (SELECT 1 FROM scheduler_prompt_injections opening
+          WHERE opening.run_id=scheduler_runs.id AND opening.kind='turn' AND opening.sequence=0
+            AND opening.state='acknowledged' AND opening.acknowledged_at IS NOT NULL)
+          THEN 'injected' ELSE 'injecting' END,
           provider_session_id = COALESCE(?, provider_session_id),
           heartbeat_at = ?, updated_at = ?
         WHERE id = ? AND fencing_token = ?
@@ -394,12 +403,15 @@ export class CoordinationV3RunLifecycleAuthority {
           updated_at = ?
         WHERE id = ? AND run_id = ?
           AND state IN ('submitted', 'acknowledged')
+          AND (provider_turn_id IS NULL OR ? IS NULL OR provider_turn_id=?)
       `).run(
         input.providerTurnId ?? null,
         now,
         now,
         input.injectionId,
         input.runId,
+        input.providerTurnId ?? null,
+        input.providerTurnId ?? null,
       ).changes;
       if (changed !== 1) {
         throw new Error("prompt injection was not submitted");
@@ -446,6 +458,9 @@ export class CoordinationV3RunLifecycleAuthority {
     now = new Date().toISOString(),
   ): void {
     this.sqlite.transaction(() => {
+      const run = this.support.getFencedRun(runId, fence);
+      if (run.status !== 'running' && run.status !== 'leased') throw new Error("Run no longer owns completion");
+      returnPendingSteering(this.sqlite,runId,now);
       const unsettled = (this.sqlite.prepare(`
         SELECT COUNT(*) AS count FROM scheduler_prompt_injections
         WHERE run_id = ? AND state IN ('pending', 'submitted')
@@ -669,7 +684,10 @@ export class CoordinationV3RunLifecycleAuthority {
         ? publicProviderFailureSummary(input.error, failureCategory)
           ?? "Provider execution failed."
         : boundedInternalRunError(input.error);
-      const disposition = input.confirmedNotExecuted
+      returnPendingSteering(this.sqlite,input.runId,now);
+      const unresolvedSteering = Boolean(this.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections
+        WHERE run_id=? AND kind='steer' AND state IN ('submitted','outcome_unknown') LIMIT 1`).get(input.runId));
+      const disposition = unresolvedSteering ? "outcome_unknown" : input.confirmedNotExecuted
         ? "retry"
         : activationRetryDisposition({
           promptInjectionState:

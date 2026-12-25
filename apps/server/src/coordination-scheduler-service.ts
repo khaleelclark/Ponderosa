@@ -577,19 +577,12 @@ export function createCoordinationScheduler(
         requireCurrentRuntimeInputAccess({ files: inputFiles, runId: lease.runId, projectId: lease.projectId, agentId: lease.agentId, store, assets });
         coordinationV3.assertBranchGuidanceSubmission(lease.injectionId,lease.runId);
       };
-      try {
-        assertCurrent();
-        coordinationV3.markPromptSubmitted({
-          injectionId: lease.injectionId,
-          runId: lease.runId,
-          fencingToken: lease.fencingToken,
-          providerSessionId,
-        });
-      } catch {
-        // Nothing was sent. A changed workflow/approval/fence must remain a
-        // known non-delivery, rather than a fabricated uncertain provider RPC.
+      try { assertCurrent(); }
+      catch {
         return {accepted:false,retryable:true,retrySteering:true,error:"steering authority changed before submission",steeringWaitReason:"provider_not_ready"};
       }
+      let writeStarted = false;
+      let writeRefused = false;
       try {
         const result = await invokeProviderSteer(session, {
           assertCurrent,
@@ -598,41 +591,44 @@ export function createCoordinationScheduler(
           kind: "user_message",
           clientMessageId: lease.injectionId,
           expectedOpeningTurnId: lease.openingTurnId,
+          beforeSubmit: () => {
+            try {
+              assertCurrent();
+              coordinationV3.markSteeringSubmitted(lease, coordinationV3WorkerId);
+              writeStarted = true;
+            } catch (error) {
+              if (error instanceof SteeringAuthorityChangedError) writeRefused = true;
+              throw error;
+            }
+          },
         });
         if (result.status !== "accepted") {
-          // A retained provider session can still remember the previous Run's
-          // completion while this Run is starting its own turn.
-          const providerTurnEnded = result.status === "turn_ended" && Boolean(store.sqlite.prepare(
-            "SELECT 1 FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn' AND state='acknowledged'",
-          ).get(lease.runId));
+          const proved = result.deliveryEvidence === (writeStarted ? "rejected" : "not_written");
+          if (!proved) return { accepted: false, outcomeUnknown: true, error: "provider steering did not prove non-delivery" };
+          const providerTurnEnded = result.status === "turn_ended";
           return {
             accepted: false,
             retryable: true,
             retrySteering: !providerTurnEnded,
             providerTurnEnded,
             activeTurnRefusedSteering: result.status === "not_steerable",
+            steeringDeliveryEvidence: result.deliveryEvidence,
             error: result.status,
             steeringWaitReason: providerTurnEnded ? undefined
               : result.status === "unsupported" ? "provider_unsupported" : "provider_not_ready",
           };
         }
-        const expectedReceiptTurnId = run.runtimeEngineId === "claude" ? lease.injectionId : lease.openingTurnId;
-        if (!expectedReceiptTurnId || result.turnId !== expectedReceiptTurnId)
-          return { accepted: false, outcomeUnknown: true, error: "provider steering receipt does not match its claimed turn" };
-        // A fast terminal event can race the RPC response. The receipt still
-        // belongs to the original lease, never to a replacement Run.
-        if (!coordinationV3.ownsSteeringOpening(lease, coordinationV3WorkerId))
-          return { accepted: false, outcomeUnknown: true, error: "provider steering receipt lost the exact leased opening" };
-        coordinationV3.acknowledgePromptInjection({
-          injectionId: lease.injectionId,
-          runId: lease.runId,
-          fencingToken: lease.fencingToken,
-          providerTurnId: result.turnId,
-          providerSessionId,
+        if (!writeStarted || !result.turnId)
+          return { accepted: false, outcomeUnknown: true, error: "provider steering returned no exact submission receipt" };
+        coordinationV3.acknowledgeSteering(lease, coordinationV3WorkerId, {
+          turnId: result.turnId, kind: run.runtimeEngineId === "claude" ? "stream_input" : "opening_turn",
         });
         renewExecutionLease(lease.agentId, run);
         return { accepted: true };
       } catch (error) {
+        if (writeRefused && !writeStarted) return { accepted: false, retryable: true, retrySteering: true,
+          steeringDeliveryEvidence: "not_written", steeringWaitReason: "provider_not_ready",
+          error: "steering authority changed before submission" };
         return {
           accepted: false,
           outcomeUnknown: true,

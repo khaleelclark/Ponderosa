@@ -1325,11 +1325,30 @@ export class CoordinationV3Store {
     return this.steeringAuthority.ownsSteeringOpening(lease, workerId, now);
   }
 
+  markSteeringSubmitted(lease: SteeringLease, workerId: string, now = new Date().toISOString()): void {
+    this.sqlite.transaction(() => {
+      if (!this.ownsSteeringOpening(lease, workerId, now)) throw new Error("Steering lost the exact opening");
+      this.markPromptSubmitted({ ...lease, now });
+    }).immediate();
+  }
+
+  acknowledgeSteering(lease: SteeringLease, workerId: string, receipt: {
+    turnId: string; kind: "opening_turn" | "stream_input";
+  }, now = new Date().toISOString()): void {
+    this.sqlite.transaction(() => {
+      const expected = receipt.kind === "stream_input" ? lease.injectionId : lease.openingTurnId;
+      if (!expected || receipt.turnId !== expected) throw new Error("Steering receipt does not match its claimed turn");
+      if (!this.ownsSteeringOpening(lease, workerId, now)) throw new Error("Steering receipt lost the exact opening");
+      this.acknowledgePromptInjection({ ...lease, providerTurnId: receipt.turnId, now });
+    }).immediate();
+  }
+
   deferSteering(input: {
     injectionId: string; runId: string; fencingToken: number; retryDelayMs?: number;
     preserveSteering?: boolean; now?: string;
     activeTurnRefusedSteering?: boolean;
     providerTurnEnded?: boolean;
+    deliveryEvidence?: "not_written" | "rejected";
     waitReason?: "provider_not_ready" | "provider_unsupported" | "preparation_retry";
   }): void {
     this.steeringAuthority.deferSteering(input);

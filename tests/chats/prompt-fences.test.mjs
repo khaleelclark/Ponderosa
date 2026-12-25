@@ -133,6 +133,10 @@ test('opening and live-turn evidence filter steering before the candidate bound'
   assert.deepEqual(claim?.activationIds,[available]);
   assert.equal(f.store.ownsSteeringOpening(claim,'fixture'),true);
   assert.equal(f.store.ownsSteeringOpening(claim,'other-worker'),false);
+  f.store.preparePromptInjection({...claim,prompt:'Waiting correction'});
+  f.store.markSteeringSubmitted(claim,'fixture');
+  assert.throws(() => f.store.acknowledgeSteering(claim,'fixture',{turnId:'previous-turn',kind:'opening_turn'}),/claimed turn/);
+  assert.equal(f.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(claim.injectionId).state,'submitted');
   f.sqlite.prepare("UPDATE scheduler_runs SET side_effects_fenced_at=updated_at WHERE id=?").run(eligible.runId);
   assert.equal(f.store.ownsSteeringOpening(claim,'fixture'),false);
   assert.equal(f.sqlite.prepare("SELECT count(*) n FROM scheduler_prompt_injections WHERE kind='steer'").get().n,1);
@@ -471,4 +475,75 @@ for (const accepted of [false,true]) test(`verified settlement respects a canoni
     assert.equal(settle(root),false,'a saved response without provider acceptance cannot release the wait');
     assert.equal(store.requiredReplyObligationsForRun(owner).find(o=>o.sourceActivationId===held.sourceActivationId).state,'pending');
   }).immediate();
+});
+
+for (const write of [false, true]) test(
+  write ? 'restart holds a possible steering write without erasing opening acceptance'
+    : 'startup recovery returns only the exact steering input that never reached the write boundary',
+  t => {
+    const f = fixture(t);
+    const opening = f.injection();
+    const id = f.store.enqueueMessageActivation({projectId:f.projectId, agentId:f.agentId, scopeKey:f.scopeKey,
+      messageId:randomUUID(), kind:'human', dispatchPolicy:'steer_or_run', payload:{text:'Synthetic correction'}});
+    const claim = f.store.leaseNextSteering({workerId:'fixture'});
+    assert.deepEqual(claim?.activationIds,[id]);
+    f.store.preparePromptInjection({...claim,prompt:'Synthetic correction'});
+    if (write) f.store.markPromptSubmitted(claim);
+    assert.equal(f.sqlite.prepare('SELECT prompt_injection_state state FROM scheduler_runs WHERE id=?')
+      .get(claim.runId).state, 'injected');
+    const recover = () => f.store.recoverOrphanedRuns('successor');
+    assert.deepEqual(recover(),{retried:0,outcomeUnknown:1});
+    assert.deepEqual(recover(),{retried:0,outcomeUnknown:0});
+    const attempt = f.sqlite.prepare('SELECT state,submitted_at FROM scheduler_prompt_injections WHERE id=?').get(claim.injectionId);
+    assert.equal(attempt.state,write?'outcome_unknown':'cancelled');
+    assert.equal(Boolean(attempt.submitted_at),write);
+    assert.equal(f.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(opening).state,'acknowledged');
+    assert.deepEqual(f.sqlite.prepare('SELECT state,delivery_failures FROM agent_activations WHERE id=?').get(id),
+      {state:write?'outcome_unknown':'pending',delivery_failures:0});
+    assert.equal(Boolean(f.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_id=? AND source_kind='steering_not_written'")
+      .get(id,claim.injectionId)),!write);
+  },
+);
+
+test('a bare cancelled steer cannot unlock admission without its exact typed refusal receipt', t => {
+  const f = fixture(t);
+  f.injection();
+  const id = f.store.enqueueMessageActivation({projectId:f.projectId, agentId:f.agentId, scopeKey:f.scopeKey,
+    messageId:randomUUID(), kind:'human', dispatchPolicy:'steer_or_run', payload:{text:'Synthetic correction'}});
+  const claim = f.store.leaseNextSteering({workerId:'fixture'});
+  f.store.preparePromptInjection({...claim,prompt:'Synthetic correction'});
+  f.store.markPromptSubmitted(claim);
+  assert.throws(() => f.store.deferSteering({...claim,fencingToken:claim.fencingToken+1,deliveryEvidence:'rejected'}),/fenc|own/i);
+  f.store.deferSteering({...claim,deliveryEvidence:'rejected',preserveSteering:false});
+  assert.equal(f.sqlite.prepare("SELECT source_id FROM activation_sources WHERE activation_id=? AND source_kind='steering_definitively_refused'").get(id).source_id,
+    claim.injectionId);
+  f.store.completeRun(claim.runId,claim.fencingToken);
+  assert.equal(f.store.peekNextRunnable()?.activationId,id);
+  f.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='steering_definitively_refused'").run(id);
+  assert.equal(f.store.peekNextRunnable(),undefined);
+  assert.equal(f.store.activationDeliveryEligibility({projectId:f.projectId,activationIds:[id]})[0]?.eligibility.reason,'recovery_required');
+  assert.equal(f.sqlite.prepare('SELECT submitted_at IS NOT NULL written FROM scheduler_prompt_injections WHERE id=?').get(claim.injectionId).written,1);
+});
+
+test('exact continuation return permits a separate proved pre-write steer only', t => {
+  const f = fixture(t);
+  f.sqlite.prepare("UPDATE scheduler_runs SET prompt_injection_state='not_injected',context_disposition='continued_session' WHERE id=?")
+    .run(f.authorization.runId);
+  f.injection('turn','pending');
+  const stamp = new Date().toISOString();
+  f.sqlite.prepare(`INSERT INTO provider_inputs(execution_id,scheduler_run_id,agent_id,project_id,provider_prompt,prompt_hash,
+    source_manifest_json,created_at,updated_at) VALUES(?,?,?,?,'fixture','hash','{}',?,?)`)
+    .run(f.authorization.runId,f.authorization.runId,f.agentId,f.projectId,stamp,stamp);
+  const later = f.store.enqueueMessageActivation({projectId:f.projectId,agentId:f.agentId,scopeKey:f.scopeKey,
+    messageId:randomUUID(),kind:'human',dispatchPolicy:'steer_or_run',payload:{text:'Separate queued correction'}});
+  const steer = f.injection('steer','cancelled',1);
+  f.sqlite.prepare('UPDATE scheduler_prompt_injections SET activation_ids_json=?,terminal_at=? WHERE id=?')
+    .run(JSON.stringify([later]),stamp,steer);
+  const returnClaim = () => f.store.deferUnsubmittedContinuation(f.authorization.runId,f.authorization.fencingToken,'fixture');
+  assert.throws(returnClaim,/exact uninjected/);
+  f.sqlite.prepare("INSERT INTO activation_sources VALUES(?,'steering_not_written',?)").run(later,steer);
+  returnClaim();
+  assert.equal(f.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(f.authorization.runId).status,'cancelled');
+  assert.deepEqual(f.sqlite.prepare('SELECT state,delivery_failures FROM agent_activations WHERE id=?').get(later),
+    {state:'pending',delivery_failures:0});
 });

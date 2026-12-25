@@ -153,8 +153,10 @@ export async function fixture({ serverFactory = createServer, suppliedRoot, onPr
         steer: async input => {
           steers.push({ agentId: options.agentId, input });
           const turnId = activeTurnId;
+          input.beforeSubmit?.();
           const result = steeringResponse ? await steeringResponse({agentId:options.agentId,input}) : { status: 'accepted' };
-          return result.status === 'accepted' && result.turnId === undefined ? { ...result, turnId } : result;
+          if (result.status === 'accepted') return { ...result, turnId: result.turnId ?? turnId };
+          return { ...result, deliveryEvidence: result.deliveryEvidence ?? 'rejected' };
         },
         interrupt: async () => { events.push({ type: 'error', terminalStatus: 'interrupted', message: 'Controlled interruption' }); session.finish(); },
         elicit: request => options.handleElicitation(request),

@@ -1,8 +1,11 @@
+import { refusedSteeringAttemptSql, refusedSteeringMemberSql } from "./coordination-v3-prompt-evidence.js";
+
 function noSubmissionSql(run:string):string {
   return `(${run}.prompt_injection_state='not_injected'
     AND NOT EXISTS(SELECT 1 FROM scheduler_prompt_injections injection WHERE injection.run_id=${run}.id
-      AND (injection.state NOT IN ('pending','cancelled') OR injection.submitted_at IS NOT NULL
-        OR injection.acknowledged_at IS NOT NULL OR injection.provider_turn_id IS NOT NULL)))`;
+      AND NOT (injection.kind='turn' AND injection.state IN ('pending','cancelled')
+        AND injection.submitted_at IS NULL AND injection.acknowledged_at IS NULL AND injection.provider_turn_id IS NULL
+        OR ${refusedSteeringAttemptSql('injection')})))`;
 }
 
 function runUnsubmittedSql(run:string):string {
@@ -104,9 +107,7 @@ function steeringRefusalSql(activation: string, indexed: boolean): string {
         -- of the attempts were accepted. Every attempt must agree.
         WITH attempts AS (
           SELECT injection.run_id, CASE WHEN
-            injection.kind='steer' AND injection.state='cancelled'
-            AND injection.terminal_at IS NOT NULL AND injection.acknowledged_at IS NULL
-            AND injection.provider_turn_id IS NULL AND source.status='completed'
+            ${refusedSteeringMemberSql('injection', activation+'.id')} AND source.status='completed'
             AND source.terminal_at IS NOT NULL AND source.prompt_injection_state='injected'
             AND source.project_id=${activation}.project_id AND source.agent_id=${activation}.agent_id
             AND source.scope_key=${activation}.scope_key
@@ -133,17 +134,14 @@ function steeringRefusalSql(activation: string, indexed: boolean): string {
       AND EXISTS (
         SELECT 1 FROM ${members('refused')}
         JOIN scheduler_runs source ON source.id=refused.run_id
-        WHERE ${matched('refused')} AND refused.kind='steer' AND refused.state='cancelled'
-          AND refused.submitted_at IS NOT NULL AND refused.terminal_at IS NOT NULL
-          AND refused.acknowledged_at IS NULL AND refused.provider_turn_id IS NULL
+        WHERE ${matched('refused')} AND ${refusedSteeringMemberSql('refused', activation+'.id')}
           AND source.project_id=${activation}.project_id AND source.agent_id=${activation}.agent_id
           AND source.scope_key=${activation}.scope_key AND source.status='completed'
           AND source.terminal_at IS NOT NULL AND source.prompt_injection_state='injected'
           AND NOT EXISTS (
             SELECT 1 FROM ${members('prior')}
             WHERE ${matched('prior')} AND prior.id<>refused.id
-              AND (prior.state<>'cancelled' OR prior.submitted_at IS NOT NULL
-                OR prior.acknowledged_at IS NOT NULL OR prior.provider_turn_id IS NOT NULL)
+              AND NOT ${refusedSteeringMemberSql('prior', activation+'.id')}
           )
       )
       ELSE 0 END))`;

@@ -1287,28 +1287,29 @@ export class CodexAppServerSession implements RuntimeSession {
   }
 
   async steer(input: RuntimeTurnInput): Promise<RuntimeSteerResult> {
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
     let assertAccountCurrent: () => void;
     try {
       assertAccountCurrent = await this.validateBillingMode(input.codexAccountBoundary ?? this.openedAccountBoundary);
     } catch {
-      return { status: "not_active", reason: "Codex account continuity is unconfirmed" };
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "Codex account continuity is unconfirmed" };
     }
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
-    if (input.nativeAction) return { status: "not_steerable", reason: "Native actions require a new scheduler-owned turn" };
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
+    if (input.nativeAction) return { status: "not_steerable", deliveryEvidence: "not_written", reason: "Native actions require a new scheduler-owned turn" };
     const turnId = this.activeTurnId;
-    if (!turnId) return { status: this.lastCompletedTurnId ? "turn_ended" : "not_active" };
+    if (!turnId) return { status: this.lastCompletedTurnId ? "turn_ended" : "not_active", deliveryEvidence: "not_written" };
     if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
-      return { status: "not_active", reason: "The acknowledged opening is no longer active" };
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "The acknowledged opening is no longer active" };
     const content = codexTurnContent(input);
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
     if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
-      return { status: "not_active", reason: "The acknowledged opening is no longer active" };
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "The acknowledged opening is no longer active" };
     try {
       assertAccountCurrent();
     } catch {
-      return { status: "not_active", reason: "Codex account continuity is unconfirmed" };
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "Codex account continuity is unconfirmed" };
     }
+    input.beforeSubmit?.();
     try {
       const response = await this.rpc.request<SteerResponse>("turn/steer", {
         threadId: this.engineAgentId,
@@ -1322,11 +1323,11 @@ export class CodexAppServerSession implements RuntimeSession {
         ? (error as { rpcError?: { data?: unknown; message?: string } }).rpcError : undefined;
       const serialized = JSON.stringify(rpcError?.data ?? "");
       if (/activeTurnNotSteerable|not steerable/i.test(`${rpcError?.message ?? ""} ${serialized}`)) {
-        return { status: "not_steerable", reason: rpcError?.message };
+        return { status: "not_steerable", deliveryEvidence: "rejected", reason: rpcError?.message };
       }
       if (/no active turn|turn.*not found|expectedTurnId/i.test(`${rpcError?.message ?? ""} ${serialized}`)) {
         if (this.activeTurnId === turnId) this.activeTurnId = undefined;
-        return { status: "turn_ended", reason: rpcError?.message };
+        return { status: "turn_ended", deliveryEvidence: "rejected", reason: rpcError?.message };
       }
       throw error;
     }
