@@ -79,6 +79,27 @@ export function createOperationalNotifications(context: OperationalNotifications
     return undefined;
   };
 
+  const deferredFailureProjects = new Set<string>();
+  const deliveryProjectStatus = (projectId: string): "available" | "unavailable" | "deleted" => {
+    if (store.getProject(projectId)) {
+      deferredFailureProjects.delete(projectId);
+      return "available";
+    }
+    if (store.getProjectDeletionReceipt(projectId)) {
+      deferredFailureProjects.delete(projectId);
+      return "deleted";
+    }
+    if (!deferredFailureProjects.has(projectId)) {
+      context.logError({ projectId }, "Delivery notification deferred: Project projection unavailable");
+      deferredFailureProjects.add(projectId);
+    }
+    return "unavailable";
+  };
+  const retainedDeliveryProjectStatus = (notice: Partial<WorkspaceNotificationDto>) =>
+    notice.projectId && notice.dedupeKey?.startsWith("communication-delivery:")
+      ? deliveryProjectStatus(notice.projectId)
+      : "available";
+
   const managedAction = (notice: Partial<WorkspaceNotificationDto>): boolean => Boolean(
     notice.dedupeKey || notice.decision || notice.workContext ||
     (notice.category === "provider" && !notice.action && !notice.resolution),
@@ -129,13 +150,14 @@ export function createOperationalNotifications(context: OperationalNotifications
   };
 
   const isNotificationPushCurrent = (notice: WorkspaceNotificationDto): boolean =>
-    !notice.actionPushWithdrawn &&
+    retainedDeliveryProjectStatus(notice) === "available" && !notice.actionPushWithdrawn &&
     ((notice.kind !== "operational" && notice.kind !== "decision") || !managedAction(notice) || hasOperatorAction(notice)) &&
     (!notice.dedupeKey?.startsWith("coordination-attention:") ||
       !["deleting", "retired"].includes(coordinationNoticeSource(notice) ?? ""));
 
   const reconcileAction = (notice: WorkspaceNotificationDto): void => {
     if (notice.kind !== "operational" || !managedAction(notice) || (notice.status ?? "open") !== "open") return;
+    if (retainedDeliveryProjectStatus(notice) !== "available") return;
     const target = heldContextRequestId(notice);
     if (target && target !== notice.heldContextRequestId) {
       workspace.retargetHeldContextNotification(notice.id, target);
@@ -155,6 +177,8 @@ export function createOperationalNotifications(context: OperationalNotifications
     publishWorkspaceSince(cursor);
   };
   const reconcileNotificationPushEligibility = (notice: WorkspaceNotificationDto): NotificationPushEligibility => {
+    const project = retainedDeliveryProjectStatus(notice);
+    if (project !== "available") return project === "unavailable" ? "defer" : "suppress";
     if (notice.dedupeKey?.startsWith("coordination-attention:")) {
       const source = coordinationNoticeSource(notice);
       if (source === "deleting" || source === "retired") return "suppress";
@@ -282,12 +306,14 @@ export function createOperationalNotifications(context: OperationalNotifications
     const adoptionCursor=workspace.cursor();
     workspace.forEachNotification(notification=>{
       if(!notification.dedupeKey?.startsWith('communication-delivery:')||notification.workContext?.kind!=='activation')return;
+      if (retainedDeliveryProjectStatus(notification) !== "available") return;
       const root=rootActivation(notification.workContext.recordId);
       if(root!==notification.workContext.recordId)workspace.reconcileNotificationWork(notification.id,{...notification.workContext,recordId:root});
     },true);
     publishWorkspaceSince(adoptionCursor);
     for (const failure of communicationAttentionActivations()) {
       if (failure.supersededByRetry || !['human_message','urgent_message','ordinary_message'].includes(failure.kind) || !failure.communicationEventId || failure.communicationIntent==='collaboration') continue;
+      if (deliveryProjectStatus(failure.projectId) !== "available") continue;
       const root=rootActivation(failure.id),key=`communication-delivery:${root}`;
       const receipt=receiptFor(failure.projectId,failure.communicationEventId,failure.agentId);
       if(receipt&&['processed','recovered','cancelled'].includes(receipt.state))continue;
@@ -319,6 +345,7 @@ export function createOperationalNotifications(context: OperationalNotifications
     workspace.forEachNotification(notification=>{
       const key=notification.dedupeKey;
       if(!key?.startsWith('communication-delivery:')||notification.status==='resolved'||notification.recoveredAt||!notification.projectId)return;
+      if (retainedDeliveryProjectStatus(notification) !== "available") return;
       const activationId=notification.workContext?.recordId??/^communication-delivery:([^:]+)(?::|$)/u.exec(key)?.[1];
       if(!activationId)return;
       const activation=coordinationV3.activation(activationId,notification.projectId);
@@ -688,6 +715,7 @@ export function createOperationalNotifications(context: OperationalNotifications
         if (Date.now() >= nextRepairAt) {
           nextRepairAt = Date.now() + 5 * 60_000;
           repair();
+          if (deferredFailureProjects.size) reconcileCommunicationFailureNotifications();
         }
       } catch (err) {
         context.logError({ err }, "Workflow notification backstop failed");
