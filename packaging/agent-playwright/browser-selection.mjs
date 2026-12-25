@@ -119,8 +119,7 @@ export async function verifySystemChrome(runtime, expectedIdentity) {
 }
 
 export async function selectBrowser(runtime) {
-  const { chromium, systemPathIdentity } = JSON.parse(await readFile(join(runtime, 'package-manifest.json'),
-    join(runtime, 'node_modules/playwright-core/index.mjs'), 'utf8'));
+  const { chromium, systemPathIdentity } = JSON.parse(await readFile(join(runtime, 'package-manifest.json'), 'utf8'));
   if (chromium?.source === 'system') {
     if (!isDeepStrictEqual(chromium, systemChrome)) {
       throw new BrowserSelectionError('Agent Playwright system Chrome selection does not match the approved pin.');

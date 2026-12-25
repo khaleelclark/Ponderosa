@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import files from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { selectBrowser, systemChrome, verifyReadOnlyView } from '../../packaging/agent-playwright/browser-selection.mjs';
 
@@ -13,6 +15,25 @@ const launcher = install + '/agent-playwright/bin/ponderosa-playwright';
 const browserPaths = [systemChrome.path, '/opt/google/chrome', '/opt/google', '/opt', '/'];
 const readOnly = '42 1 252:0 / / ro,nosuid,nodev - ext4 disk rw';
 const identity = browserPaths.map((_, index) => ['1', String(index + 1)]);
+
+test('reads both browser selections from a real manifest file', async t => {
+  const prefix = await files.mkdtemp(join(tmpdir(), 'ponderosa-chrome-manifest-'));
+  t.after(() => files.rm(prefix, { force: true, recursive: true }));
+  const manifest = join(prefix, 'package-manifest.json');
+
+  // Each selection must reach its mode-specific check without launching anything.
+  await files.writeFile(manifest, JSON.stringify({
+    chromium: { ...systemChrome, version: '159.0.8154.58' },
+  }));
+  await assert.rejects(selectBrowser(prefix), /system Chrome selection does not match the approved pin/);
+
+  const bundled = await files.readFile(new URL('../../packaging/agent-playwright/package-manifest.json', import.meta.url));
+  await files.writeFile(manifest, bundled);
+  await assert.rejects(selectBrowser(prefix), {
+    code: 'ENOENT',
+    path: join(prefix, JSON.parse(bundled).chromium.path, 'chrome-headless-shell'),
+  });
+});
 
 function mockInstall(t, {
   writable, replaced, redirected, manifest = { chromium: systemChrome, systemPathIdentity: identity },
@@ -35,7 +56,9 @@ function mockInstall(t, {
     isSymbolicLink: () => path === launcher,
   }));
   t.mock.method(files, 'readlink', async () => redirected ?? '../lib/ponderosa-agent-playwright/run.sh');
-  t.mock.method(files, 'readFile', async path => {
+  t.mock.method(files, 'readFile', async (path, encoding, ...extra) => {
+    assert.equal(encoding, 'utf8');
+    assert.equal(extra.length, 0);
     switch (path) {
       case '/proc/self/uid_map': return namespace ? '1000 0 1\n' : '0 0 4294967295\n';
       case '/proc/sys/kernel/overflowuid': return '65534\n';
