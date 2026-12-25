@@ -256,7 +256,7 @@ export class AssistantTaskStore {
       const binding = task?.assignments?.find(item=>item.requestId === id);
       const correction = task?.corrections?.at(-1);
       if (!task || !active(task.state) || !binding ||
-          binding.instructionRevision !== (correction?.revision ?? task.instructionRevision ?? 1) ||
+          binding.instructionRevision !== this.workspaceInstructionRevision(task) ||
           !this.assignmentIsCurrent(owner,binding,true)) return false;
       if (predecessor ? binding.supersedesRequestId !== predecessor :
           binding.workspaceActionId !== id || (actionAssignmentType !== null &&
@@ -274,6 +274,11 @@ export class AssistantTaskStore {
     return task.assignments?.filter(item => item.role === "builder").at(-1);
   }
 
+  private workspaceInstructionRevision(task: AssistantTask): number {
+    // A correction can precede a primary binding, even on records with an older stored revision.
+    return task.corrections?.at(-1)?.revision ?? task.instructionRevision ?? 1;
+  }
+
   private requireWorkspaceAssignmentSlot(task: AssistantTask, role: AssistantTaskAssignment["role"], workerAgentId?: string): void {
     const builder = this.latestBuilder(task);
     if ((role === "builder" && (builder || this.coordination.getRequest("assistant-assignment:"+task.id))) ||
@@ -288,7 +293,7 @@ export class AssistantTaskStore {
     const task = this.get(owner,taskId);
     if (!task || !active(task.state) || this.access.canFollowTask?.(owner) === false) throw Error("Assistant task unavailable");
     const correction = task.corrections?.at(-1);
-    const instructionRevision = task.instructionRevision ?? correction?.revision ?? 1;
+    const instructionRevision = this.workspaceInstructionRevision(task);
     const instructionIdentity = createHash("sha256").update(stableJson([
       task.communicationEventId,task.outcome,task.acceptanceCriteria,task.constraints,instructionRevision,correction?.sourceId ?? null,
     ])).digest("hex");
@@ -324,7 +329,7 @@ export class AssistantTaskStore {
       const current = task.assignments?.find(item=>item.requestId === request.id);
       const binding: AssistantTaskAssignment = {requestId:request.id,workspaceActionId,role,
         destinationProjectId:request.projectId,destinationChatId:request.conversationId,workerAgentId:request.recipientAgentId,
-        instructionRevision:task.instructionRevision ?? task.corrections?.at(-1)?.revision ?? 1,
+        instructionRevision:this.workspaceInstructionRevision(task),
         ...(temporary ? {temporary:true} : {})};
       if (!this.assignmentIsCurrent(owner,binding,true) || (temporary && !this.createdForWorkspaceAction(owner,binding))) {
         throw Error("An authorized exact workspace work receipt is required");
@@ -341,7 +346,7 @@ export class AssistantTaskStore {
       }
       const details: Details = JSON.parse(this.row(owner,taskId)!.details);
       details.assignments = [...(details.assignments ?? []),binding];
-      if (role === "builder") details.instructionRevision = binding.instructionRevision;
+      if (role === "builder" || details.instructionRevision !== undefined) details.instructionRevision = binding.instructionRevision;
       if (role !== "support") delete details.resultVerification;
       this.db.prepare("UPDATE assistant_tasks SET details_json=?,revision=revision+1,updated_at=? WHERE id=?")
         .run(stableJson(details),now,taskId);
@@ -1037,9 +1042,9 @@ Exact worker result: ${result.text}`,
       if (details.feedbackEventIds.length >= 100) throw Error("Assistant task feedback limit reached");
       if (!details.feedbackEventIds.includes(source.eventId)) details.feedbackEventIds.push(source.eventId);
       details.corrections = [...(details.corrections ?? []), correction];
+      if (details.assignments?.length) details.instructionRevision = revision;
       if (workBinding) {
         details.assignments!.push(workBinding);
-        details.instructionRevision = revision;
         delete details.reviewConfirmation;
         delete details.resultEvidence;
       }

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
-import {AgentStore,CapabilityPolicyStore,CoordinationV3Store} from '@ponderosa/agents';
+import {AgentStore,AssistantTaskStore,CapabilityPolicyStore,CoordinationV3Store,WorkspaceStore} from '@ponderosa/agents';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {withFixture,until} from '../shared/fixture.mjs';
 import {inertCodex} from '../shared/inert-codex.mjs';
@@ -2443,4 +2443,95 @@ test(`initial Task workspace admission checks ${condition} for ${role}`,options,
    }
   }
  },{storeFactory:directory=>store=new AgentStore(directory),schedulerMaxConcurrentRuns:1,onProviderOpen:options=>onWorkerOpen?.(options)});
+});
+
+for(const olderRecord of [false,true])
+test(`a corrected support-only Workspace Task admits the exact current instruction (${olderRecord?'older record':'current record'})`,options,t=>{
+ let store;
+ return withFixture(t,async f=>{
+  const app=await assistant(f),chat=await f.createChat('Corrected Task destination');
+  const oldWorker=await f.createIdleAgent(chat,'Original support');
+  const newWorker=await f.createIdleAgent(chat,'Corrected assignment');
+  const role=olderRecord?'reviewer':'support';
+  const owner={agentId:app.agentId,projectId:app.projectId,conversationId:app.chatId};
+  const request=id=>new CoordinationV3Store(store.sqlite).getRequest(id);
+  const headers={'x-ponderosa-assistant':app.agentId};
+  let input,oldReceipt,newReceipt,binding,currentInstruction,storedAfterCorrection,storedAfterBinding,error,finished=false;
+  f.plans.set(app.agentId,[{output:false,run:async session=>{
+   try{
+    await until(()=>input,'canonical support Task origin');
+    const call=body=>f.tool(session,'ponderosa_assistant_task',body).then(f.ok);
+    const {task}=await call({operation:'create',assignment:{communicationEventId:input.communicationEventId,
+     outcome:'Check the worksheet',acceptanceCriteria:['Check all cells']}});
+    const load=()=>call({operation:'get',taskId:task.id}).then(result=>result.task);
+    const start=(worker,revision,role,text)=>f.tool(session,'ponderosa_workspace_start_work',{
+     chatId:chat.id,agentId:worker.id,text,idempotencyKey:randomUUID(),taskAssignment:{taskId:task.id,revision,role},
+    }).then(f.ok);
+    oldReceipt=await start(oldWorker,task.revision,'support','Original worksheet support');
+    const bound=await load();
+    assert.equal(bound.assignments.length,1);
+    assert.equal(bound.assignments[0].role,'support');
+
+    const workspace=new WorkspaceStore(f.dataDir);
+    let edited;
+    try{
+     // Foreground tools cannot rewrite criteria. Exercise the supported store edit with the real Task and binding.
+     const tasks=new AssistantTaskStore(store,new CoordinationV3Store(store.sqlite),workspace,{
+      isAssistant:candidate=>candidate.agentId===owner.agentId,
+     });
+     edited=tasks.update(owner,task.id,bound.revision,{acceptanceCriteria:['Check the first sheet only']});
+    }finally{workspace.close();}
+    assert.ok(edited.instructionRevision>oldReceipt.taskAssignment.instructionRevision);
+    let corrected=edited;
+    const corrections=['Include the updated totals from the first sheet'];
+    if(olderRecord)corrections.push('Use the closing total from the first sheet');
+    for(const text of corrections){
+     corrected=f.ok(await f.api('POST','/api/branches/assistant/tasks/'+task.id+'/feedback',{
+      text,idempotencyKey:randomUUID(),revision:corrected.revision,
+     },headers)).task;
+    }
+    const correction=corrected.corrections.at(-1);
+    assert.equal(correction.requestId,undefined,'the correction precedes any primary binding');
+    currentInstruction=correction.revision;
+    assert.ok(currentInstruction>edited.instructionRevision);
+    storedAfterCorrection=(await load()).instructionRevision;
+    if(olderRecord){
+     // Replay the pre-fix on-disk shape with an older stored instruction revision and a newer correction.
+     store.sqlite.prepare("UPDATE assistant_tasks SET details_json=json_set(details_json,'$.instructionRevision',?) WHERE id=?")
+      .run(edited.instructionRevision,task.id);
+    }
+    newReceipt=await start(newWorker,corrected.revision,role,'Corrected first-sheet assignment');
+    const latest=await load();
+    binding=latest.assignments.find(item=>item.requestId===newReceipt.requestId);
+    storedAfterBinding=latest.instructionRevision;
+    assert.ok(latest.watches.some(watch=>watch.target.id===newReceipt.requestId));
+    assert.equal(request(oldReceipt.requestId).state,'open');
+    assert.equal(f.turns.filter(turn=>turn.agentId===oldWorker.id||turn.agentId===newWorker.id).length,0);
+    await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Worksheet Task prepared.'}).then(f.ok);
+   }catch(e){error=e;}finally{finished=true;}
+  }}]);
+  input=f.ok(await f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+   text:'Check the worksheet with supporting work.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>finished,'Task correction and fresh Workspace dispatch');
+  if(error)throw error;
+  const settled=id=>store.sqlite.prepare(`SELECT run.status FROM activation_sources source
+   JOIN scheduler_run_activations attached ON attached.activation_id=source.activation_id
+   JOIN scheduler_runs run ON run.id=attached.run_id
+   WHERE source.source_kind='request' AND source.source_id=? AND run.terminal_at IS NOT NULL
+   ORDER BY run.rowid LIMIT 1`).get(id);
+  await until(()=>settled(oldReceipt.requestId)&&settled(newReceipt.requestId),'both exact Request attempts settle');
+  const oldTurns=f.turns.filter(turn=>turn.agentId===oldWorker.id).length;
+  const newTurns=f.turns.filter(turn=>turn.agentId===newWorker.id).length;
+  t.diagnostic(JSON.stringify({olderRecord,role,currentInstruction,storedAfterCorrection,storedAfterBinding,
+   receiptRevision:newReceipt.taskAssignment.instructionRevision,bindingRevision:binding.instructionRevision,oldTurns,newTurns,
+   oldAttempt:settled(oldReceipt.requestId).status,newAttempt:settled(newReceipt.requestId).status}));
+  assert.equal(oldTurns,0,'superseded support never reached the provider');
+  assert.equal(newTurns,1,'the new assignment reached the provider exactly once');
+  assert.equal(request(newReceipt.requestId).state,'completed');
+  assert.equal(newReceipt.taskAssignment.instructionRevision,currentInstruction);
+  assert.equal(binding.instructionRevision,currentInstruction);
+  assert.equal(storedAfterCorrection,currentInstruction);
+  assert.equal(storedAfterBinding,currentInstruction);
+ },{storeFactory:directory=>store=new AgentStore(directory),schedulerMaxConcurrentRuns:1});
 });
