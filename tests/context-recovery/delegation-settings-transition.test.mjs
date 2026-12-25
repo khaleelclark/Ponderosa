@@ -222,5 +222,5 @@ for (const mode of ['settled','open join','open decision','worker question','rac
    return createHash('sha256').update(result[0].text).digest('hex');
   });
   t.diagnostic(JSON.stringify({leadThread,replacementThread:replacement.params.threadId,turns:(await turns()).length,wakes:wakes().length,reportHashes}));
- },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+ },{schedulerMaxConcurrentRuns:5,storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
 });
