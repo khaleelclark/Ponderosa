@@ -1107,6 +1107,14 @@ export class WorkspaceStore {
 
   instanceId(): string { return this.instance; }
 
+  setPlaywrightBrowsing(chatId: string, allow: boolean): void {
+    const chats = new Set(this.preferences.playwrightBrowsingChats);
+    if (chats.has(chatId) === allow) return;
+    if (allow) chats.add(chatId);
+    else chats.delete(chatId);
+    this.updatePreferences({ playwrightBrowsingChats: [...chats] });
+  }
+
   getPreferences(): WorkspacePreferencesDto { return this.preferences; }
 
   /** Complete metadata from the canonical projection, independent of the bounded Recent UI cache. */

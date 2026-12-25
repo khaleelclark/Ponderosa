@@ -81,7 +81,7 @@ interface DynamicToolCallParams {
   arguments: unknown;
 }
 
-function normalizeElicitationRequest(params: unknown): RuntimeElicitationRequest {
+export function normalizeElicitationRequest(params: unknown): RuntimeElicitationRequest {
   const value = object(params);
   if (!value) throw new Error("invalid MCP elicitation request");
   const serverName = typeof value?.serverName === "string"
@@ -115,7 +115,16 @@ function normalizeElicitationRequest(params: unknown): RuntimeElicitationRequest
   if (mode === "form" || mode === "openai/form") {
     const requestedSchema = object(value.requestedSchema);
     if (!requestedSchema) throw new Error("MCP form elicitation is missing its schema");
-    return { mode, serverName, message, requestedSchema };
+    // Codex attaches the tool identity to its confirmation. Never infer it from MCP prose.
+    const meta = object(value._meta);
+    const tool = meta?.codex_approval_kind === "mcp_tool_call" ? meta.tool_name : undefined;
+    const params = object(meta?.tool_params);
+    const browsing = value.serverName === "playwright" && meta?.codex_sensitive_action !== true &&
+      meta?.codex_requires_user_input !== true && (
+        tool === "browser_navigate" || tool === "browser_navigate_back" ||
+        tool === "browser_snapshot" || tool === "browser_close" ||
+        (tool === "browser_type" && params && (params.submit === false || params.submit === undefined)));
+    return { mode, serverName, message, requestedSchema, ...(browsing ? { playwrightBrowsing: true } : {}) };
   }
   throw new Error("unsupported MCP elicitation mode");
 }

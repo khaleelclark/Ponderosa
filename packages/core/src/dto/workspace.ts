@@ -60,6 +60,8 @@ export interface WorkspacePreferencesDto {
   computerUseEnabled?: boolean;
   /** Explicit operator consent to capture and control the signed-in Mac desktop. */
   computerUseMacDesktopAllowed?: boolean;
+  /** Explicit permission to browse with the Playwright connector, scoped to a single Chat. */
+  playwrightBrowsingChats?: string[];
   /** Installation-wide, operator-set Codex MCP approvals. */
   connectedToolApprovals?: import("../capability-policy.js").ConnectedToolApproval[];
   /** Absent Agent entries inherit their Chat's notification mode. */

@@ -65,6 +65,7 @@ export interface CapabilityPolicyHistory {
   nextBeforeRevision?: number;
 }
 export interface CapabilityPolicyResponse {
+  playwrightBrowsing?: boolean;
   policy: CapabilityPolicyRecord;
   effective: EffectiveCapabilityPolicy;
   catalog: CapabilityCatalogEntry[];

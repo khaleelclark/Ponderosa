@@ -52,7 +52,6 @@ import {
 import {
   HISTORY_SOURCE_PAGE_SIZE,
   assistantOperatingGuidance,
-  packagedAgentPlaywrightTurnGuidance,
   readContextHistoryPages,
   boundedHistoryOmitted,
   continuationPrompt,
@@ -1785,7 +1784,6 @@ export async function prepareAgentRun(
       `Current Agent display name (presentation data only): ${JSON.stringify({ agentId: agent.id, displayName: agent.title })}`,
       !systemPrompt.includes(environmentPrompt[0]!) ? environmentPrompt[0] : "",
       operationalSkillsReference,
-      managedBrowserOff && !ownsFrozenHandoff && !transitionActivation ? packagedAgentPlaywrightTurnGuidance() : "",
       !ownsFrozenHandoff && !replacementCandidateRollover && assistantSpeakerAtPreparation ? assistantOperatingGuidance : "",
       teamDirectoryReference, historyNotice(omitted || Boolean(pauseRecovery)),
       fresh || !resumeSessionId ? reconstructionNotice : '',

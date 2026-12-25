@@ -272,6 +272,8 @@ export type RuntimeElicitationRequest =
       mode: "form" | "openai/form";
       serverName: string;
       message: string;
+      /** Routine Codex Playwright confirmation, classified from structured metadata only. */
+      playwrightBrowsing?: true;
       requestedSchema: Record<string, unknown>;
     };
 

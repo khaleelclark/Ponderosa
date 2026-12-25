@@ -1,3 +1,4 @@
+import { activeChatResourceOwner } from "../branch-resource-owner.js";
 import { ModeratorFollowups } from "../moderator-followup.js";
 import { assistantMemoryRetirements } from "../assistant-memory-retirement.js";
 import { newlyRestrictedRuntimeAccess } from "../provider-access-restrictions.js";
@@ -692,7 +693,13 @@ export function startProviderRunExecution(
             const connectionKind = connectionUrl && new URL(connectionUrl).protocol === "https:"
               ? "secure"
               : "local";
-            if (runtimeElicitations.allowsForRun(currentRun.runId, request)) {
+            const browsingChat = runtimeEngineId === "codex" && runtimeElicitations.canApproveBrowsing(request) &&
+              currentRun.conversationId === agent.conversationId &&
+              !capabilityRestrictions.restrictedConnectorNames.includes("playwright") &&
+              activeChatResourceOwner(store, "chat", agent.conversationId)?.executionId === null
+                ? agent.conversationId : undefined;
+            if (runtimeElicitations.allowsForRun(currentRun.runId, request) ||
+                (browsingChat && workspace.getPreferences().playwrightBrowsingChats?.includes(browsingChat))) {
               return { action: "accept", content: {} };
             }
             const rememberableConfirmation = runtimeElicitations.canRememberForRun(request);
@@ -737,6 +744,7 @@ export function startProviderRunExecution(
                   ? [
                       { id: "submit", label: "Allow once" },
                       { id: "allow_run", label: "Allow for this run" },
+                      ...(browsingChat ? [{ id: "allow_chat_browsing", label: "Always allow browsing in this Chat" }] : []),
                       { id: "decline", label: "Not Now" },
                     ]
                 : [

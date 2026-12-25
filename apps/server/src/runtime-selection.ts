@@ -116,7 +116,7 @@ function communicationV3Instructions(managedBrowserOff: boolean): string[] {
     "Create visible workers/reviewers/Agents only via ponderosa_create_managed_agent; disabled provider-native/internal subagents never satisfy Ponderosa Agent/team requests. Discover stable teammate IDs via ponderosa_team_directory({}).",
     ...(managedBrowserOff ? [
       "Expose a host-created file for the operator with ponderosa_import_file({path}).",
-      "For ordinary web work, when authorized execution and Playwright are available, run headless Chromium on demand in your own workspace with a fresh nonpersistent context. Close browser resources when finished, including on errors. If unsupported, use an already authorized worker when permitted or report the limitation once.",
+      "For ordinary web work, prefer a configured Playwright MCP server in an isolated headless session. Use a fresh profile, never attach to a personal browser, and close the session when finished. If unavailable, use an authorized worker when permitted or report the limitation once.",
     ] : [
       "Expose/attach a host-created file through ponderosa_import_file({path}) first; pass its returned artifact ID to ponderosa_browser_upload. Upload never accepts host paths.",
     ]),

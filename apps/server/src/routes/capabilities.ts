@@ -77,7 +77,10 @@ export function registerCapabilityRoutes(app:FastifyInstance,context:Context):vo
    const connector=parseConnectorCapabilityId(id);
    if(connector)entries.push({...connectorCapability(connector.engineId,connector.connectorName),available:false,unavailableReason:'This service is not in the connected tools list.',includedTools:[]});
   }
-  return {policy,effective,catalog:entries};
+  const chat = scope.kind === 'chat' && activeChatResourceOwner(store,'chat',scope.id)?.executionId === null;
+  return {policy,effective,catalog:entries,...(chat ? {
+   playwrightBrowsing:context.workspace.getPreferences().playwrightBrowsingChats?.includes(scope.id) ?? false
+  } : {})};
  };
  const connectedTools=async(scope:Scope,refresh:boolean):Promise<ConnectedToolsResponse>=>{
   const {selections,partial}=selectionsFor(scope);
@@ -147,6 +150,17 @@ export function registerCapabilityRoutes(app:FastifyInstance,context:Context):vo
   app.get(path,async(request,reply)=>{
    try{return response(scopeFor(request,kind,branchRoute))}
    catch(error){if(error instanceof CapabilityOwnerError)return reply.code(404).send({error:error.message});throw error}
+  });
+  if(kind==='chat')app.put(path+'/playwright-browsing',async(request,reply)=>{
+   try{
+    const {id}=scopeFor(request,kind,branchRoute);
+    const allow=(request.body as {allow?:unknown})?.allow;
+    if(typeof allow!=='boolean')return reply.code(400).send({error:'Choose whether to allow browsing in this Chat.'});
+    const cursor=context.workspace.cursor();
+    context.workspace.setPlaywrightBrowsing(id,allow);
+    context.publishWorkspaceSince(cursor);
+    return {playwrightBrowsing:allow};
+   }catch(error){if(error instanceof CapabilityOwnerError)return reply.code(404).send({error:error.message});throw error}
   });
   app.get(`${path}/connected-tools`,async(request,reply)=>{
    request.raw.socket.setTimeout?.(app.server.requestTimeout||120_000);

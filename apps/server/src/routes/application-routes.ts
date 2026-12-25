@@ -960,11 +960,17 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
         return reply.code(400).send({ error: "Confirm the connection, choose Not Now, or send another response to the Agent" });
       }
       if (current.runtimeAction.mode !== "url" &&
-          optionId !== "submit" && optionId !== "allow_run" && optionId !== "decline") {
+          optionId !== "submit" && optionId !== "allow_run" && optionId !== "allow_chat_browsing" && optionId !== "decline") {
         return reply.code(400).send({ error: "Submit the requested information, choose Not Now, or send another response to the Agent" });
       }
       if (optionId === "submit" && request.body?.content === undefined) {
         return reply.code(400).send({ error: "The requested form is incomplete" });
+      }
+      if (optionId === "allow_chat_browsing" && (!current.conversationId || text ||
+          !current.options.some(option => option.id === optionId) ||
+          current.conversationId !== store.getAgent(current.agentId)?.conversationId ||
+          !runtimeElicitations.canApproveBrowsing(liveRuntimeAction))) {
+        return reply.code(400).send({ error: "Browsing approval requires a live Playwright confirmation for this Chat." });
       }
       if (optionId === "allow_run" && !runtimeElicitations.canRememberForRun(liveRuntimeAction)) {
         return reply.code(400).send({ error: "Only confirmation requests can be allowed for the rest of this run" });
@@ -1012,6 +1018,9 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
     }
   }
   const complete = async (attachments: AssetDto[]) => {
+    if (optionId === "allow_chat_browsing" && (!current.runtimeAction || !runtimeElicitations.action(current.id))) {
+      return reply.code(410).send({ error: "This browser request expired." });
+    }
     const latest = workspace.getDecision(current.id);
     if (!latest) throw new AssetError(404, "Decision no longer exists");
     if (latest.status !== "pending") { ensureDecisionResponseActivation(latest); notifyScheduler(); return latest; }
@@ -1046,6 +1055,11 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
         runtimeElicitations.respond(current.id, { action: "decline" });
         ensureDecisionResponseActivation(decision);
         notifyScheduler();
+      } else if (optionId === "allow_chat_browsing") {
+        const approvalCursor = workspace.cursor();
+        workspace.setPlaywrightBrowsing(current.conversationId!, true);
+        publishWorkspaceSince(approvalCursor);
+        runtimeElicitations.respond(current.id, { action: "accept", content: {} });
       } else if (optionId === "allow_run") {
         runtimeElicitations.rememberForRun(current.runId, liveRuntimeAction!);
         runtimeElicitations.respond(current.id, { action: "accept", content: {} });

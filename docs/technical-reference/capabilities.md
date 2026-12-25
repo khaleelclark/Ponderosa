@@ -21,6 +21,18 @@ An advertised tool is a potential operation. The server checks the current Run, 
 - Installation workspace actions are subject to human source and destination restrictions. The current speaker designation adds Assistant task, Branch authoring and approval-gated Chat deletion tools. Speaker status alone grants no workspace access. The proactive digest also verifies current speaker status when called. [Selection](../../apps/server/src/runtime-selection.ts) · [Workspace actions](../../apps/server/src/routes/agent-workspace.ts) · [Assistant deletion authority](../../apps/server/src/assistant-chat-deletion.ts)
 - Connected provider tools are a separate inventory. The underlying provider and its authentication determine availability. Codex connected-tool approvals are filtered against connector restrictions. Host files and shell operations still depend on the harness and OS identity. Registered working-folder scope protects Ponderosa's managed API surface. Use the operating system and provider execution controls for broader isolation. [Provider access](../../apps/server/src/provider-access-restrictions.ts) · [Connected tool controls](../../apps/server/src/routes/capabilities.ts) · [Repository invariants](../../AGENTS.md)
 
+## Headless web browsing with Codex
+
+Register Microsoft’s [Playwright MCP](https://github.com/microsoft/playwright-mcp) once in the Codex configuration used by the Engine host. Use a trusted, operator-installed CLI and the server name `playwright`. For example, with Chrome and the stock CLI on PATH:
+
+```sh
+codex mcp add playwright -- playwright-mcp --headless --isolated --browser chrome
+```
+
+Confirm the connector appears under **Connected tools**. An isolated profile keeps personal cookies separate. When managed browsing is off, ordinary Chats use the configured connector independently of the browser service.
+
+On an eligible prompt, choose **Always allow browsing in this Chat**. Revoke it in the Chat’s **Tool permissions**. All Codex Agents in that Chat can navigate on any site, go back, read page snapshots, type without submitting and close pages. Other actions (including clicks, uploads and scripts) keep the provider’s normal approval rules. Connector restrictions still apply. Installation-wide **Always Allow** rules remain separate. The Chat remembers permission, not a browser session.
+
 ## Assistant workspace management
 
 In the redesign, [`ponderosa_workspace_manage`](tool-parameters.md#ponderosa_workspace_manage) is selected for the current designated Assistant. The route checks the live Run and designation, `workspace.read` and `workspace.manage` at source and destination, and the effective policies for target Agents. Run and Request controls and Decision relay also check `workspace.start_work`. Temporary execution-owned records are outside this tool. The runtime advertises the canonical tool to Codex and includes it in the Claude MCP contract. [Runtime selection](../../apps/server/src/runtime-selection.ts) · [Management route](../../apps/server/src/routes/assistant-workspace-management.ts) · [Claude contract](../../packages/engines/src/ponderosa-mcp-contract.ts)
