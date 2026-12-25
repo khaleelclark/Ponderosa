@@ -4,14 +4,15 @@ import {randomUUID} from 'node:crypto';
 import test from 'node:test';
 import {AgentStore,CoordinationV3Store,WorkspaceStore} from '@ponderosa/agents';
 import {EngineAvailabilityStore} from '../../apps/server/dist/engine-availability-store.js';
+import {ResourceAdmission} from '../../apps/server/dist/resource-admission.js';
 import {ModeratorFollowups} from '../../apps/server/dist/moderator-followup.js';
 import {withFixture,until} from '../shared/fixture.mjs';
 
-for(const mode of ['off','silence','held','stopped','team','private','multi','repeat','new-challenge','decision','provider','resolved','peer-spoof','corrected','revoked','uncertain','arguments'])
+for(const mode of ['off','silence','held','stopped','team','private','multi','repeat','new-challenge','decision','provider','cross-engine','resolved','partial','peer-spoof','corrected','revoked','uncertain','arguments'])
 test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000:45_000},t=>{
- let store, quietAgents, availability;
+ let store, quietAgents, availability, lateDenial;
  const providerWakes=[];
- if (mode==='provider') {
+ if (mode==='provider'||mode==='cross-engine') {
   const denial=EngineAvailabilityStore.prototype.denial;
   t.mock.method(EngineAvailabilityStore.prototype,'denial',function(id) {
    availability=this;
@@ -23,10 +24,40 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
    return reconcile.call(this,scope,...args);
   });
  }
+ if(mode==='cross-engine'){
+  const observe=ResourceAdmission.prototype.observe;
+  t.mock.method(ResourceAdmission.prototype,'observe',async function(...args){
+   const status=await observe.apply(this,args);
+   if(!lateDenial && store && new Error().stack.includes('agent-message-run.js') &&
+      store.sqlite.prepare(`SELECT 1 FROM moderator_followups f JOIN agent_activations a ON a.id=f.reminder_activation_id
+       WHERE f.state='reminded' AND a.state='attached'`).get()){
+    const packet=store.sqlite.prepare(`SELECT f.moderator_id,a.scope_key,a.payload_json FROM moderator_followups f
+      JOIN agent_activations a ON a.id=f.reminder_activation_id WHERE a.state='attached'`).get();
+    t.diagnostic(JSON.stringify({marker:JSON.parse(packet.payload_json).moderatorFollowupId,keys:Object.keys(JSON.parse(packet.payload_json)),
+     moderatorEngine:store.getAgent(packet.moderator_id)?.activeEngine,scope:packet.scope_key}));
+    lateDenial=availability.record({engineId:'claude',available:false,source:'operator_probe',
+     failureCategory:'unavailable',detail:'Controlled moderator-provider refusal after respondent lease'});
+   }
+   return status;
+  });
+  const defer=ModeratorFollowups.prototype.deferProviderBlockedRun;
+  if(defer)t.mock.method(ModeratorFollowups.prototype,'deferProviderBlockedRun',function(runId,fence,blocked){
+   t.diagnostic('Final provider gate reached');
+   return defer.call(this,runId,fence,plan=>{
+    const denied=blocked(plan);
+    t.diagnostic(JSON.stringify({moderatorEngine:store.getAgent(plan.moderator_id)?.activeEngine,
+     respondentEngine:store.getAgent(plan.respondent_id)?.activeEngine,
+     providerRefusal:availability.denial('claude')?.failureCategory,blocked:denied}));
+    return denied;
+   });
+  });
+ }
  const noop={output:false,run:async()=>{}};
  return withFixture(t,async f=>{
   const chat=await f.createChat('Disposable debate');
-  const moderator=await f.createIdleAgent(chat,'Moderator');
+  const moderator=mode==='cross-engine' ? f.ok(await f.api('POST',`/api/projects/${chat.projectId}/agents`,{
+   title:'Moderator',engine:'claude',conversationId:chat.id,idempotencyKey:randomUUID(),
+  })) : await f.createIdleAgent(chat,'Moderator');
   const author=await f.createIdleAgent(chat,'Advocate A');
   const respondent=await f.createIdleAgent(chat,'Advocate B');
   const other=await f.createIdleAgent(chat,'Advocate C');
@@ -54,7 +85,7 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
   const published=[];
   if(mode==='peer-spoof')f.plans.set(moderator.id,[noop]);
   f.plans.set(author.id,[{output:false,run:async session=>{
-   const messages=mode==='new-challenge'?['Can you defend the last row?','Can you explain the first subtotal?']:mode==='arguments'?
+   const messages=['new-challenge','partial'].includes(mode)?['Can you defend the last row?','Can you explain the first subtotal?']:mode==='arguments'?
     ['Can the estimate account for the last row?','The first subtotal is exact.','The heading matches the sample.','The units match.']:
     ['Can the estimate account for the last row?'];
    for(const text of messages)published.push(f.ok(await f.tool(session,'ponderosa_message',{intent:'collaboration',
@@ -66,9 +97,24 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
    }));
    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Challenge posted.'}));
   }}]);
-  const afterReminder=mode==='resolved'?{output:false,run:async session=>{
+  const afterReminder=['resolved','partial'].includes(mode)?{output:false,run:async session=>{
    f.plans.set(moderator.id,[{output:false,run:async moderatorSession=>{
     await until(()=>responseId,'saved response evidence');
+    if(mode==='partial'){
+     const base=`Resolve follow-up ${accepted.communicationEventId} for assignment ${eventId} with response ${responseId}`;
+     let steeringInjectionId;
+     const publish=async text=>{
+      const args={intent:'direct_to_user',text,...(steeringInjectionId?{steeringInjectionId}:{})};
+      const result=await f.tool(moderatorSession,'ponderosa_message',args);
+      if(!result.body.requiredSteeringInjectionId)return result;
+      steeringInjectionId=result.body.requiredSteeringInjectionId;
+      return f.tool(moderatorSession,'ponderosa_message',{...args,steeringInjectionId});
+     };
+     assert.match((await publish(`${base}.`)).body.error,/Select the exact challenge IDs/);
+     assert.match((await publish(`${base} for challenge unknown.`)).body.error,/do not belong/);
+     f.ok(await publish(`${base} for challenge ${published[0]}.`));
+     return;
+    }
     const unrelated=await f.tool(moderatorSession,'ponderosa_message',{intent:'direct_to_user',
      text:`Resolve follow-up ${accepted.communicationEventId} for assignment ${eventId} with response ${unrelatedResponseId}.`});
     assert.equal(unrelated.status,409,'an unrelated FYI cannot settle a challenge');
@@ -76,17 +122,17 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
      text:`Resolve follow-up ${accepted.communicationEventId} for assignment ${eventId} with response ${responseId}.`}));
    }}]);
    responseId=f.ok(await f.tool(session,'ponderosa_message',{intent:'collaboration',
-    recipientAgentIds:[moderator.id],text:'The last row is excluded because it duplicates the subtotal.'})).eventId;
+    recipientAgentIds:[moderator.id],messagePurpose:'fyi',text:'The last row is excluded because it duplicates the subtotal. The first subtotal is still unanswered.'})).eventId;
   }}:mode==='uncertain'?{output:false,hold:true}:noop;
   const holdsTarget=['held','stopped','corrected'].includes(mode);
-  f.plans.set(respondent.id,[holdsTarget?{output:false,hold:true}:noop,afterReminder]);
+  f.plans.set(respondent.id,mode==='partial'?[noop]:[holdsTarget?{output:false,hold:true}:noop,afterReminder]);
   f.plans.set(other.id,[mode==='revoked'?{output:false,hold:true}:noop]);
   await f.send(author.id,'Send the last-row challenge to both advocates.');
   await until(()=>challengeId,'canonical peer challenge');
   await until(()=>turns(respondent.id)>0&&turns(other.id)>0,'both peer inputs submitted');
   if(mode!=='revoked')await f.settled(other.id);
   if(mode==='peer-spoof')await f.settled(moderator.id);
-  if(mode==='arguments'||mode==='new-challenge'){
+  if(['arguments','new-challenge','partial'].includes(mode)){
    const expected=mode==='arguments'?4:2;
    assert.equal(published.length,expected);
    await until(()=>published.flatMap(id=>coordination().deliveryReceiptsForCommunication(chat.projectId,id))
@@ -105,9 +151,11 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
    await f.settled(moderator.id);
    f.plans.set(respondent.id,[afterReminder]);
   }
+  if(mode==='partial')f.plans.set(respondent.id,[afterReminder]);
   const beforeRespondent=turns(respondent.id),beforeOther=turns(other.id);
   const instructions=()=>store.sqlite.prepare("SELECT * FROM moderator_followups").all();
   const control=mode==='off'||mode==='peer-spoof'?`Stop follow-up for assignment ${eventId}.`:
+   mode==='partial' ? `Follow up once on challenges ${published.join(", ")} with ${respondent.id} for assignment ${eventId}.` :
    `Follow up once on challenge ${challengeId} with ${respondent.id} for assignment ${eventId}.`;
   const previous=(await f.detail(moderator.id)).runs.map(run=>run.id);
   if(mode==='decision')f.plans.set(moderator.id,[{output:false,run:async session=>{
@@ -163,6 +211,28 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
    assert.ok(providerWakes.slice(heldWakes).some(wake=>wake.scope?.engineId==='codex'&&wake.at>=providerRetryAt));
    assert.ok(providerWakes.slice(heldWakes).every(wake=>wake.scope?.engineId||wake.scope?.agentId));
   }
+  if(mode==='cross-engine'){
+   await until(()=>lateDenial,'moderator engine refused after the respondent lease');
+   await until(()=>turns(respondent.id)>beforeRespondent || store.sqlite.prepare(`SELECT 1 FROM moderator_followups f JOIN agent_activations a ON a.id=f.reminder_activation_id
+     WHERE a.state IN ('pending','retry_pending') AND a.available_at > ?`).get(new Date(Date.now()+600_000).toISOString()),
+    'exact reminder held or submitted');
+   t.diagnostic(JSON.stringify({respondentTurnsBefore:beforeRespondent,respondentTurnsAfter:turns(respondent.id)}));
+   assert.equal(turns(respondent.id),beforeRespondent);
+   const originalReminders=followups();
+   assert.equal(originalReminders.length,1);
+   const receipt=store.sqlite.prepare(`SELECT a.delivery_failures,run.status,run.prompt_injection_state,
+     EXISTS(SELECT 1 FROM provider_inputs WHERE scheduler_run_id=run.id) AS has_packet
+     FROM moderator_followups f JOIN agent_activations a ON a.id=f.reminder_activation_id
+     JOIN scheduler_run_activations attached ON attached.activation_id=a.id
+     JOIN scheduler_runs run ON run.id=attached.run_id`).get();
+   assert.deepEqual(receipt,{delivery_failures:0,status:'cancelled',prompt_injection_state:'not_injected',has_packet:0});
+   const originalReadiness=availability;
+   await f.reopen();
+   assert.equal(turns(respondent.id),beforeRespondent);
+   await until(()=>availability!==originalReadiness && availability.denial('claude'),'persisted moderator refusal after reopen');
+   assert.deepEqual(followups(),originalReminders);
+   assert.ok(availability.record({engineId:'claude',available:true,source:'operator_probe'}).available);
+  }
   if(holdsTarget){
    assert.equal(followups().length,0,'an active challenge recipient blocks follow-up');
    if(mode==='stopped'){
@@ -189,7 +259,7 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
    await until(()=>store.sqlite.prepare("SELECT state FROM moderator_followups WHERE id=?").get(accepted.communicationEventId).state==='stopped',
     'current authorization revoked while another challenge delivery settles');
   }
-  const reminds=['silence','held','team','private','repeat','new-challenge','decision','provider','resolved','corrected','uncertain','arguments'].includes(mode);
+  const reminds=['silence','held','team','private','repeat','new-challenge','decision','provider','cross-engine','resolved','partial','corrected','uncertain','arguments'].includes(mode);
   if(reminds){
    await until(()=>followups().length===1,'one targeted communication');
    await until(()=>turns(respondent.id)===beforeRespondent+1,'one reminder submission');
@@ -197,6 +267,15 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
     await until(()=>store.sqlite.prepare("SELECT evidence_id FROM moderator_followups WHERE state='resolved'").get()?.evidence_id===responseId && responseId,
      'moderator links the exact response');
     assert.equal(notices(),0);
+   }else if(mode==='partial'){
+    await until(()=>notices()===1,'one report after partial moderator resolution');
+    assert.deepEqual(JSON.parse(instructions()[0].challenge_resolutions_json),{[published[0]]:responseId});
+    const ledgerWorkspace=new WorkspaceStore(f.dataDir);
+    try {
+     const notice=ledgerWorkspace.getNotificationByDedupeKey(`moderator-unresolved:${accepted.communicationEventId}`);
+     assert.ok(notice.body.includes(published[1]));
+     assert.ok(!notice.body.includes(published[0]));
+    }finally{ledgerWorkspace.close();}
    }else if(mode==='uncertain'){
     await f.sessions.get(respondent.id).exitWithDetail({reason:'synthetic acknowledgment without outcome'});
     await until(()=>coordination().deliveryReceiptsForCommunication(chat.projectId,followups()[0].id)
@@ -225,7 +304,7 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
   const ledger=instructions();
   await f.reopen();
   assert.deepEqual(instructions(),ledger,'Chat projection rebuild preserves the canonical follow-up ledger');
-  if(mode==='repeat'||mode==='new-challenge'){
+  if(['repeat','new-challenge','partial'].includes(mode)){
    const turnsAtCorrection=turns(respondent.id);
    const prior=(await f.detail(moderator.id)).runs.map(run=>run.id);
    const revised=mode==='new-challenge'
@@ -252,7 +331,7 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
   assert.equal(turns(other.id),beforeOther);
   assert.equal(turns(respondent.id),beforeRespondent+(reminds?1:0));
   assert.equal(coordination().deliveryReceiptsForCommunication(chat.projectId,challengeId).filter(item=>item.providerAcknowledged).length,2);
- },{storeFactory:directory=>store=new AgentStore(directory),providerRunPlan:({agentId})=>quietAgents?.has(agentId)?noop:undefined});
+ },{diagnosticProvider:mode==='cross-engine',storeFactory:directory=>store=new AgentStore(directory),providerRunPlan:({agentId})=>quietAgents?.has(agentId)?noop:undefined});
 });
 
 test('moderator ledger is removed only by canonical Chat and Project deletion', {timeout:30_000}, t=>{

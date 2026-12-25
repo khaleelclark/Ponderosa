@@ -188,6 +188,7 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   store.configureCommunicationAttachmentMetadataAuthority((projectId, artifact) =>
     assets.managedProjectArtifactMetadataIsAuthoritative(projectId, artifact));
   let dispatchSettledModeratorFollowups = (_scope: {agentId?: string; engineId?: string} = {}, _refreshReadiness = false): void => {};
+  let moderatorProviderBlocked = (_moderatorId: string, _respondentId: string, _refreshing?: Set<string>): boolean => true;
   const moderatorReadinessTimers = new Map<string, {at: number; timer: NodeJS.Timeout}>();
   const moderatorHostHolds = new Set<string>();
   let dispatchSettledAssistantEvidence = (_agentId?: string): void => {};
@@ -1603,6 +1604,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     engineAvailability,
     providerEnabled,
     resourceAdmissionHeld: async () => (await resourceAdmission.observe()).state === "held",
+    moderatorDispatchBlocked: (moderatorId,respondentId)=>moderatorProviderBlocked(moderatorId,respondentId,new Set()),
     agentWorkProjection,
     createOperationalNotification,
     reconcileProjectWorkspace,
@@ -1702,7 +1704,10 @@ app.server.on("upgrade", linkPreviewUpgrade);
     providerUsageCenter,
     providerUsageState,
     captureProviderAvailability,
-    providerAvailabilityChanged,
+    providerAvailabilityChanged: (id,enabled)=>{
+      providerAvailabilityChanged(id,enabled);
+      if (enabled) queueMicrotask(()=>dispatchSettledModeratorFollowups({engineId:id},true));
+    },
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
     reportProviderAccountChanged,
@@ -2036,43 +2041,45 @@ app.server.on("upgrade", linkPreviewUpgrade);
     timer.unref();
     moderatorReadinessTimers.set(engineId, {at,timer});
   };
+  moderatorProviderBlocked = (moderatorId,respondentId,refreshing) => {
+    let held = false;
+    for (const agentId of [moderatorId,respondentId]) {
+      const engineId = store.getAgent(agentId)?.activeEngine;
+      const registration = engineId && engines.get(engineId);
+      if (!engineId || !registration) {
+        held = true;
+        continue;
+      }
+      const blocker = runtimeAdmissionBlocker(engineId,registration);
+      if (blocker?.reason === "provider_refusal" && blocker.nextAttemptAt) {
+        wakeModeratorAtProviderRetry(engineId,blocker.nextAttemptAt);
+      }
+      if (refreshing && blocker?.kind === "authentication_unknown" && !refreshing.has(engineId)) {
+        refreshing.add(engineId);
+        // Startup and the refusal deadline may have no runnable delivery to refresh auth.
+        void runtimeStatus(engineId,registration).then(status=>{
+          if (status.intakeReady || status.admissionBlocker?.reason === "provider_refusal") {
+            dispatchSettledModeratorFollowups({engineId});
+          }
+        }).catch(error=>app.log.warn(freshFailureDiagnostic(error,"Moderator provider readiness check failed")));
+      }
+      if (blocker?.kind === "host_resource_pressure") moderatorHostHolds.add(engineId);
+      held ||= Boolean(blocker);
+    }
+    return held;
+  };
   dispatchSettledModeratorFollowups = (scope = {}, refreshReadiness = false) => {
     if (closed) return;
     try {
-      const refreshing = new Set<string>();
-      const published = moderatorFollowups.reconcile(scope,plan=>{
-        if (moderatorFollowups.decisionPending(plan,workspace)) return true;
-        let held = false;
-        for (const agentId of [plan.moderator_id, plan.respondent_id]) {
-          const engineId = store.getAgent(agentId)?.activeEngine;
-          const registration = engineId && engines.get(engineId);
-          if (!engineId || !registration) {
-            held = true;
-            continue;
-          }
-          const blocker = runtimeAdmissionBlocker(engineId,registration);
-          if (blocker?.reason === "provider_refusal" && blocker.nextAttemptAt) {
-            wakeModeratorAtProviderRetry(engineId,blocker.nextAttemptAt);
-          }
-          if (refreshReadiness && blocker?.kind === "authentication_unknown" && !refreshing.has(engineId)) {
-            refreshing.add(engineId);
-            // Startup and the refusal deadline may have no runnable delivery to refresh auth.
-            void runtimeStatus(engineId,registration).then(status=>{
-              if (status.intakeReady || status.admissionBlocker?.reason === "provider_refusal") {
-                dispatchSettledModeratorFollowups({engineId});
-              }
-            }).catch(error=>app.log.warn(freshFailureDiagnostic(error,"Moderator provider readiness check failed")));
-          }
-          if (blocker?.kind === "host_resource_pressure") moderatorHostHolds.add(engineId);
-          held ||= Boolean(blocker);
-        }
-        return held;
-      },plan=>{
+      const refreshing = refreshReadiness ? new Set<string>() : undefined;
+      const published = moderatorFollowups.reconcile(scope,plan=>
+        moderatorFollowups.decisionPending(plan,workspace) ||
+        moderatorProviderBlocked(plan.moderator_id,plan.respondent_id,refreshing),(plan,unanswered)=>{
         createOperationalNotification({dedupeKey:`moderator-unresolved:${plan.id}`,informational:true,
           projectId:plan.project_id,conversationId:plan.conversation_id,agentId:plan.moderator_id,
           communicationEventId:plan.assignment_id,category:"coordination",severity:"info",
           title:"Moderator follow-up remains unresolved",
-          body:`No resolution was recorded after one reminder for ${(JSON.parse(plan.challenges_json) as string[]).join(", ")}. The assignment remains open.`,
+          body:`No resolution was recorded after one reminder for ${unanswered.join(", ")}. The assignment remains open.`,
           action:{kind:"open_conversation",targetId:plan.conversation_id}});
       });
       for (const scope of published) void reconcileRuntimeCommunicationProjections(scope).catch(error=>

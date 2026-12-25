@@ -197,6 +197,7 @@ export type AgentMessageRunContext =
     isClosed(): boolean;
     providerEnabled(engineId: string): boolean;
     resourceAdmissionHeld?(): Promise<boolean>;
+    moderatorDispatchBlocked?(moderatorId: string, respondentId: string): boolean;
     leaseExpiry(): string;
     reusableRuntime(agentId: string): PersistentRuntime | undefined;
     openingRuntime(agentId: string): OpeningPersistentRuntime | undefined;
@@ -1288,6 +1289,14 @@ export function registerAgentMessageRunRoute(
         if (resourceHeld) return reply.code(409).send({ error: "Waiting for host resource headroom", code: "host_resource_pressure", queued: true, claimReturned: true });
         const error = new ProviderDisabledError(runtimeEngineId);
         return reply.code(409).send({ error: error.message, code: error.code, engineId: error.engineId, queued: true, claimReturned: true });
+      }
+      if (internalV3Dispatch && runContext.moderatorDispatchBlocked &&
+          sourceActivations.some(({payload})=>typeof (payload as {moderatorFollowupId?: unknown}|undefined)?.moderatorFollowupId === "string") &&
+          new ModeratorFollowups(store,coordinationV3).deferProviderBlockedRun(runId,v3FencingToken!,plan=>
+            runContext.moderatorDispatchBlocked!(plan.moderator_id,plan.respondent_id))) {
+        if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
+        publishCoordinationV3Changed(agent.id);
+        return reply.code(409).send({ error: "The moderator follow-up is waiting for provider readiness.", queued: true, claimReturned: true });
       }
       const assertOrdinaryResumeCurrent = !nativeAction ? preparedOrdinaryResumeCheck : undefined;
       try {

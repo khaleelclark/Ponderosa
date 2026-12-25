@@ -13,13 +13,16 @@ interface Followup {
   state: "watching" | "reminded" | "report_due" | "reported" | "stopped" | "resolved";
   reminder_activation_id: string | null;
   evidence_id: string | null;
+  challenge_resolutions_json: string;
 }
 
 const ref = "[a-z0-9_:-]{1,200}";
 const enable = new RegExp(`^Follow up once on challenges? (${ref}(?:, ${ref}){0,7}) with (${ref}) for assignment (${ref})\\.$`, "iu");
 const stop = new RegExp(`^(?:Stop follow-up|Pause follow-up|Close the round) for assignment (${ref})\\.$`, "iu");
 const close = new RegExp(`^Close follow-up (${ref}) for assignment (${ref})\\.$`, "iu");
-const resolve = new RegExp(`^Resolve follow-up (${ref}) for assignment (${ref}) with response (${ref})\\.$`, "iu");
+const resolve = new RegExp(`^Resolve follow-up (${ref}) for assignment (${ref}) with response (${ref})(?: for challenges? (${ref}(?:, ${ref}){0,7}))?\\.$`, "iu");
+// A readiness event releases this exact activation, even when there is no retry deadline.
+const providerHold = "9999-12-31T23:59:59.999Z";
 
 function privateRecipient(event: CommunicationEvent): string | undefined {
   if (event.intent !== "user_dm") return undefined;
@@ -116,7 +119,7 @@ export class ModeratorFollowups {
     const challenges = [...new Set(challengeList.split(", "))].sort();
     const plan: Followup = {id,project_id:projectId,conversation_id:conversationId,moderator_id:moderator,
       respondent_id:respondent,assignment_id:assignment,challenges_json:JSON.stringify(challenges),
-      state:"watching",reminder_activation_id:null,evidence_id:null};
+      state:"watching",reminder_activation_id:null,evidence_id:null,challenge_resolutions_json:"{}"};
     const source = this.event(assignment,plan);
     if (!source || source.sender.kind !== "user" || source.sender.userId !== event.sender.userId ||
         (source.intent !== "broadcast" && privateRecipient(source) !== moderator) ||
@@ -138,7 +141,7 @@ export class ModeratorFollowups {
     const remaining = challenges.filter(challenge => !consumed.has(challenge));
     // A repeated instruction must leave the original pending report or resolution path usable.
     if (!remaining.length && previous?.respondent_id === respondent &&
-        (JSON.parse(previous.challenges_json) as string[]).every(challenge => challenges.includes(challenge))) return;
+        this.openChallenges(previous).every(challenge => challenges.includes(challenge))) return;
     if (previous) this.retire(previous,id);
     if (!remaining.length) return;
     plan.challenges_json = JSON.stringify(remaining);
@@ -150,10 +153,10 @@ export class ModeratorFollowups {
   private consumedChallenges(plan: Followup): Set<string> {
     const earlier = this.db.prepare(`SELECT * FROM moderator_followups
       WHERE project_id=? AND conversation_id=? AND assignment_id=? AND moderator_id=? AND respondent_id=?
-        AND (reminder_activation_id IS NOT NULL OR state='resolved')`)
+        AND (reminder_activation_id IS NOT NULL OR state='resolved' OR challenge_resolutions_json<>'{}')`)
       .all(plan.project_id,plan.conversation_id,plan.assignment_id,plan.moderator_id,plan.respondent_id) as Followup[];
     return new Set(earlier.flatMap(old => old.state === "resolved" || this.reminderConsumed(old)
-      ? JSON.parse(old.challenges_json) as string[] : []));
+      ? JSON.parse(old.challenges_json) as string[] : Object.keys(JSON.parse(old.challenge_resolutions_json))));
   }
 
   private reminderConsumed(plan: Followup): boolean {
@@ -162,7 +165,12 @@ export class ModeratorFollowups {
       (Boolean(plan.reminder_activation_id) && this.delivered(plan,id,plan.respondent_id));
   }
 
-  private responseAddresses(plan: Followup, evidence: CommunicationEvent): boolean {
+  private openChallenges(plan: Followup): string[] {
+    const resolved = JSON.parse(plan.challenge_resolutions_json) as Record<string,string>;
+    return (JSON.parse(plan.challenges_json) as string[]).filter(id => !Object.hasOwn(resolved,id));
+  }
+
+  private responseAddresses(plan: Followup, evidence: CommunicationEvent, challenges: string[]): boolean {
     const inputs = this.db.prepare(`SELECT COALESCE(json_extract(message.payload_json,'$.communication.eventId'),message.id) AS id
       FROM runtime_communications response
       JOIN scheduler_runs run ON run.id=json_extract(response.sender_json,'$.executionId')
@@ -181,8 +189,11 @@ export class ModeratorFollowups {
       )`)
       .all(plan.respondent_id,`conversation:${plan.conversation_id}`,evidence.eventId,plan.project_id) as Array<{id:string}>;
     const ids = new Set(inputs.map(input => input.id));
-    return ids.has(`moderator-followup:${plan.id}`) ||
-      (JSON.parse(plan.challenges_json) as string[]).every(challenge => ids.has(challenge));
+    const reminder = ids.has(`moderator-followup:${plan.id}`)
+      ? this.coordination.runtimeCommunication(`moderator-followup:${plan.id}`) : undefined;
+    const prompted = (reminder?.payload as {moderatorChallengeIds?: string[]}|undefined)?.moderatorChallengeIds
+      ?? (JSON.parse(plan.challenges_json) as string[]);
+    return challenges.every(challenge => ids.has(challenge) || Boolean(reminder && prompted.includes(challenge)));
   }
 
   /** Called only with an authorized, canonical moderator publication. */
@@ -197,13 +208,24 @@ export class ModeratorFollowups {
       this.retire(plan,event.eventId,event.eventId);
       return;
     }
+    const open = this.openChallenges(plan);
+    if (!selected[4] && (JSON.parse(plan.challenges_json) as string[]).length !== 1) throw new Error("Select the exact challenge IDs this response settles.");
+    const resolved = JSON.parse(plan.challenge_resolutions_json) as Record<string,string>;
+    const ids = [...new Set(selected[4]?.split(", ") ?? open)];
+    if (ids.some(id=>!open.includes(id) && (!Object.hasOwn(resolved,id) || resolved[id]!==selected[3]))) {
+      throw new Error("The selected challenges do not belong to the current open follow-up.");
+    }
     const evidence = this.event(selected[3],plan,plan.respondent_id);
     if (!evidence || evidence.sender.kind !== "agent" || evidence.sender.agentId !== plan.respondent_id ||
         evidence.intent !== "collaboration" || !evidence.audience.agentIds.includes(plan.moderator_id) ||
-        !this.responseAddresses(plan,evidence)) {
+        !this.responseAddresses(plan,evidence,ids)) {
       throw new Error("The moderator must link an authored response to the exact challenge or reminder.");
     }
-    this.retire(plan,event.eventId,evidence.eventId);
+    const result = Object.assign(Object.create(null) as Record<string,string>,resolved);
+    for (const id of ids) result[id]=evidence.eventId;
+    this.db.prepare("UPDATE moderator_followups SET challenge_resolutions_json=? WHERE state=? AND conversation_id=? AND id=?")
+      .run(JSON.stringify(result),plan.state,plan.conversation_id,plan.id);
+    if (open.every(id=>ids.includes(id))) this.retire(plan,event.eventId,evidence.eventId);
   }
 
   private delivered(plan: Followup, id: string, target?: string): boolean {
@@ -265,22 +287,42 @@ export class ModeratorFollowups {
       .some(decision=>decision.agentId===plan.moderator_id || decision.agentId===plan.respondent_id);
   }
 
-  requireCurrentRun(runId: string, workspace: Pick<WorkspaceStore,"listDecisions">): void {
-    const rows = this.db.prepare(`SELECT followup.* FROM scheduler_run_activations attached
+  private runPlans(runId: string): Followup[] {
+    return this.db.prepare(`SELECT followup.* FROM scheduler_run_activations attached
       JOIN agent_activations a ON a.id=attached.activation_id
       LEFT JOIN moderator_followups followup ON followup.state='reminded'
         AND followup.conversation_id=substr(a.scope_key,14)
         AND followup.id=json_extract(a.payload_json,'$.moderatorFollowupId')
         AND followup.reminder_activation_id=a.id
       WHERE attached.run_id=? AND json_type(a.payload_json,'$.moderatorFollowupId')='text'`).all(runId) as Followup[];
+  }
+
+  requireCurrentRun(runId: string, workspace: Pick<WorkspaceStore,"listDecisions">): void {
+    const rows = this.runPlans(runId);
     if (!rows.length || rows.some(row=>!row.id || !this.allowed(row) || this.scopeRevised(row) || this.decisionPending(row,workspace) || !this.settled(row,runId))) {
       throw new Error("This moderator follow-up no longer has current assignment authority.");
     }
   }
 
+  deferProviderBlockedRun(runId: string, fence: number, blocked: (plan: Followup) => boolean): boolean {
+    return this.db.transaction(()=>{
+      const held = this.runPlans(runId).filter(plan=>plan.id && blocked(plan));
+      if (!held.length) return false;
+      this.coordination.deferUninjectedRun(runId,fence);
+      const hold = this.db.prepare(`UPDATE agent_activations SET available_at=?
+        WHERE id=? AND state IN ('pending','retry_pending')`);
+      for (const plan of held) {
+        if (hold.run(providerHold,plan.reminder_activation_id).changes !== 1) {
+          throw new Error("The moderator reminder lost its exact claim during provider deferral.");
+        }
+      }
+      return true;
+    }).immediate();
+  }
+
   /** Reconcile startup or the scope affected by a committed settlement or readiness change. */
   reconcile(scope: {agentId?: string; engineId?: string}, blocked: (plan: Followup) => boolean,
-    report: (plan: Followup) => void): Array<{projectId:string;communicationEventId:string}> {
+    report: (plan: Followup, unanswered: string[]) => void): Array<{projectId:string;communicationEventId:string}> {
     const {agentId,engineId} = scope;
     const rows = this.db.prepare(`SELECT plan.* FROM moderator_followups plan
       WHERE plan.state IN ('watching','reminded','report_due') AND
@@ -299,32 +341,39 @@ export class ModeratorFollowups {
       if (!this.settled(plan) || blocked(plan)) return;
       const id = `moderator-followup:${plan.id}`;
       if (plan.state === "watching") {
-        const challenges = (JSON.parse(plan.challenges_json) as string[]).join(", ");
+        const challenges = this.openChallenges(plan);
         const communication: CommunicationEvent = {
           eventId:id,schemaVersion:2,projectId:plan.project_id,conversationId:plan.conversation_id,
           sender:{kind:"system",component:"collaboration-supervision"},intent:"collaboration",
           audience:{kind:"agents",agentIds:[plan.respondent_id]},causationId:plan.id,correlationId:plan.assignment_id,
-          text:`The operator asked the moderator to follow up once on ${challenges}. If you have a substantive answer or concession, send it to the moderator (${plan.moderator_id}) and cite the challenge. Do not start another round.`,
+          text:`The operator asked the moderator to follow up once on ${challenges.join(", ")}. If you have a substantive answer or concession, send it to the moderator (${plan.moderator_id}) and cite the challenge. Do not start another round.`,
           createdAt:new Date().toISOString(),
         };
         const result = this.coordination.recordRuntimeCommunication({id,projectId:plan.project_id,
           sender:communication.sender,intent:communication.intent,audience:communication.audience,
-          scopeKey:`conversation:${plan.conversation_id}`,payload:{communication,moderatorFollowupId:plan.id,dispatch:{text:communication.text,activeRunDelivery:"queue"}},
+          scopeKey:`conversation:${plan.conversation_id}`,payload:{communication,moderatorFollowupId:plan.id,moderatorChallengeIds:challenges,dispatch:{text:communication.text,activeRunDelivery:"queue"}},
           activation:{agentId:plan.respondent_id,kind:"ordinary_message",priority:50,dispatchPolicy:"next_run",promptClass:"ordinary"},
           now:communication.createdAt});
         if (!result.activationId) throw new Error("The moderator follow-up did not get an activation.");
         this.db.prepare(`UPDATE moderator_followups SET state='reminded',reminder_activation_id=?
           WHERE state='watching' AND conversation_id=? AND id=?`).run(result.activationId,plan.conversation_id,plan.id);
         committed.push({projectId:plan.project_id,communicationEventId:id});
-      } else if (plan.state === "reminded" && this.delivered(plan,id,plan.respondent_id)) {
-        this.updateState(plan,"report_due",id);
+      } else if (plan.state === "reminded") {
+        if (this.delivered(plan,id,plan.respondent_id)) this.updateState(plan,"report_due",id);
+        else {
+          const now = new Date().toISOString();
+          const released = this.db.prepare(`UPDATE agent_activations SET available_at=?,updated_at=?
+            WHERE id=? AND available_at=? AND state IN ('pending','retry_pending')`)
+            .run(now,now,plan.reminder_activation_id,providerHold);
+          if (released.changes) committed.push({projectId:plan.project_id,communicationEventId:id});
+        }
       }
     }).immediate();
     for (const row of rows) {
       const due=this.db.prepare("SELECT * FROM moderator_followups WHERE state='report_due' AND conversation_id=? AND id=?")
         .get(row.conversation_id,row.id) as Followup|undefined;
       if (!due || !this.allowed(due) || !this.settled(due) || blocked(due)) continue;
-      report(due);
+      report(due,this.openChallenges(due));
       this.updateState(due,"reported",`moderator-followup:${due.id}`);
     }
     return committed;
