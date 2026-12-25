@@ -595,6 +595,11 @@ export const PONDEROSA_IMPORT_FILE_TOOL: RuntimeDynamicToolSpec = {
   },
 };
 
+export const PONDEROSA_IMPORT_FILE_WITHOUT_BROWSER_TOOL: RuntimeDynamicToolSpec = {
+  ...PONDEROSA_IMPORT_FILE_TOOL,
+  description: PONDEROSA_IMPORT_FILE_TOOL.description.replace(" and supported browser upload", ""),
+};
+
 export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
   name: "ponderosa_computer_use",
   description: [
@@ -647,6 +652,22 @@ export const PONDEROSA_COMPUTER_USE_TOOL: RuntimeDynamicToolSpec = {
     },
   },
 };
+
+export function computerUseWithoutManagedBrowser(app: "desktop" | "editor"): RuntimeDynamicToolSpec {
+  return {
+    ...PONDEROSA_COMPUTER_USE_TOOL,
+    description: PONDEROSA_COMPUTER_USE_TOOL.description
+      .replace("For a plain website request prefer the Browser tools when authorized. ", "")
+      .replace(" or Browser with an approved saved browser and URL", ""),
+    inputSchema: {
+      ...PONDEROSA_COMPUTER_USE_TOOL.inputSchema,
+      properties: {
+        ...PONDEROSA_COMPUTER_USE_TOOL.inputSchema.properties as Record<string, unknown>,
+        app: { type: "string", enum: [app], description: "Required for open and list_windows." },
+      },
+    },
+  };
+}
 
 /** One canonical provider-visible tool surface. Engine adapters may rename a
  * tool for their native protocol, but they must derive from this exact list. */

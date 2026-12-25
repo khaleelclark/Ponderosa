@@ -17,7 +17,7 @@ import { localMemoryFor } from './local-memory.js';
 import { changedRuntimeInstructionSources, runtimeInstructionRevision, runtimeManagedRules, runtimeSystemPrompt, runtimePromptCompatibilityHash } from './prompts.js';
 import { runtimeEnvironmentFacts, environmentFactsPrompt } from './runtime-environment-facts.js';
 import { evaluateContextRolloverPressure } from './context-rollover-pressure.js';
-import { assertRetainedNativeAuthentication, communicationV3SessionPrompt, concreteRuntimeSelection, effectiveConnectedToolApprovals, effectiveProviderToolHash, normalizedRuntimeSelection, retainedRuntimeTools, providerDynamicTools, computerUseToolEnabled, assistantToolsEnabled, settingsHandoffContractHash, providerToolContractHash } from './runtime-selection.js';
+import { assertRetainedNativeAuthentication, communicationV3SessionPrompt, concreteRuntimeSelection, effectiveConnectedToolApprovals, effectiveProviderToolHash, normalizedRuntimeSelection, retainedRuntimeTools, providerDynamicTools, runtimeToolsRequireManagedBrowser, computerUseToolEnabled, assistantToolsEnabled, settingsHandoffContractHash, providerToolContractHash } from './runtime-selection.js';
 
 type TransitionDispatch={engine?:unknown;model?:unknown;effort?:unknown;speed?:unknown;voiceReply?:unknown};
 export function settingsTransitionTarget(agent:AgentDto,project:ProjectDto,adapter:Adapter,
@@ -35,10 +35,10 @@ export function settingsTransitionTarget(agent:AgentDto,project:ProjectDto,adapt
  return {targetModel,targetEffort,targetSpeed};
 }
 
-async function transitionInstructionSnapshot(agent:AgentDto,project:ProjectDto,preferences:ReturnType<WorkspaceStore['getPreferences']>,opts:CreateServerOptions){
+async function transitionInstructionSnapshot(agent:AgentDto,project:ProjectDto,preferences:ReturnType<WorkspaceStore['getPreferences']>,opts:CreateServerOptions, managedBrowserOff = opts.managedBrowserPolicy?.mode === "off"){
  const environment=environmentFactsPrompt(await runtimeEnvironmentFacts({cwd:agent.workingCopy.rootPath,agentId:agent.id,allowedImportRoots:opts.allowedImportRoots}));
  const global=preferences.globalInstructions.trim(),chat=project.instructions?.trim()??'';
- const communication=communicationV3SessionPrompt();
+ const communication=communicationV3SessionPrompt(managedBrowserOff);
  return {
   systemPrompt:runtimeSystemPrompt(agent,runtimeManagedRules(agent,global,chat,preferences.profile,communication,environment)),
   revision:()=>runtimeInstructionRevision(agent,global,chat,preferences.profile,communication,environment),
@@ -51,7 +51,7 @@ async function transitionSystemPrompt(...args:Parameters<typeof transitionInstru
 
 const unrecordedHolds=new WeakMap<CoordinationV3Store,Map<string,string>>();
 type TransitionNotices=ReturnType<typeof createOperationalNotifications>;
-type TransitionContext={app:PonderosaServer;store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;
+type TransitionContext={opts?: Pick<CreateServerOptions, "managedBrowserPolicy">; app:PonderosaServer;store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;
  contextRecoveryRunning?:(agentId:string)=>boolean;
  engineAuthStatuses?:Pick<EngineAuthStatusCache,"snapshot">;
  createOperationalNotification:TransitionNotices['createOperationalNotification'];resolveOperationalNotification:TransitionNotices['resolveOperationalNotification']};
@@ -125,11 +125,11 @@ export function independentProviderSwitchInput(store:AgentStore,agent:AgentDto,a
 }
 
 // These tool definitions and prompt contract are fixed for this process.
-const transitionToolContracts = [false, true].map(memory => [false, true].map(computerUse => [false, true].map(assistant =>
- providerToolContractHash([...providerDynamicTools(memory, computerUse, assistant),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt()),
-)));
+const transitionToolContracts = [false, true].map(off => [false, true].map(memory => [false, true].map(computerUse => [false, true].map(assistant =>
+ providerToolContractHash([...providerDynamicTools(memory, computerUse, assistant, off),PONDEROSA_HISTORY_TOOL],communicationV3SessionPrompt(off)),
+))));
 
-type TransitionEvidenceContext = Pick<TransitionContext,"store"|"workspace"|"engineAuthStatuses"> & { app: Parameters<typeof localMemoryFor>[0] };
+type TransitionEvidenceContext = {opts?: Pick<CreateServerOptions, "managedBrowserPolicy">} & Pick<TransitionContext,"store"|"workspace"|"engineAuthStatuses"> & { app: Parameters<typeof localMemoryFor>[0] };
 
 export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick<TransitionContext,"coordinationV3">>,projectId:string,agentId:string,activationId:string,mode: "evidence" | "claim_return" | "reservation" = "evidence"):string{
  const {app,store,workspace}=ctx,agent=store.getAgent(agentId),chat=agent&&store.getConversation(agent.conversationId),
@@ -142,7 +142,7 @@ export function transitionFingerprint(ctx:TransitionEvidenceContext&Partial<Pick
   contractEvidence=packet&&[packet.executionId,packet.promptHash,packet.systemPromptHash,typeof packet.exactSystemPrompt==='string'?createHash('sha256').update(packet.exactSystemPrompt).digest('hex'):null,packet.sourceManifest.schemaVersion===3?packet.sourceManifest.normalRuntimeContract:null];
  }catch{contractEvidence='saved_contract_unavailable';}
  const prefs=workspace.getPreferences();
- const currentTools=transitionToolContracts[memory?1:0]![computerUseToolEnabled(prefs, agent?.activeEngine) ? 1 : 0]![assistantToolsEnabled(prefs, agentId) ? 1 : 0]!;
+ const currentTools=transitionToolContracts[ctx.opts?.managedBrowserPolicy?.mode === "off"?1:0]![memory?1:0]![computerUseToolEnabled(prefs, agent?.activeEngine) ? 1 : 0]![assistantToolsEnabled(prefs, agentId) ? 1 : 0]!;
  const recovery=store.sqlite.prepare('SELECT id,state,progress_json FROM provider_context_recovery_requests WHERE agent_id=? ORDER BY created_at DESC,id DESC LIMIT 1').get(agentId);
  const unsettled=row&&unsettledSettingsTransitionPredecessor(store.sqlite,projectId,agentId,row.scope_key,activationId);
  // Recheck held Requests now that settings handoff authorization also verifies recovered canceled turns.
@@ -524,6 +524,7 @@ export async function requestSettingsTransition(input: {
 }):Promise<boolean> {
  const {app,opts,store,coordinationV3,workspace,engines,engineAuthStatuses,cachedModelOptions,excludedAgentIds,candidate}=input;
  if(!candidate)return true;
+ const managedBrowserOff = opts.managedBrowserPolicy?.mode === "off";
  const pending=store.sqlite.prepare(`SELECT id,agent_id AS agentId,project_id AS projectId,kind
   FROM agent_activations WHERE id=? AND project_id=? AND agent_id=? AND scope_key=?
    AND state IN ('pending','retry_pending')`).get(candidate.activationId,candidate.projectId,candidate.agentId,candidate.scopeKey) as {id:string;agentId:string;projectId:string;kind:string}|undefined;
@@ -633,7 +634,7 @@ export async function requestSettingsTransition(input: {
       const restrictions=runtimeRestrictions(policy,agent.activeEngine);
       const approvals=effectiveConnectedToolApprovals(agent.activeEngine,prefs.connectedToolApprovals,restrictions);
       const tools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory),
-        computerUseToolEnabled(prefs,agent.activeEngine),assistantToolsEnabled(prefs,agent.id)),PONDEROSA_HISTORY_TOOL],policy);
+        computerUseToolEnabled(prefs,agent.activeEngine),assistantToolsEnabled(prefs,agent.id),managedBrowserOff),PONDEROSA_HISTORY_TOOL],policy);
       const restored=settingsTransitionTarget(agent,project,selectedAdapter,prefs,cachedModelOptions(selectedAdapter,project.id),
         (JSON.parse(original.payload) as {dispatch?:TransitionDispatch}).dispatch);
       const engine=engines.get(agent.activeEngine);
@@ -644,7 +645,7 @@ export async function requestSettingsTransition(input: {
       const auth=engineAuthStatuses.snapshot(agent.activeEngine);
       const authCurrent=engineAuthStatuses.captureAuthentication(agent.activeEngine);
       const promptHash=createHash('sha256').update(queuedPacket.exactSystemPrompt).digest('hex');
-      const toolHash=effectiveProviderToolHash(providerToolContractHash(tools,communicationV3SessionPrompt()),
+      const toolHash=effectiveProviderToolHash(providerToolContractHash(tools,communicationV3SessionPrompt(managedBrowserOff)),
         Boolean(policy.restrictedCapabilityIds.length),restrictions,approvals);
       const memory=localMemoryFor(app),source=store.providerCommandContextBoundary(agent.id);
       const origin=store.providerSessionOriginRunId(agent.id,accepted.sessionId);
@@ -788,7 +789,7 @@ export async function requestSettingsTransition(input: {
    const grantExpansion=Boolean(restrictions&&isGrantOnlyRestrictionsChange(prior,restrictions));
    const savedTools=retainedRuntimeTools(contract);
    const comparisonPolicy=grantExpansion&&policy?{...policy,restrictedCapabilityIds:prior!.restrictedCapabilityIds}:policy;
-   const currentTools=comparisonPolicy?filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), agent?.activeEngine), assistantToolsEnabled(workspace.getPreferences(), agent?.id)),PONDEROSA_HISTORY_TOOL],comparisonPolicy):undefined;
+   const currentTools=comparisonPolicy?filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), agent?.activeEngine), assistantToolsEnabled(workspace.getPreferences(), agent?.id),managedBrowserOff),PONDEROSA_HISTORY_TOOL],comparisonPolicy):undefined;
    const toolsChanged=Boolean(contract&&(!savedTools||JSON.stringify(savedTools)!==JSON.stringify(currentTools)));
    shouldHold ||= grantExpansion||toolsChanged;
    if(agent&&coordinationV3.activeContextRollover(agent.id))return true;
@@ -909,7 +910,19 @@ export async function requestSettingsTransition(input: {
     JSON.stringify(handoffRestrictions.restrictedConnectorNames)!==JSON.stringify(prior!.restrictedConnectorNames)))return hold('The saved restrictions cannot be verified. The original work remains queued for context review.');
    const tools=savedTools;
    if(!tools)return hold('The saved tool contract is incomplete. Ponderosa retains this message without repeating earlier work.',true);
-   const communicationPrompt=communicationV3SessionPrompt(),preferences=workspace.getPreferences();
+   const preferences=workspace.getPreferences();
+   const legacyTools = managedBrowserOff && filterRuntimeToolsForCapabilities([
+     ...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(preferences, agent.activeEngine),
+       assistantToolsEnabled(preferences, agent.id)), PONDEROSA_HISTORY_TOOL,
+   ], policy);
+   // Verify the retired contract as evidence without opening its provider session.
+   const browserOnlyChange = managedBrowserOff && !changed && !grantExpansion && !stopped && !recovered &&
+     (promptChanged || toolsChanged) && JSON.stringify(legacyTools) === JSON.stringify(tools) &&
+     runtimePromptCompatibilityHash(await transitionSystemPrompt(agent,project,preferences,opts,false)) ===
+       runtimePromptCompatibilityHash(packet.exactSystemPrompt);
+   if (managedBrowserOff && !browserOnlyChange && runtimeToolsRequireManagedBrowser(tools))
+    return hold('The earlier provider contract requires managed browsing and other settings also changed. The original input remains queued for context review.');
+   const communicationPrompt=communicationV3SessionPrompt(managedBrowserOff && !browserOnlyChange);
    // The old provider already has its accepted system prompt. Use its exact
    // recorded bytes for the old-session handoff; the replacement receives
    // current guidance after the handoff is verified.
@@ -921,6 +934,28 @@ export async function requestSettingsTransition(input: {
    const toolHash=effectiveProviderToolHash(ordinaryToolHash,Boolean(handoffPolicy.restrictedCapabilityIds.length),handoffRestrictions,handoffApprovals);
    const oldHash=settingsHandoffContractHash(contract,toolHash,systemPromptHash,row.scope_key,contract.contractHash);
    if(oldHash!==contract.contractHash)return hold('The saved provider contract cannot yet be verified. Ponderosa retains this message without repeating earlier work.',true);
+   if (browserOnlyChange) {
+    if (!currentTools || (memory && exposure !== 'valid'))
+     return hold('The earlier memory exposure cannot be verified for the managed browser contract refresh.');
+    const targetHash = effectiveProviderToolHash(providerToolContractHash(currentTools,communicationV3SessionPrompt(true)),
+      Boolean(policy.restrictedCapabilityIds.length),restrictions,targetApprovals);
+    return store.sqlite.transaction(() => {
+     const selected = coordinationV3.peekNextRunnable({excludedAgentIds});
+     if (selected?.activationId !== pending.id || selected.scopeKey !== row.scope_key ||
+         initialFingerprint !== transitionFingerprint(input,pending.projectId,pending.agentId,pending.id) ||
+         !coordinationV3.settingsTransitionUnsubmittedActivation({projectId:pending.projectId,agentId:agent.id,activationId:pending.id,scopeKey:row.scope_key})) return false;
+     store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='managed_browser_refresh'").run(pending.id);
+     store.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+       VALUES(?,'settings_transition_retry_pending','preflight'),(?,'managed_browser_refresh',?)`)
+       .run(pending.id,pending.id,JSON.stringify({
+         sourceRunId:boundary.executionId, sourceFence:boundary.fencingToken, sessionId:accepted.sessionId,
+         contractHash:contract.contractHash, targetHash, targetSystemPromptCompatibilityHash,
+         targetModel, targetEffort, targetSpeed,
+         ...(authorization ? {memoryOrigin, memorySignature:authorization.signature} : {}),
+       }));
+     return true;
+    }).immediate();
+   }
    const contractChanges = [toolsChanged && 'dynamic_tools', promptChanged && 'system_prompt', modelChanged && 'model',
     targetEffort!==contract.effort && 'effort', targetSpeed!==(contract.speed??'standard') && 'speed', grantExpansion && 'permissions'].filter((code):code is string=>Boolean(code));
    const targetInstructionRevision=promptChanged ? targetInstructions.revision() : undefined;

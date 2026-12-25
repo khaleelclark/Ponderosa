@@ -1114,7 +1114,7 @@ export function registerAgentMessageRunRoute(
       }
 
       const agentMessageUrl = agentMessageEndpoint(request, opts.agentBaseUrl);
-      const contractContext = { app, store, workspace, coordinationV3, engineAuthStatuses: runContext.engineAuthStatuses };
+      const contractContext = { app, opts, store, workspace, coordinationV3, engineAuthStatuses: runContext.engineAuthStatuses };
       const returnContractClaim = (error: PromptContractAdmissionChanged) => {
         const returned = returnSettingsContractClaim(contractContext, {
           projectId: agent.projectId, agentId: agent.id, runId: v3SchedulerRunId!, fencingToken: v3FencingToken!,
@@ -1197,6 +1197,7 @@ export function registerAgentMessageRunRoute(
         codexAccountBoundary,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
+        assertBrowserRefresh,
         memoryRefreshSession,
         assertSettingsTransitionPolicy,
         validateSettingsTransitionSources,
@@ -1440,7 +1441,7 @@ export function registerAgentMessageRunRoute(
       // unambiguous without manufacturing acknowledgement or recovery work.
       const defaultReply = canonicalDefaultReplyRoute(coordinationV3, runId, agent.id);
       agentMessageCapabilities.set(messageCapability, {
-        ...((assertSettingsTransitionPolicy || memoryRefreshSession) && runtimeEngineId === 'claude' ? {inputVerificationPending:true} : {}),
+        ...((assertSettingsTransitionPolicy || memoryRefreshSession || assertBrowserRefresh) && runtimeEngineId === 'claude' ? {inputVerificationPending:true} : {}),
         agentId: agent.id,
         conversationId: routingConversationId,
         runId,
@@ -1515,6 +1516,7 @@ export function registerAgentMessageRunRoute(
         codexAccountBoundary,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
+        assertBrowserRefresh,
         memoryRefreshSession,
         assertSettingsTransitionPolicy,
         validateSettingsTransitionSources,

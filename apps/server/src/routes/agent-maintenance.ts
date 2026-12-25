@@ -27,6 +27,7 @@ import { runtimeSelectionError, runtimeSpeedSelectionError } from "../runtime-se
 import type { AgentWorkingCopyService } from "../agent-working-copy-service.js";
 
 interface AgentMaintenanceRoutesContext {
+  opts?: Pick<import("../app-contracts.js").CreateServerOptions, "managedBrowserPolicy">;
   store: AgentStore;
   workspace: WorkspaceStore;
   engineAuthStatuses: Pick<EngineAuthStatusCache,"snapshot">;

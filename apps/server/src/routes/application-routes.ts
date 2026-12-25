@@ -638,7 +638,7 @@ const agentPackages=registerAgentPackageRoutes(app, {
 registerAgentUsageRoute(app, serverContext);
 
 registerAgentMaintenanceRoutes(app, {
-  store, workspace, engineAuthStatuses, coordinationV3, engines, deletingAgentIds,
+  opts, store, workspace, engineAuthStatuses, coordinationV3, engines, deletingAgentIds,
   cachedModelOptions, commitAgentDeletion,
   activeRuns, workingCopies, clearAgentResumeSession,
   drainRuntime: async (agentId, projectId) => {
@@ -1158,7 +1158,7 @@ registerBrowserRoutes(app, {
 });
 
 const providerCommands = registerProviderCommandRoutes(app, {
-  engineAuthStatuses,
+  opts, engineAuthStatuses,
   store,
   coordinationV3,
   workspace,

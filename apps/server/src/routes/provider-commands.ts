@@ -43,6 +43,7 @@ import {
   RetainedNativeAuthenticationError,
   assertRetainedNativeAuthentication,
   concreteRuntimeSelection,
+  runtimeToolsRequireManagedBrowser,
 } from "../runtime-selection.js";
 import type { ServerContext } from "../server-context.js";
 import type { ProviderProcessAuthority } from "../provider-process-authority.js";
@@ -70,6 +71,7 @@ import { registerAgentRunHistoryRoute } from "./agent-audit.js";
 
 export type ContextRecoveryOperation={id:string;controller:AbortController;stopped?:boolean;stopCleanup?:Promise<void>;phase:"native"|"draining"|"cleanup_pending"};
 interface ProviderCommandRoutesContext {
+  opts?: Pick<import("../app-contracts.js").CreateServerOptions, "managedBrowserPolicy">;
   contextRecoveryMaintenance: {reconcile():Promise<void>;recovering(agentId:string):boolean};
   activeContextRecoveries: Map<string,ContextRecoveryOperation>;
   engineAuthStatuses: import("../engine-auth-cache.js").EngineAuthStatusCache;
@@ -194,12 +196,17 @@ export function registerProviderCommandRoutes(
     return isClosed() || !project || deletingAgentIds.has(agentId) || deletingProjectIds.has(project.id);
   } });
 
+const retiredBrowserContract = (contract: import("@ponderosa/core").RetainedNormalRuntimeContract | undefined) =>
+  context.opts?.managedBrowserPolicy?.mode === "off" && contract &&
+  (!Array.isArray(contract.dynamicTools) || runtimeToolsRequireManagedBrowser(contract.dynamicTools));
+const retiredBrowserMessage = "Managed browsing is disabled on this installation. The saved provider contract remains available for review.";
 const assertRetainedCommand = (agentId: string, session?: RuntimeSession, expectedExecutionId?: string) => {
   if (branchAdmissionHoldsAgent(store.sqlite, agentId)) throw new Error("Branch admission is held by the host");
   const agent = store.getAgent(agentId);
   const saved = store.resumeSessionState(agentId);
   const packet = store.acceptedProviderSessionInput(agentId);
   const contract = packet?.sourceManifest.schemaVersion === 3 ? packet.sourceManifest.normalRuntimeContract : undefined;
+  if (retiredBrowserContract(contract)) throw new Error(retiredBrowserMessage);
   if (!agent || !saved || assistantMemoryRetirements(store,agentId,saved.sessionId).length || !contract || contract.contractHash !== saved.toolContractHash ||
       contract.engineId !== agent.activeEngine || agent.workingCopy.state !== "ready" ||
       contract.workingCopyId !== agent.workingCopy.id || contract.cwd !== agent.workingCopy.rootPath ||
@@ -251,6 +258,7 @@ const recoveryContext:Parameters<typeof registerContextRecoveryRoutes>[1]={store
         contract.workingCopyId!==agent.workingCopy.id||contract.cwd!==agent.workingCopy.rootPath||agent.workingCopy.state!=="ready")
       return {kind:"context_unavailable",message:"The exact saved session or working folder is unavailable. Review Agent activity and settings before recovery."};
     const source=recovery?.sourceRunId??store.uncertainProviderContextRecoveryBoundary(agentId)?.sourceRunId;
+    if (retiredBrowserContract(contract)) return {kind:"context_unavailable",message:retiredBrowserMessage};
     if(!retainedPermissionsMatch(agentId,agent.activeEngine,contract,source))
       return {kind:"access_changed",message:"Agent access changed since the interrupted session. Review its access settings before continuing."};
     try{assertRetainedNativeAuthentication(contract,engineAuthStatuses.snapshot(agent.activeEngine));}
@@ -327,7 +335,7 @@ const recoveryContext:Parameters<typeof registerContextRecoveryRoutes>[1]={store
     const contract = packet?.sourceManifest.schemaVersion === 3 ? packet.sourceManifest.normalRuntimeContract : undefined;
     // Legacy unknown sessions cannot be reconstructed from hashes or authored Chat.
     if (!engine?.adapter.openSession || !contract || packet?.exactSystemPrompt === undefined ||
-        contract.contractHash !== recovery.toolContractHash || contract.engineId !== agent.activeEngine ||
+        contract.contractHash !== recovery.toolContractHash || contract.engineId !== agent.activeEngine || retiredBrowserContract(contract) ||
         !retainedPermissionsMatch(agent.id,agent.activeEngine,contract,recovery.sourceRunId)) return;
     const project = store.getChatContext(agent.conversationId);
     if (!project || project.id !== recovery.projectId) return;
@@ -1005,6 +1013,11 @@ app.post<{ Params: { id: string }; Body: { name?: string; argumentsText?: string
       } catch (error) {
         return reply.code(409).send(publicProviderCommandFailure(error));
       }
+    }
+    if (context.opts?.managedBrowserPolicy?.mode === "off") {
+      const accepted = store.acceptedProviderSessionInput(agent.id);
+      if (accepted?.sourceManifest.schemaVersion === 3 && retiredBrowserContract(accepted.sourceManifest.normalRuntimeContract))
+        return reply.code(503).send({ code: "managed_browser_disabled", error: retiredBrowserMessage });
     }
     const invoke = async (session: RuntimeSession, retainedInvocation = true): Promise<{ catalog: EngineCapabilities; message?: string; outcome?: "completed" | "failed" | "outcome_unknown"; goal?: import("@ponderosa/core").NativeGoalSnapshot | null; goalCleared?: boolean }> => {
       const retainedExecutionId = retainedInvocation ? assertRetainedCommand(agent.id, session) : undefined;

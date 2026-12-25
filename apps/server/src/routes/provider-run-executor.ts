@@ -152,6 +152,7 @@ export interface ProviderRunExecutionInput {
   codexAccountBoundary?: RuntimeTurnInput["codexAccountBoundary"];
   assertRetainedContextPolicy?:()=>void;
   memoryRefreshSession?:string;
+  assertBrowserRefresh?:(openedSessionId?:string)=>void;
   assertIndependentWorkflowRefresh?:(openedSessionId?:string)=>void;
   assertSettingsTransitionPolicy?:()=>void;
   validateSettingsTransitionSources?:()=>Promise<void>;
@@ -277,6 +278,7 @@ export function startProviderRunExecution(
     codexAccountBoundary,
     assertRetainedContextPolicy,
     assertIndependentWorkflowRefresh,
+    assertBrowserRefresh,
     memoryRefreshSession,
     assertSettingsTransitionPolicy,
     validateSettingsTransitionSources,
@@ -505,6 +507,10 @@ export function startProviderRunExecution(
           checkOrdinaryResume();
           return true;
         }
+        if (assertBrowserRefresh) {
+          assertBrowserRefresh();
+          return true;
+        }
         if (!independentWorkflowMarker && !assertIndependentWorkflowRefresh) return assertCanonicalRefreshCurrent();
         if (!assertIndependentWorkflowRefresh)
           throw new Error("Independent workflow refresh has no submission guard.");
@@ -555,7 +561,7 @@ export function startProviderRunExecution(
         PONDEROSA_AGENT_DIRECTORY_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-directory`,
         PONDEROSA_AGENT_COORDINATE_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-coordinate`,
         PONDEROSA_AGENT_UPDATE_REQUEST_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-request-updates`,
-        PONDEROSA_AGENT_BROWSER_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-browser`,
+        ...(availableRuntimeTools.some(tool => tool.name.startsWith("ponderosa_browser_")) ? { PONDEROSA_AGENT_BROWSER_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-browser` } : {}),
         PONDEROSA_AGENT_IMPORT_FILE_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-import-file`,
         PONDEROSA_AGENT_SPAWN_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-spawn`,
         PONDEROSA_AGENT_DECISION_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-decisions`,
@@ -1201,8 +1207,8 @@ export function startProviderRunExecution(
                       effort: effectiveEffort,
                       speed: effectiveSpeed,
                       clientMessageId: communicationEventId,
-                      ...((assertSettingsTransitionPolicy || memoryRefreshSession) && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
-                      onVerifiedInput:()=>{if((assertSettingsTransitionPolicy||memoryRefreshSession)&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
+                      ...((assertSettingsTransitionPolicy || memoryRefreshSession || assertBrowserRefresh) && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
+                      onVerifiedInput:()=>{if((assertSettingsTransitionPolicy||memoryRefreshSession||assertBrowserRefresh)&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
                       nativeAction: input.nativeAction,
                       ...(guardedRefresh ? { beforeSubmit: () => {
                         if (guardedRefreshSubmitted || controller.signal.aborted || isClosed() || !ownsActiveRun(agent.id, activeRun) ||
@@ -1212,6 +1218,7 @@ export function startProviderRunExecution(
                         requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
                         const session = readProviderSessionIdentifier(persistentRuntime!.session);
                         assertIndependentWorkflowRefresh?.(session);
+                        assertBrowserRefresh?.(session);
                         if (memoryRefreshSession && (!session || session===memoryRefreshSession))
                           throw new Error("Memory retirement requires a distinct native session.");
                         submitInput(session);

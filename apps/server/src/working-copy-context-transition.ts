@@ -11,7 +11,7 @@ import {evaluateContextRolloverPressure,contextRecoveryRequired} from './context
 import {workingCopyDiagnostic} from './working-copy-diagnostic.js';
 import {assertRetainedNativeAuthentication,communicationV3SessionPrompt,providerDynamicTools, computerUseToolEnabled,assistantToolsEnabled,providerRuntimeSessionContractHash,providerSessionContractHash,providerToolContractHash} from './runtime-selection.js';
 
-type Context={memory?:LocalMemoryService;store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;
+type Context={opts?:Pick<import("./app-contracts.js").CreateServerOptions,"managedBrowserPolicy">;memory?:LocalMemoryService;store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;
  engines:ReadonlyMap<string,EngineRegistration>;engineAuthStatuses:Pick<EngineAuthStatusCache,"snapshot">;workingCopies:AgentWorkingCopyService;
  drainRuntime?(id:string,projectId:string):Promise<void>; clearAgentResumeSession?(id:string,reason:string):void};
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -65,8 +65,9 @@ export async function requestWorkingCopyChange(ctx:Context,agent:AgentDto,mode:A
   throw Error('The saved provider context cannot be verified; the working folder and history were retained.');
  assertRetainedNativeAuthentication(contract,ctx.engineAuthStatuses.snapshot(agent.activeEngine));
  const policy=new CapabilityPolicyStore(ctx.store.sqlite).resolveForAgent(agent.id),restrictions=runtimeRestrictions(policy,agent.activeEngine);
- const tools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(ctx.memory), computerUseToolEnabled(ctx.workspace.getPreferences(), agent.activeEngine), assistantToolsEnabled(ctx.workspace.getPreferences(), agent.id)),PONDEROSA_HISTORY_TOOL],policy);
- const ordinary=providerToolContractHash(tools,communicationV3SessionPrompt());
+ const managedBrowserOff=ctx.opts?.managedBrowserPolicy?.mode==="off";
+ const tools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(ctx.memory), computerUseToolEnabled(ctx.workspace.getPreferences(), agent.activeEngine), assistantToolsEnabled(ctx.workspace.getPreferences(), agent.id), managedBrowserOff),PONDEROSA_HISTORY_TOOL],policy);
+ const ordinary=providerToolContractHash(tools,communicationV3SessionPrompt(managedBrowserOff));
  const toolHash=policy.restrictedCapabilityIds.length?hash({tools:ordinary,restrictions}):ordinary;
  const scopeKey=ctx.coordinationV3.runScopeKey(boundary.executionId,agent.id);
  if(!scopeKey||!(scopeKey===`agent:${agent.id}`||scopeKey===`conversation:${agent.conversationId}`))throw Error('The saved context scope is unavailable; the working folder was retained.');

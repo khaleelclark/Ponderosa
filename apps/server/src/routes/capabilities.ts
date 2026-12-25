@@ -11,6 +11,7 @@ interface Context {
  workspace:WorkspaceStore;
  publishWorkspaceSince(cursor:number):void;
  store:AgentStore;branches:BranchStore;engines:ReadonlyMap<string,EngineRegistration>;dataDir:string;localMemoryEnabled:boolean;
+ managedBrowserOff?:boolean;
  computerUseAvailable?():boolean;
  providerEnabled(id:string):boolean;
  discoverCapabilities(projectId:string,cwd:string,adapter:Adapter,model:string|undefined,refresh:boolean,waitForRefresh?:boolean):Promise<EngineCapabilities>;
@@ -20,7 +21,7 @@ interface Context {
 /** One operator contract for both products; runtime authority stays in CapabilityPolicyStore. */
 export function registerCapabilityRoutes(app:FastifyInstance,context:Context):void {
  const {store,branches,engines}=context,policies=new CapabilityPolicyStore(store.sqlite);
- const tools=new Map(providerDynamicTools(context.localMemoryEnabled, true).map(tool=>[tool.name,tool]));
+ const tools=new Map(providerDynamicTools(context.localMemoryEnabled, true, false, context.managedBrowserOff).map(tool=>[tool.name,tool]));
  const selectionsFor=(scope:Scope)=>{
   let partial=false;
   const selections=new Map<string,{projectId:string;cwd:string;engineId:string;model?:string}>();
@@ -66,7 +67,7 @@ export function registerCapabilityRoutes(app:FastifyInstance,context:Context):vo
   const entries:CapabilityCatalogEntry[]=BUILT_IN_CAPABILITIES.filter(item=>scope.product==='branches'||item.categoryId!=='workflow').map(item=>{
    const memory=item.id===CAPABILITY_IDS.memoryRead||item.id===CAPABILITY_IDS.memoryWrite;
    const desktop=item.id===CAPABILITY_IDS.computerUse;
-   const reason=desktop&&!context.computerUseAvailable?.()?"No supported Computer Use driver and Codex provider are available on this Engine.":memory&&!context.localMemoryEnabled?'Local Memory is not configured on this Engine.':item.categoryId!=='workflow'&&!hasProvider?'No installed, enabled provider is available for this scope.':undefined;
+   const reason=item.id===CAPABILITY_IDS.browserInteract&&context.managedBrowserOff?'Managed browsing is disabled on this installation.':desktop&&!context.computerUseAvailable?.()?"No supported Computer Use driver and Codex provider are available on this Engine.":memory&&!context.localMemoryEnabled?'Local Memory is not configured on this Engine.':item.categoryId!=='workflow'&&!hasProvider?'No installed, enabled provider is available for this scope.':undefined;
    const includedTools=(item.runtimeToolNames??[]).flatMap(name=>{const tool=tools.get(name);return tool?[{name,description:tool.description}]:[]});
    if(item.id===CAPABILITY_IDS.managedAgentCreate){const manage=tools.get('ponderosa_manage');if(manage)includedTools.push({name:manage.name,description:`Only its create_agent operation is controlled here. ${manage.description}`})}
    return {...item,available:!reason,...(reason?{unavailableReason:reason}:{}),includedTools,...(!includedTools.length?{toolDetailsReason:item.id===CAPABILITY_IDS.filesystemWrite?'Enforced by the provider’s filesystem sandbox or denied native tools. The provider does not advertise a complete native tool inventory.':item.categoryId==='workflow'?'Enforced at workflow Step boundaries.':reason??'No tool definitions are currently reported.'}:{})};

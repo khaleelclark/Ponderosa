@@ -72,6 +72,7 @@ import {
   communicationV3SessionPrompt,
   communicationV3Prompt,
   providerDynamicTools,
+  runtimeToolsRequireManagedBrowser,
   assistantToolsEnabled,
   computerUseToolEnabled,
   retainedRuntimeTools,
@@ -278,6 +279,7 @@ export async function prepareAgentRun(
     throw contextRecoveryRequired("An explicit context recovery hold is active; no provider input is authorized.");
   }
 
+  const managedBrowserOff = opts.managedBrowserPolicy?.mode === "off";
   const folderTransition=await prepareWorkingCopyTransition({...runContext,memory,
     drainRuntime:async(id,projectId)=>{await reconcileAgentRuntimeAuthority(id);const runtime=reusableRuntime(id);
       if(runtime)await teardownPersistentRuntime(id,runtime,"working-folder handoff committed",projectId);}},originalAgent,v3SchedulerRunId,v3FencingToken);
@@ -320,6 +322,15 @@ export async function prepareAgentRun(
     SELECT source.activation_id,source.source_id FROM scheduler_run_activations attached
     JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='assistant_memory_refresh'
     WHERE attached.run_id=?`).get(runId) as {activation_id:string;source_id:string}|undefined : undefined;
+  const browserRefreshSource = internalV3Dispatch && managedBrowserOff ? store.sqlite.prepare(`
+    SELECT source.activation_id,source.source_id FROM scheduler_run_activations attached
+    JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='managed_browser_refresh'
+    WHERE attached.run_id=?`).get(runId) as {activation_id:string;source_id:string}|undefined : undefined;
+  const browserRefresh = browserRefreshSource && JSON.parse(browserRefreshSource.source_id) as {
+    sourceRunId:string;sourceFence:number;sessionId:string;contractHash:string;targetHash:string;
+    targetSystemPromptCompatibilityHash:string;targetModel:string;targetEffort?:string;targetSpeed:string;
+    memoryOrigin?:string;memorySignature?:string;
+  }|undefined;
   const historyFloor = store.assistantMemoryHistoryFloor(agent.id,project.id);
   const afterHistoryFloor = (message:{communicationEventId?:string}) =>
     afterAssistantMemoryHistoryFloor(store,project.id,historyFloor,message.communicationEventId);
@@ -521,13 +532,15 @@ export async function prepareAgentRun(
     throw new Error('Access changed during context transition; the original work remains queued.');
   const retainedHandoffTools=acceptedHandoffPacket?.sourceManifest.schemaVersion===3?retainedRuntimeTools(acceptedHandoffPacket.sourceManifest.normalRuntimeContract):undefined;
   if(transitionActivation?.kind==='context_rollover_handoff'&&!retainedHandoffTools)throw new Error('The saved handoff tool contract is unavailable; original context remains retained.');
+  if (managedBrowserOff && retainedHandoffTools && runtimeToolsRequireManagedBrowser(retainedHandoffTools))
+    throw contextRecoveryRequired("This pending handoff requires the retired managed browser contract. Its original input and context remain saved for review.");
   const assistantSpeakerAtPreparation = assistantToolsEnabled(workspace.getPreferences(), agent.id);
   const availableRuntimeTools: RuntimeDynamicToolSpec[] = retainedHandoffTools??filterRuntimeToolsForCapabilities([
-    ...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId), assistantSpeakerAtPreparation),
+    ...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId), assistantSpeakerAtPreparation, managedBrowserOff),
     PONDEROSA_HISTORY_TOOL,
   ],capabilityPolicy);
-  const targetRuntimeTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId), assistantToolsEnabled(workspace.getPreferences(), agent.id)),PONDEROSA_HISTORY_TOOL],targetCapabilityPolicy);
-  const communicationPrompt = communicationV3SessionPrompt();
+  const targetRuntimeTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(workspace.getPreferences(), runtimeEngineId), assistantToolsEnabled(workspace.getPreferences(), agent.id), managedBrowserOff),PONDEROSA_HISTORY_TOOL],targetCapabilityPolicy);
+  const communicationPrompt = communicationV3SessionPrompt(managedBrowserOff);
   const environmentFacts = await runtimeEnvironmentFacts({ cwd: workingCopy.rootPath, agentId: agent.id, allowedImportRoots: runContext.opts.allowedImportRoots });
   const environmentPrompt = environmentFactsPrompt(environmentFacts);
   const availableRuntimeToolNames = availableRuntimeTools.map((tool) => tool.name);
@@ -785,8 +798,36 @@ export async function prepareAgentRun(
       throw new PromptContractAdmissionChanged("The exact memory retirement receipt no longer matches.");
     memoryRefreshProof=proof.isCurrent;
   }
+  const assertBrowserRefreshCurrent = browserRefresh ? () => {
+    const lease = coordinationV3.activeAgentRun(agent.id);
+    const saved = store.resumeSessionState(agent.id);
+    if (!acceptedState || !browserRefreshSource || transitionActivation ||
+        preflightActiveRollover || providerSwitch || pauseRecovery || folderTransition || memoryRefresh ||
+        coordinationV3.activeContextRollover(agent.id) || coordinationV3.contextRecovery.active(agent.id) ||
+        routingConversationId !== agent.conversationId || schedulerRunScopeKey !== `conversation:${agent.conversationId}` ||
+        manifestActivationIds.length !== 1 || manifestActivationIds[0] !== browserRefreshSource.activation_id ||
+        lease?.id !== runId || lease.fencingToken !== v3FencingToken ||
+        saved?.sessionId !== browserRefresh.sessionId || saved.toolContractHash !== browserRefresh.contractHash ||
+        runtimeEngineId !== agent.activeEngine || effectiveModel !== browserRefresh.targetModel ||
+        effectiveEffort !== browserRefresh.targetEffort || (effectiveSpeed ?? 'standard') !== browserRefresh.targetSpeed ||
+        providerToolHash !== browserRefresh.targetHash ||
+        runtimePromptCompatibilityHash(currentSystemPrompt) !== browserRefresh.targetSystemPromptCompatibilityHash ||
+        !store.sqlite.prepare(`SELECT 1 FROM scheduler_runs source WHERE source.id=? AND source.fencing_token=?
+          AND source.agent_id=? AND source.project_id=? AND source.scope_key=? AND source.provider_session_id=?
+          AND source.status='completed' AND source.prompt_injection_state='injected'
+          AND NOT EXISTS(SELECT 1 FROM scheduler_runs other WHERE other.agent_id=source.agent_id
+            AND other.fencing_token>source.fencing_token AND other.id<>? AND other.prompt_injection_state<>'not_injected')
+          AND NOT EXISTS(SELECT 1 FROM provider_operation_outbox operation JOIN scheduler_runs owner ON owner.id=operation.run_id
+            WHERE owner.agent_id=source.agent_id AND operation.state<>'completed')`)
+          .get(browserRefresh.sourceRunId,browserRefresh.sourceFence,agent.id,project.id,schedulerRunScopeKey,browserRefresh.sessionId,runId) ||
+        (memory && (!browserRefresh.memoryOrigin || !browserRefresh.memorySignature ||
+          !memory.transitionAuthorizationStillValid(agent.id,agent.conversationId,browserRefresh.memoryOrigin,
+            browserRefresh.sourceRunId,runId,browserRefresh.memorySignature)))) {
+      throw new PromptContractAdmissionChanged("The saved work or authority changed during the managed browser contract refresh.");
+    }
+  } : undefined;
   const requestContextRollover = Boolean(
-    internalV3Dispatch && (v3FreshProviderSession || freshSpecialist || (workflowRefresh || incompatibleHandoff || memoryRefresh) && acceptedState) && !pauseRecovery,
+    internalV3Dispatch && (v3FreshProviderSession || freshSpecialist || (workflowRefresh || incompatibleHandoff || memoryRefresh || browserRefresh) && acceptedState) && !pauseRecovery,
   );
   const nativeAdapter = [CodexAdapter.prototype, ClaudeAdapter.prototype].includes(Object.getPrototypeOf(engine.adapter)) &&
     !Object.hasOwn(engine.adapter, 'openSession');
@@ -910,9 +951,11 @@ export async function prepareAgentRun(
     // Scope/privacy changes retire opaque context; a new same-scope Request
     // alone is compatible. Close only idle owned runtime authority.
     const staleRuntime = reusableRuntime(agent.id);
-    if (workflowRefresh || incompatibleHandoff || memoryRefresh) {
+    if (workflowRefresh || incompatibleHandoff || memoryRefresh || browserRefresh) {
+      assertBrowserRefreshCurrent?.();
       if (staleRuntime) await teardownPersistentRuntime(agent.id, staleRuntime, "canonical context refresh", project.id);
       await runContext.providerProcessAuthority.terminateAgents(new Set([agent.id]),"canonical context refresh");
+      assertBrowserRefreshCurrent?.();
       const lease = coordinationV3.activeAgentRun(agent.id);
       if (lease?.id !== runId || lease.fencingToken !== v3FencingToken ||
           store.resumeSessionId(agent.id) !== acceptedState?.sessionId ||
@@ -928,10 +971,10 @@ export async function prepareAgentRun(
     }
     scheduledSessionRollovers.delete(agent.id);
     // Keep the old pointer through pre-submission failures; the verified fresh turn replaces it.
-    if (!independentWorkflowRefresh && !memoryRefresh) clearAgentResumeSession(agent.id, "request_context_rollover");
+    if (!independentWorkflowRefresh && !memoryRefresh && !browserRefresh) clearAgentResumeSession(agent.id, "request_context_rollover");
     organizationEnvelopeStates.delete(agent.id);
     resumeSessionState = undefined;
-    if (staleRuntime && !workflowRefresh && !incompatibleHandoff && !memoryRefresh) await teardownPersistentRuntime(agent.id, staleRuntime, "request context rollover", project.id);
+    if (staleRuntime && !workflowRefresh && !incompatibleHandoff && !memoryRefresh && !browserRefresh) await teardownPersistentRuntime(agent.id, staleRuntime, "request context rollover", project.id);
   } else if (resumeSessionState && resumeSessionState.toolContractHash !== effectiveRuntimeSessionContractHash &&
       !(retainedVerifiedContext = canRetainRuntimeSettings())) {
     if (ownsFrozenHandoff) throw new Error("context rollover handoff contract changed; original accepted context retained");
@@ -979,7 +1022,7 @@ export async function prepareAgentRun(
   const assertRetainedContextPolicy=(ordinaryAdmission = false)=>{
     const current=store.getAgent(agent.id),currentProject=current?store.getChatContext(current.conversationId):undefined,preferences=workspace.getPreferences();
     const currentPolicy=new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id,runId);
-    const currentTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(preferences, runtimeEngineId), assistantToolsEnabled(preferences, agent.id)),PONDEROSA_HISTORY_TOOL],currentPolicy);
+    const currentTools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(opts.localMemory), computerUseToolEnabled(preferences, runtimeEngineId), assistantToolsEnabled(preferences, agent.id), managedBrowserOff),PONDEROSA_HISTORY_TOOL],currentPolicy);
     const currentRestrictions=runtimeRestrictions(currentPolicy,runtimeEngineId);
     const saved=store.resumeSessionState(agent.id);
     const updatedNativeSnapshot = saved?.sessionId === resumeSessionState?.sessionId &&
@@ -1008,7 +1051,7 @@ export async function prepareAgentRun(
        runtimePromptCompatibilityHash(runtimeSystemPrompt(current,managedRules))!==runtimePromptCompatibilityHash(currentSystemPrompt) ||
        current.workingCopy.state!=='ready' || current.workingCopy.id!==workingCopy.id ||
        current.workingCopy.rootPath!==workingCopy.rootPath ||
-       (!(memoryRefresh && saved?.sessionId===acceptedState?.sessionId && saved?.toolContractHash===acceptedState?.toolContractHash) &&
+       (!((memoryRefresh || browserRefresh) && saved?.sessionId===acceptedState?.sessionId && saved?.toolContractHash===acceptedState?.toolContractHash) &&
          !(independentWorkflowRefresh && saved?.sessionId===workflowSession?.sessionId &&
            saved?.toolContractHash===workflowSession?.toolContractHash) &&
          !updatedNativeSnapshot && !switchSnapshotMatches && !(saved?.sessionId===(settingsTransition?preflightResumeSessionState?.sessionId:resumeSessionState?.sessionId) &&
@@ -2213,6 +2256,12 @@ export async function prepareAgentRun(
     assertIndependentWorkflowRefresh: independentWorkflowRefresh ? (openedSessionId?:string) => {
       if (openedSessionId===workflowSession?.sessionId || !workflowProofCurrent()) throw new PromptContractAdmissionChanged("The independent workflow evidence changed before provider submission.");
       assertRetainedContextPolicy();
+    } : undefined,
+    assertBrowserRefresh: browserRefresh && assertBrowserRefreshCurrent ? (openedSessionId?:string) => {
+      if (openedSessionId === browserRefresh.sessionId)
+        throw new PromptContractAdmissionChanged("Managed browser contract refresh requires a distinct provider session.");
+      assertBrowserRefreshCurrent();
+      assertRetainedContextPolicy(true);
     } : undefined,
     assertRetainedContextPolicy:retainedVerifiedContext||voiceInput&&resumeSessionId?assertRetainedContextPolicy:undefined,
     assertSettingsTransitionPolicy,
