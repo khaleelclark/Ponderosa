@@ -54,6 +54,8 @@ export type PocketVoiceStatus =
 
 export interface WorkspacePreferencesDto {
   assistantTimeZone?: string;
+  /** Effective installation policy. Older servers omit this read-only field. */
+  managedBrowserEnabled?: boolean;
   /** Operator opt-in for Computer Use on this Engine host. */
   computerUseEnabled?: boolean;
   /** Explicit operator consent to capture and control the signed-in Mac desktop. */
@@ -264,7 +266,7 @@ export interface UploadedOperatorAvatarDto {
   url: string;
 }
 
-export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt" | "pocketVoiceAvailable" | "pocketVoiceStatus">> & {
+export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt" | "pocketVoiceAvailable" | "pocketVoiceStatus" | "managedBrowserEnabled">> & {
   /** Required compare-and-swap revision when replacing folder preferences. */
   projectFoldersRevision?: number;
   chatFoldersRevision?: number;

@@ -261,6 +261,11 @@ export function ProjectShell({
     const onClose = assistant ? onCloseBrowserOverlay! : () => navigate(browserRoute.conversationId
       ? { kind: "conversation", projectId, conversationId: browserRoute.conversationId }
       : browserRoute.agentId ? { kind: "agent", projectId, agentId: browserRoute.agentId } : { kind: "home" });
+    if (projectBrowser.managedBrowserOff) return <Box sx={{ p: 2 }}>
+      <Alert severity="info" action={<Button onClick={onClose}>{backLabel}</Button>}>
+        {projectBrowser.managedBrowserChecking ? "Checking Browser availability…" : "Ponderosa Browser is unavailable on this Engine."}
+      </Alert>
+    </Box>;
     return browserRoute.agentId && browserRoute.runId ? (
       <RecoverableLazyRoute key={`agent-browser:${browserRoute.agentId}:${browserRoute.runId}`} load={loadAgentBrowserDialog}
         componentProps={{ projectId, conversationId: browserRoute.conversationId ?? browserAgent?.conversationId,
@@ -310,7 +315,7 @@ export function ProjectShell({
         healthByAgentId={healthByAgentId}
         projectAgents={agents}
         onOpenProject={() => navigate({ kind: "home" })}
-        onOpenProjectBrowser={() => projectBrowser.open()}
+        onOpenProjectBrowser={projectBrowser.managedBrowserOff ? undefined : () => projectBrowser.open()}
         onOpenAgent={openAgent}
         onOpenVoiceReply={openVoiceReply}
         onOpenProviderError={openProviderError}
@@ -319,7 +324,7 @@ export function ProjectShell({
             onResourceDeleted?.({ kind: "agent", projectId, agentId }),
           )}
         onOpenReview={openAgentReview}
-        onOpenBrowser={(agentId, runId) => projectBrowser.openAgent?.(agentId, runId)}
+        onOpenBrowser={projectBrowser.managedBrowserOff ? undefined : projectBrowser.openAgent}
         onOpenFileActivity={openAgentFileActivity}
         onNewAgent={(master, managerAgentId) => onCreate("agent", {
           projectId,
@@ -385,7 +390,7 @@ export function ProjectShell({
           },
           onOpenArtifact: (artifactId) => openProjectArtifact(route.agentId, artifactId),
           onOpenReview: (path, executionId) => navigate({ kind: "review", projectId, agentId: route.agentId, ...(path ? { path } : {}), ...(executionId ? { executionId } : {}), returnTo: routeToPath(route) }),
-          onOpenBrowser: (runId) => projectBrowser.openAgent?.(route.agentId, runId),
+          onOpenBrowser: projectBrowser.managedBrowserOff ? undefined : (runId) => projectBrowser.openAgent?.(route.agentId, runId),
           onNewSubagent: openNewSubagent,
           onDeleted: (deletedAgentIds) =>
           deletedAgentIds.forEach(agentId =>

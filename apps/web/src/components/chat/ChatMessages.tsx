@@ -207,7 +207,7 @@ function ChatLink({ href, children, previewScope, projectId, fileScope, openWebL
   if (!link) return <a className="chat-text-navigation" href={href} download={/^\/api\/(?:branches\/engine\/)?projects\/[^/]+\/artifacts\/[^/?#]+\/download$/u.test(href) || undefined}>{children}</a>;
   const activate = (event: React.MouseEvent) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-    if (!link.loopback && projectBrowser.projectId) {
+    if (!link.loopback && projectBrowser.projectId && !projectBrowser.managedBrowserOff) {
       event.preventDefault(); projectBrowser.open(link.url.href); return;
     }
     if (!link.loopback) return;
@@ -232,7 +232,7 @@ function ChatLink({ href, children, previewScope, projectId, fileScope, openWebL
       target={!link.loopback || openWebLinksExternally ? "_blank" : undefined}
       rel={!link.loopback || openWebLinksExternally ? "noreferrer" : undefined}
       onClick={openWebLinksExternally ? undefined : activate}
-      onContextMenu={openWebLinksExternally ? undefined : event => { event.preventDefault(); setChooserOpen(true); setError(undefined); }}
+      onContextMenu={openWebLinksExternally || (projectBrowser.managedBrowserOff && !link.loopback) ? undefined : event => { event.preventDefault(); setChooserOpen(true); setError(undefined); }}
       aria-label={openWebLinksExternally ? undefined : `Open Link To ${link.destination}`}
       sx={{ display: "inline-flex", alignItems: "center", gap: .45, maxWidth: "100%", px: .5, borderRadius: .75, bgcolor: "action.hover", textDecoration: "none !important", verticalAlign: "middle" }}>
       <Box component="span" title={link.url.href} sx={{ minWidth: 0, maxWidth: "18rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{children}</Box>
@@ -243,7 +243,7 @@ function ChatLink({ href, children, previewScope, projectId, fileScope, openWebL
       <DialogContent><Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{link.url.href}</Typography>{error ? <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert> : null}</DialogContent>
       <DialogActions>
         <Button onClick={() => setChooserOpen(false)}>Cancel</Button>
-        {projectBrowser.projectId ? <Button onClick={() => { projectBrowser.open(link.url.href); setChooserOpen(false); }}>Open In Ponderosa</Button> : null}
+        {projectBrowser.projectId && !projectBrowser.managedBrowserOff ? <Button onClick={() => { projectBrowser.open(link.url.href); setChooserOpen(false); }}>Open In Ponderosa</Button> : null}
         {link.loopback && previewScope ? <Button disabled={opening} onClick={() => void openInside()}>Open Live App Preview</Button> : null}
         <Button component="a" href={link.url.href} target="_blank" rel="noopener noreferrer" onClick={() => setChooserOpen(false)} endIcon={<OpenInNewIcon />}>Open Externally</Button>
       </DialogActions>

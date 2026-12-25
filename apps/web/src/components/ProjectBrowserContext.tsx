@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useState } from "react";
 
 export interface ProjectBrowserRequest {
   url?: string;
@@ -7,6 +7,8 @@ export interface ProjectBrowserRequest {
 
 export interface ProjectBrowserContextValue {
   projectId?: string;
+  managedBrowserOff?: boolean;
+  managedBrowserChecking?: boolean;
   open(url?: string): void;
   openAgent?(agentId: string, runId: string): void;
 }
@@ -22,4 +24,11 @@ export const ProjectBrowserContext = createContext<ProjectBrowserContextValue>({
 
 export function useProjectBrowser(): ProjectBrowserContextValue {
   return useContext(ProjectBrowserContext);
+}
+
+// Preference events or old mutation responses can omit installation metadata.
+export function useManagedBrowserOff(value: boolean | undefined): boolean {
+  const [lastKnown, setLastKnown] = useState(value);
+  if (value !== undefined && value !== lastKnown) setLastKnown(value);
+  return (value ?? lastKnown) === false;
 }

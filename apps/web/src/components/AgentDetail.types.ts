@@ -49,7 +49,7 @@ export interface AgentDetailProps {
   onOpenMaster(conversationId: string): void;
   onOpenArtifact(artifactId: string): void;
   onOpenReview(path?: string, executionId?: string): void;
-  onOpenBrowser(runId: string): void;
+  onOpenBrowser?(runId: string): void;
   onNewSubagent(managerAgentId: string): void;
   onDeleted(deletedAgentIds: string[]): void;
   onAgentsDeleted(agentIds: string[]): void;

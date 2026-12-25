@@ -744,7 +744,7 @@ async function chatDropdownFixture({viewportWidth=1365}={}){
   '@tanstack/react-query':{useQueryClient:()=>queryClient,useQuery:options=>options.queryKey[0]==='branch-chat-owner'?{data:selected}:options.queryKey[0]==='project'?{data:{id:'p',name:'Fixture project',hostPath:'/synthetic/project'}}:{},useInfiniteQuery:options=>{queries.push(options);return options.queryKey.includes('search')?search:page}},
   '../ResourceSettingsContext':await import('../../apps/web/src/components/ResourceSettingsContext.tsx'),
   '../WorkspaceReadOnlyContext':await import('../../apps/web/src/components/WorkspaceReadOnlyContext.tsx'),
-  '../ProjectBrowserContext':await import('../../apps/web/src/components/ProjectBrowserContext.tsx'),
+  '../ProjectBrowserContext':{...await import('../../apps/web/src/components/ProjectBrowserContext.tsx'),useManagedBrowserOff:value=>value===false},
   '../PrimaryHeaderActions':await import('../../apps/web/src/components/PrimaryHeaderActions.tsx'),'../ProjectShell':{ProjectShell:'ProjectShell'},
   '../../hooks/queries':{useWorkspacePreferences:()=>({data:{}}),useWorkspacePreferencesWriter:()=>({}),useNotificationProjection:()=>({data:{conversations:{}}}),useRoutedAgent:()=>({}),useBranchChatOwner:()=>({data:selected}),useRoutedProject:()=>({data:{id:"p",name:"Fixture project",hostPath:"/synthetic/project"}})},'./BranchNavigation':{useBranchNavigationGuard:()=>()=>true,useBranchDraftGuard(){}},
   '../chatCreationAttempts':{readCreationAttempts:()=>[],sameCreationOwner:()=>false},'../../clientId':{createClientId:()=> 'intent'},'../../collections':await import('../../apps/web/src/collections.ts'),
@@ -1254,11 +1254,12 @@ test('Chat menu actions receive the persistent menu button and ignore closed or 
 test('collapsed Chat reuses its actions and usage callback while audit-only menus remain read-only',async()=>{
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/ConversationView.parts.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('chat.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
  let renderer;function find(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='renderCompactMenu')renderer=node.initializer.getText(ast);ts.forEachChild(node,find)}find(ast);assert.ok(renderer);
- const calls=[],scope={React,ChatOverflowMenu:()=>null,DataUsageOutlinedIcon:()=>null,LanguageIcon:()=>null,menuLabel:'Chat Settings And Actions',transcriptMarkdown:'kept transcript',transcriptTitle:'Chat',title:'Chat',transcriptFileName:value=>value+'.md',auditOnly:false,actionsDisabled:false,chatActions:[{label:'Chat Settings',onSelect:()=>calls.push('settings')}],onAction:action=>calls.push(action)};
+ const calls=[],scope={React,ChatOverflowMenu:()=>null,DataUsageOutlinedIcon:()=>null,LanguageIcon:()=>null,menuLabel:'Chat Settings And Actions',transcriptMarkdown:'kept transcript',transcriptTitle:'Chat',title:'Chat',transcriptFileName:value=>value+'.md',auditOnly:false,actionsDisabled:false,showBrowserAction:true,chatActions:[{label:'Chat Settings',onSelect:()=>calls.push('settings')}],onAction:action=>calls.push(action)};
  const read=()=>vm.runInNewContext(ts.transpile(renderer,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope),open=anchor=>calls.push(anchor),button={isConnected:true};let menu=read()(open);
  assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Open Browser','Chat Settings','Provider Usage']);for(const action of menu.props.actions)action.onSelect(button);
  assert.deepEqual(calls,['browser','settings',button]);assert.equal(menu.props.showExports,true);
  scope.actionsDisabled=true;assert.equal(read()(open).props.actions[0].disabled,true,'Browser stays disabled when Chat actions are guarded');
+ scope.showBrowserAction=false;menu=read()(open);assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Chat Settings','Provider Usage']);assert.equal(menu.props.showExports,true);
  scope.auditOnly=true;menu=read()(open);assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Provider Usage']);assert.equal(menu.props.showExports,false,'Execution inspection exposes neither Browser, mutation nor export actions');
 });
 

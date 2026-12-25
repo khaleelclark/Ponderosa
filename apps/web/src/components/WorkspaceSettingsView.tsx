@@ -1,3 +1,4 @@
+import { useManagedBrowserOff } from "./ProjectBrowserContext";
 import { ComputerUseSettings } from "./ComputerUse";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import {createClientId} from "../clientId";
@@ -202,11 +203,12 @@ function GeneralSettingsSection({
       : parsedRolloverFraction < 0.3 || parsedRolloverFraction > 0.95
         ? "Enter a value from 0.3 to 0.95."
         : undefined;
+  const managedBrowserOff = useManagedBrowserOff(preferences.managedBrowserEnabled);
   const rolloverValuesValid =
     rolloverTokensError === undefined && rolloverFractionError === undefined;
   return (
     <Stack spacing={0} className="settings-groups">
-      <ComputerUseSettings />
+      <ComputerUseSettings managedBrowserOff={managedBrowserOff} />
       <Paper component="section" variant="outlined" className="settings-appearance" sx={{ p: 2.5 }}>
         <Typography variant="h6" component="h2" fontWeight={650} sx={{ mb: 1.5 }}>
           Appearance
