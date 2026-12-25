@@ -357,11 +357,15 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
       throw new ProviderAdapterBoundaryError(adapter.id, "read engine configuration", error);
     }
   };
-  let codexUsageDisableGeneration = 0;
-  const invalidateDisabledProviderUsage = (id: string): void => {
-    if (id !== "codex") return;
-    codexUsageDisableGeneration++;
-    providerUsage.invalidateUnavailable(id);
+  const providerAvailabilityGenerations = new Map<string, number>();
+  const captureProviderAvailability = (id: string): (() => boolean) => {
+    const generation = providerAvailabilityGenerations.get(id);
+    return () => providerAvailabilityGenerations.get(id) === generation;
+  };
+  const providerAvailabilityChanged = (id: string, enabled: boolean): void => {
+    providerAvailabilityGenerations.set(id, (providerAvailabilityGenerations.get(id) ?? 0) + 1);
+    if (enabled) engineAuthStatuses.resetObservation(id);
+    else if (id === "codex") providerUsage.invalidateUnavailable(id);
   };
   const withProviderUsageTarget = async <T>(
     registration: EngineRegistration,
@@ -370,14 +374,14 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     const { adapter } = registration;
     const id = adapter.id;
     const enabled = providerEnabled(id);
-    const generation = codexUsageDisableGeneration;
+    const availabilityIsCurrent = captureProviderAvailability(id);
     const auth = !providerDiscoveryEnabled(id) ? { authenticated: false } : registration.authStatus
       ? await engineAuthStatuses.get(id, registration.authStatus)
       : { authenticated: true, detail: "authenticated provider" };
-    const disabledDuringRead = id === "codex" && generation !== codexUsageDisableGeneration;
-    if (!enabled || disabledDuringRead || !auth.authenticated) {
+    const configurationChanged = !availabilityIsCurrent();
+    if (!enabled || configurationChanged || !auth.authenticated) {
       // A late auth waiter must not start collection or invalidate newer data.
-      if (!disabledDuringRead && (id !== "codex" || (enabled && auth.status !== "unknown"))) {
+      if (!configurationChanged && (id !== "codex" || (enabled && auth.status !== "unknown"))) {
         providerUsage.invalidateUnavailable(id);
       }
       return read({
@@ -1046,7 +1050,8 @@ export function createEngineControlPlane(context: EngineControlPlaneContext) {
     markEngineModelUnavailable,
     providerUsageCenter,
     providerUsageState,
-    invalidateDisabledProviderUsage,
+    captureProviderAvailability,
+    providerAvailabilityChanged,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
     reportProviderAccountChanged,

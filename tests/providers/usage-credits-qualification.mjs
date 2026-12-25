@@ -348,6 +348,14 @@ try {
         await page.getByText('Unlimited',{exact:true}).waitFor();
         await page.getByText(/eligible additional Codex usage/).waitFor();
         console.log(JSON.stringify({sameAccountStale:true,staleCreditExpiry:true,changedAccountCleared:true,zeroAndNegative:true,unlimited:true}));
+      }
+      if(!phone){
+        const togglePath=product==='Ponderosa'?'/api/workspace/preferences':'/api/engines/codex';
+        const toggle=enabled=>api('PATCH',togglePath,togglePath==='/api/engines/codex'
+          ?{enabled}:{providerAvailability:{codex:enabled}});
+        if(product==='Branches')await openUsage();
+        const oldBalance=page.getByText(product==='Ponderosa'?'Unlimited':'1,234.57',{exact:true});
+        await oldBalance.waitFor();
         const cutoffBeforeDisable=(await codexState()).creditsObservation;
         const oldUsage=Promise.withResolvers();
         const beforeOldUsage=reads.codex;
@@ -355,10 +363,10 @@ try {
         try {
           await api('POST','/api/provider-usage/codex/refresh');
           await until(()=>reads.codex===beforeOldUsage+1,'pre-disable usage collection');
-          await api('PATCH','/api/engines/codex',{enabled:false});
-          await page.getByText('Unlimited',{exact:true}).waitFor({state:'hidden',timeout:5_000});
+          await toggle(false);
+          await oldBalance.waitFor({state:'hidden',timeout:5_000});
           assert.equal(await creditLabel.count(),0);
-          await api('PATCH','/api/engines/codex',{enabled:true});
+          await toggle(true);
         } finally {
           usageHold=undefined;
           oldUsage.resolve();
@@ -369,7 +377,7 @@ try {
         },'pre-disable usage settles');
         assert.equal(afterOldUsage.data?.credits,undefined,'old usage cannot reappear after re-enable');
         assert.equal(afterOldUsage.data?.rateLimitReachedType,undefined);
-        assert.equal(await page.getByText('Unlimited',{exact:true}).count(),0);
+        assert.equal(await oldBalance.count(),0);
         unlimited=false; balance='15.25';
         await prime('codex');
         const freshUsage=await codexState();
@@ -378,8 +386,7 @@ try {
         assert.ok(freshUsage.creditsObservation.order>cutoffBeforeDisable.order);
         await reconnect();
         await page.getByText('15.25',{exact:true}).waitFor();
-        console.log(JSON.stringify({disableClearedMountedProof:true,oldUsageRejectedAfterReenable:true,freshSameAccountProof:true}));
-
+        console.log(JSON.stringify({togglePath,disableClearedMountedProof:true,oldUsageRejectedAfterReenable:true,freshSameAccountProof:true}));
       }
       assert.deepEqual(errors,[]);
       assert.equal(turns,0);

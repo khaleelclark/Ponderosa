@@ -47,7 +47,7 @@ interface WorkspacePreferenceRoutesContext {
   cachedModelOptions(adapter: EngineRegistration["adapter"], projectId?: string): ModelOption[] | undefined;
   applyOperatorModelOptions(): void;
   publishWorkspaceSince(cursor: number): void;
-  setMaxConcurrentRuns(maxConcurrentRuns: number): void;
+  updateWorkspacePreferences: WorkspaceStore["updatePreferences"];
   clearAgentResumeSession(agentId: string, reason: string): void;
   persistentRuntimeForTermination(agentId: string): PersistentRuntime | undefined;
   teardownPersistentRuntime(
@@ -72,7 +72,7 @@ export function registerWorkspacePreferenceRoutes(
     cachedModelOptions,
     applyOperatorModelOptions,
     publishWorkspaceSince,
-    setMaxConcurrentRuns,
+    updateWorkspacePreferences,
   } = context;
   const catalogOperatorAvatarIds = new Set([
     "default-user",
@@ -289,8 +289,7 @@ export function registerWorkspacePreferenceRoutes(
     if(patch.branchFolders!==undefined&&patch.branchFoldersRevision!==previousPreferences.revision)return reply.code(409).send({error:'Branch folders changed; refresh and reapply the folder action.'});
     if(patch.branchFolders?.some(folder=>folder.branchIds.some(id=>!store.sqlite.prepare('SELECT 1 FROM branches WHERE id=? AND deleting=0').get(id))))return reply.code(400).send({error:'A Branch in this folder is unavailable. Refresh and retry.'});
     delete patch.branchFoldersRevision;
-    const cursor = workspace.cursor();
-    const preferences = workspace.updatePreferences(mergeProductPreferencePatch(store,previousPreferences,patch,requestProduct(request)));
+    const preferences = updateWorkspacePreferences(mergeProductPreferencePatch(store,previousPreferences,patch,requestProduct(request)));
     // The store owns normalization; compare only fields delivered in the prompt.
     const globalInstructionsChanged = preferences.globalInstructions.trim() !== previousPreferences.globalInstructions.trim();
     const profileChanged = preferences.profile.displayName !== previousPreferences.profile.displayName ||
@@ -299,10 +298,6 @@ export function registerWorkspacePreferenceRoutes(
       applyOperatorModelOptions();
       for (const entry of engineModelCatalogCache.values()) entry.expiresAt = 0;
     }
-    if (preferences.maxConcurrentAgentRuns !== previousPreferences.maxConcurrentAgentRuns) {
-      setMaxConcurrentRuns(preferences.maxConcurrentAgentRuns);
-    }
-    publishWorkspaceSince(cursor);
     if (globalInstructionsChanged || profileChanged) for (const project of store.listProjects()) for (const agent of store.listAgents(project.id)) {
       organizationEnvelopeStates.delete(agent.id);
       // Keep the accepted context: scheduler admission bridges changed prompt

@@ -42,7 +42,7 @@ interface OperationalNotificationInput {
 interface EngineRoutesContext {
   engines: ReadonlyMap<string, EngineRegistration>;
   store: Pick<AgentStore, "getAgent" | "getProject" | "resumeSessionState">;
-  workspace: Pick<WorkspaceStore, "cursor" | "getPreferences" | "updatePreferences">;
+  workspace: Pick<WorkspaceStore, "getPreferences">;
   engineDto(registration: EngineRegistration, refreshModels?: boolean): Promise<EngineDto>;
   resourceAdmissionHeld?(): Promise<boolean>;
   providerUsageCenter(refresh: "none" | "stale"): Promise<ProviderUsageCenterDto>;
@@ -50,10 +50,10 @@ interface EngineRoutesContext {
     registration: EngineRegistration,
     refresh: "none" | "stale" | "force",
   ): Promise<ProviderUsageStateDto>;
-  invalidateDisabledProviderUsage(id: string): void;
-  publishWorkspaceSince(cursor: number): void;
+  updateWorkspacePreferences: WorkspaceStore["updatePreferences"];
+  captureProviderAvailability(id: string): () => boolean;
   notifyScheduler(): void;
-  authStatuses: Pick<EngineAuthStatusCache, "invalidate" | "get" | "resetObservation">;
+  authStatuses: Pick<EngineAuthStatusCache, "invalidate" | "get">;
   availability: Pick<EngineAvailabilityStore, "denial" | "record">;
   createOperationalNotification(input: OperationalNotificationInput): unknown;
   resolveOperationalNotification(dedupeKey: string): void;
@@ -98,8 +98,8 @@ export function registerEngineRoutes(
     engineDto,
     providerUsageCenter,
     providerUsageState,
-    invalidateDisabledProviderUsage,
-    publishWorkspaceSince,
+    updateWorkspacePreferences,
+    captureProviderAvailability,
     notifyScheduler,
     authStatuses,
     availability,
@@ -168,18 +168,12 @@ export function registerEngineRoutes(
       if (typeof request.body?.enabled !== "boolean") {
         return reply.code(400).send({ error: "enabled must be a boolean" });
       }
-      const cursor = workspace.cursor();
-      const wasDisabled = workspace.getPreferences().providerAvailability[request.params.id] === false;
-      workspace.updatePreferences({
+      updateWorkspacePreferences({
         providerAvailability: {
           ...workspace.getPreferences().providerAvailability,
           [request.params.id]: request.body.enabled,
         },
       });
-      if (request.body.enabled && wasDisabled) authStatuses.resetObservation(request.params.id);
-      publishWorkspaceSince(cursor);
-      if (!request.body.enabled && !wasDisabled) invalidateDisabledProviderUsage(request.params.id);
-      if (request.body.enabled && wasDisabled) notifyScheduler();
       allowProviderWait(request);
       return engineDto(registration);
     },
@@ -194,8 +188,10 @@ export function registerEngineRoutes(
       const current = rechecks.get(request.params.id);
       if (current) return current;
       const operationStartedAt = new Date().toISOString();
+      const availabilityIsCurrent = captureProviderAvailability(request.params.id);
+      const canRecheck = () => availabilityIsCurrent() && workspace.getPreferences().providerAvailability[request.params.id] !== false;
       const operation = (async (): Promise<EngineDto> => {
-      if (workspace.getPreferences().providerAvailability[request.params.id] === false || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.()) return engineDto(registration);
+      if (!canRecheck() || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.() || !canRecheck()) return engineDto(registration);
       authStatuses.invalidate(request.params.id);
       let auth: EngineAuthStatus;
       try {
@@ -205,12 +201,12 @@ export function registerEngineRoutes(
       } catch {
         return engineDto(registration);
       }
-      if (!auth.authenticated || auth.diagnosticFailure || workspace.getPreferences().providerAvailability[request.params.id] === false) {
+      if (!auth.authenticated || auth.diagnosticFailure || !canRecheck()) {
         return engineDto(registration);
       }
       if (!registration.availabilityProbe) {
         const refreshed = await engineDto(registration, true);
-        if (refreshed.intakeReady) {
+        if (refreshed.intakeReady && canRecheck()) {
           resolveOperationalNotification(`provider:${request.params.id}:unavailable`);
           notifyScheduler();
         }
@@ -230,6 +226,7 @@ export function registerEngineRoutes(
           detail: publicProviderExceptionResponse(error, "unavailable").error,
         };
       }
+      if (!canRecheck()) return engineDto(registration);
       const evidence = availability.record({
         engineId: request.params.id,
         available: result.available,

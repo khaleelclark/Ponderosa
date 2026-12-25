@@ -13,6 +13,7 @@ import type {
   AssetDto,
   ResolveDecisionRequest,
   GlobalChatSearchResponseDto,
+  UpdateWorkspacePreferencesRequest,
 } from "@ponderosa/core";
 import type { FastifyInstance } from "fastify";
 import {
@@ -104,7 +105,7 @@ type ApplicationRoutesContext =
     "attachmentDeletionInProgress" | "conversationDeletionInProgress" |
     "deploymentDraining" | "assetMetadata" |
     "assetReconciliationInProgress" | "workingCopies"> &
-  Parameters<typeof registerWorkspacePreferenceRoutes>[1] &
+  Omit<Parameters<typeof registerWorkspacePreferenceRoutes>[1], "updateWorkspacePreferences"> &
   Parameters<typeof registerNotificationListRoute>[1] &
   Omit<Parameters<typeof registerPushRoutes>[1], "configuration"> &
   Omit<Parameters<typeof registerStreamRoutes>[1],
@@ -119,7 +120,7 @@ type ApplicationRoutesContext =
   Omit<Parameters<typeof registerEngineRoutes>[1],
     "authStatuses" | "availability" | "projectDeletionInProgress" |
     "discoverModelCatalog" | "validateModel" | "discoverCapabilities" |
-    "readCapabilities"> & {
+    "readCapabilities" | "updateWorkspacePreferences"> & {
     serverContext: ServerContext;
     registerLinkPreviewRoutes(app: FastifyInstance): void;
     agentWorkProjection: Parameters<typeof registerAgentWorkRoutes>[1]["projection"];
@@ -152,7 +153,8 @@ type ApplicationRoutesContext =
     isDeploymentDraining(): boolean;
     notifyScheduler(): void;
     runtimeElicitations: RuntimeElicitationBroker;
-    setMaxConcurrentRuns: Parameters<typeof registerWorkspacePreferenceRoutes>[1]["setMaxConcurrentRuns"];
+    setMaxConcurrentRuns(maxConcurrentRuns: number): boolean;
+    providerAvailabilityChanged(id: string, enabled: boolean): void;
     pocketVoice: Parameters<typeof registerWorkspacePreferenceRoutes>[1]["pocketVoice"];
   };
 
@@ -296,7 +298,8 @@ export function registerApplicationRoutes(
     markEngineModelUnavailable,
     providerUsageCenter,
     providerUsageState,
-    invalidateDisabledProviderUsage,
+    captureProviderAvailability,
+    providerAvailabilityChanged,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
     reportProviderAccountChanged,
@@ -746,12 +749,33 @@ registerAgentMessageRunRoute(app, {
   workingCopies,
 });
 
+const updateWorkspacePreferences = (patch: UpdateWorkspacePreferencesRequest) => {
+  const previous = workspace.getPreferences();
+  const cursor = workspace.cursor();
+  const updated = workspace.updatePreferences(patch);
+  // Publish the saved preferences before a derived credit cutoff advances the stream.
+  publishWorkspaceSince(cursor);
+  let providerReenabled = false;
+  if (patch.providerAvailability !== undefined) {
+    for (const id of engines.keys()) {
+      const enabled = updated.providerAvailability[id] !== false;
+      if (enabled === (previous.providerAvailability[id] !== false)) continue;
+      providerAvailabilityChanged(id, enabled);
+      providerReenabled ||= enabled;
+    }
+  }
+  const capacityWokeScheduler = updated.maxConcurrentAgentRuns !== previous.maxConcurrentAgentRuns &&
+    setMaxConcurrentRuns(updated.maxConcurrentAgentRuns);
+  if (providerReenabled && !capacityWokeScheduler) notifyScheduler();
+  return updated;
+};
+
 registerWorkspacePreferenceRoutes(app, {
   pocketVoice: context.pocketVoice,
   opts, store, coordinationV3, workspace, engines, activeRuns, scheduledSessionRollovers,
   organizationEnvelopeStates, engineModelCatalogCache, cachedModelOptions,
   applyOperatorModelOptions, publishWorkspaceSince,
-  setMaxConcurrentRuns: setMaxConcurrentRuns,
+  updateWorkspacePreferences,
   clearAgentResumeSession, persistentRuntimeForTermination, teardownPersistentRuntime,
 });
 
@@ -1211,8 +1235,8 @@ registerEngineRoutes(app, {
   resourceAdmissionHeld,
   providerUsageCenter,
   providerUsageState,
-  invalidateDisabledProviderUsage,
-  publishWorkspaceSince,
+  captureProviderAvailability,
+  updateWorkspacePreferences,
   notifyScheduler: notifyScheduler,
   authStatuses: engineAuthStatuses,
   availability: engineAvailability,

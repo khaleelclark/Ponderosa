@@ -1067,7 +1067,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     markEngineModelUnavailable,
     providerUsageCenter,
     providerUsageState,
-    invalidateDisabledProviderUsage,
+    captureProviderAvailability,
+    providerAvailabilityChanged,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
     reportProviderAccountChanged,
@@ -1677,7 +1678,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
     markEngineModelUnavailable,
     providerUsageCenter,
     providerUsageState,
-    invalidateDisabledProviderUsage,
+    captureProviderAvailability,
+    providerAvailabilityChanged,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
     reportProviderAccountChanged,
@@ -1696,7 +1698,11 @@ app.server.on("upgrade", linkPreviewUpgrade);
     isClosed: () => closed,
     isDeploymentDraining: deploymentControl.isDraining,
     notifyScheduler: () => coordinationV3Scheduler.notify(),
-    setMaxConcurrentRuns: (value) => coordinationV3Scheduler.setMaxConcurrentRuns(value),
+    setMaxConcurrentRuns: (value) => {
+      const previous = coordinationV3Scheduler.getMaxConcurrentRuns();
+      coordinationV3Scheduler.setMaxConcurrentRuns(value);
+      return value > previous;
+    },
     workingCopies,
     serverMetrics,
   });
