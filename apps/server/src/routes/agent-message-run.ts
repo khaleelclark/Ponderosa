@@ -843,17 +843,18 @@ export function registerAgentMessageRunRoute(
       const concurrentReceipt = savedUserRuntime();
       if (concurrentReceipt) return replayUserSubmission(concurrentReceipt);
       const intendedCommunicationEventId = proposedCommunication?.eventId;
-      const intakeEligible = !explicitTask && canSaveAssignment && !providerSlash && text &&
-        !userDocument && Buffer.byteLength(text) <= assistantIntakeTextLimit &&
-        engine.adapter.interpretAssistantIntake && runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access";
+      const assignmentSource = !explicitTask && canSaveAssignment && !providerSlash && text && !userDocument &&
+        Buffer.byteLength(text) <= assistantIntakeTextLimit &&
+        runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access";
+      const intakeEligible = assignmentSource && engine.adapter.interpretAssistantIntake;
       const activeIntakeRun = intakeEligible ? coordinationV3.activeAgentRun(agent.id) : undefined;
       const intakeRun = activeIntakeRun && Date.parse(activeIntakeRun.leaseExpiresAt) > Date.now() &&
         coordinationV3.ownsRun(activeIntakeRun.id, activeIntakeRun.fencingToken, coordinationV3WorkerId)
         ? activeIntakeRun : undefined;
       const idleIntake = Boolean(intakeEligible && !activeIntakeRun && !messageAttachments.length);
-      const foregroundHandoff = !explicitTask && canSaveAssignment && !providerSlash &&
-        !engine.adapter.interpretAssistantIntake && text && !userDocument && !messageAttachments.length &&
-        Buffer.byteLength(text) <= assistantIntakeTextLimit && runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access";
+      // A declined, isolated or timed-out classification still reaches the normal
+      // Assistant with its original authority to commit an exact handoff.
+      const foregroundHandoff = assignmentSource && !messageAttachments.length;
       const separateTask = canSaveAssignment && explicitTask;
       const assignmentWait = separateTask ? runContext.assistantAssignmentWait(runtimeEngineId, agent.id) : undefined;
       if (explicitTask && assignmentWait === "access") {
@@ -1446,7 +1447,8 @@ export function registerAgentMessageRunRoute(
         v3FencingToken: trackedV3FencingToken!,
         mentionDepth: mentionDepth ?? 0,
         mentionTrail,
-        ...(!engine.adapter.interpretAssistantIntake && !memoryRefreshSession && !assertSettingsTransitionPolicy
+        ...(!memoryRefreshSession && !assertSettingsTransitionPolicy && sourceActivations.some(({payload}) =>
+          typeof (payload as {assistantForegroundSelection?: unknown} | undefined)?.assistantForegroundSelection === "object")
           ? {assistantForegroundRuntime:{engine:runtimeEngineId, model:effectiveModel, effort:effectiveEffort, speed:effectiveSpeed}} : {}),
         reachableArtifactIds: manifestArtifactIds,
         availableToolNames: availableRuntimeToolNames,

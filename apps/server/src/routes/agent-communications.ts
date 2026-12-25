@@ -1,3 +1,4 @@
+import { assistantAssignmentSource } from "../assistant-assignment-source.js";
 import { ModeratorFollowups } from "../moderator-followup.js";
 import { correctionSelectionForAnswer, correctionExchangeForAnswer } from "../assistant-correction-choices.js";
 import { acknowledgedInputSequence } from "../request-steering-evidence.js";
@@ -576,6 +577,10 @@ export function registerAgentCommunicationRoutes(
        ...(documentTitle?{documentTitle}:{}),...(taskDelivery?{taskDelivery}:{})},suppliedSteeringFence); }
     catch(error){return reply.code(409).send({error:(error as Error).message});}
     const replyRequest = requiredReplyRequest(coordinationV3, capability.runId, selectedReplyAuthority, taskDelivery);
+    if (intent !== "collaboration" && !replyRequest.sourceActivationIds.length && currentAuthor &&
+        assistantAssignmentSource(store,currentAuthor,capability.runId)?.coordinatorBound) {
+      return reply.code(403).send({error:"Return this assignment through its exact Request. The Assistant owns the operator reply."});
+    }
     let nativeSource = replyStream ? active?.voiceReply?.nativeSource : undefined;
     const nativeTextCommitCurrent = () => !nativeSource || (
       replyRequest.sourceActivationIds.length === 1 && replyRequest.sourceActivationIds[0] === nativeSource.activationId &&

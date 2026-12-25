@@ -210,7 +210,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
   }
 
   const parallelRequestId = (id: string) => 'assistant-assignment:' + id;
-  const assignmentCapabilities = [CAPABILITY_IDS.workspaceRead, CAPABILITY_IDS.managedAgentCreate];
+  const assignmentCapabilities = [CAPABILITY_IDS.workspaceRead, CAPABILITY_IDS.managedAgentCreate, CAPABILITY_IDS.workspaceStartWork];
 
   function taskFeedback(task: AssistantTask) {
     return task.feedbackEventIds.flatMap(id => {
@@ -235,7 +235,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
         if (task.assignments?.some(binding=>binding.role === 'builder') || tasks.hasPendingWorkspaceBuilder(current,task.id)) continue;
         const runtime = tasks.composerAssignment(task);
         const original = runtime && store.getCommunicationEvent(task.projectId,task.communicationEventId);
-        if (runtime && !original) continue;
+        if (runtime && (!original || store.getLatestCommunicationRevision(task.projectId,original.eventId))) continue;
         const selection = runtime ?? defaults;
         const requestId = parallelRequestId(task.id);
         const previousCreation = store.findAgentCreation(current.projectId,requestId);
@@ -253,6 +253,8 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
     ));
     if (!worker) return {taskId:task.id,projectId:current.projectId,conversationId:current.conversationId,
       managerAgentId:current.agentId,idempotencyKey:requestId,...selection};
+    if (policies.resolveForAgent(worker.id).restrictedCapabilityIds.some(id =>
+      id === CAPABILITY_IDS.workspaceRead || id === CAPABILITY_IDS.workspaceStartWork)) return false;
     const corrections = taskFeedback(task);
     const assignmentText = (original?.text || task.outcome) + (corrections.length
       ? '\n\nOperator corrections saved before dispatch:\n' + corrections.map(item=>'- '+item.text).join('\n') : '');
@@ -271,7 +273,7 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           (task.constraints?.length ? '\nConstraints: '+JSON.stringify(task.constraints) : '')+'\n\n'+assignmentText,
         assistantTaskId:task.id, assistantTaskRevision:task.revision,
         ...(scope ? {specialistScope:scope} : {}),
-        ...(original ? {assistantTaskSource: original.eventId} : {}),
+        ...(original ? {assistantTaskSource: original.eventId,assistantTaskInstruction:tasks.nativeAssignmentInstructionIdentity(task)} : {}),
       }}],
     });
     tasks.watch(current, task.id, {target:{kind:'request',id:requestId}, event:'terminal', commitment:'follow_through'});
@@ -447,9 +449,12 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           SELECT id FROM coordination_request_updates WHERE request_id IN (SELECT value FROM json_each(?)))))
       ORDER BY input.created_at DESC LIMIT 30`).all(workerAgentId,workerProject,
         JSON.stringify(workerRequestIds),JSON.stringify(workerRequestIds)) as Array<{id:string}>).map(row => row.id) : undefined;
+    const nativeComposer = !visibleBinding && parallel && !task.communicationEventId.startsWith('assistant-assignment:');
+    const workerStarted = delivery === 'attached_to_run' &&
+      (!nativeComposer || Boolean(tasks.nativeAssignmentHandoff(task,task)?.activeWorkerStarted));
     const dispatch = state === 'open' && parallel &&
       (!delivery || ['queued_for_next_run', 'queued_behind_active_run', 'attached_to_run'].includes(delivery))
-      ? delivery === 'attached_to_run' ? 'working' as const : 'queued' as const
+      ? workerStarted ? 'working' as const : 'queued' as const
       : undefined;
     const runtime = state === 'open' && !assignment ? tasks.composerAssignment(task) : undefined;
     const reserved = !assignment && parallel && (state === 'open' || state === 'waiting')
@@ -828,9 +833,10 @@ export function registerAssistantTaskRoutes(app: FastifyInstance, context: Conte
           if (!prior && !saveForegroundAssignment.run(task.id,new Date().toISOString(),bound.id).changes) {
             throw failure('The foreground source has already been settled.',409);
           }
-          const requestId = parallelRequestId(task.id);
-          const delivery = coordination.getRequest(requestId) && coordination.requestDelivery(requestId);
-          return {task, ...(delivery ? {workerDelivery:delivery.deliveryState,requestState:delivery.requestState}
+          const handoff = tasks.nativeAssignmentHandoff(current,task);
+          return {task, ...(handoff ? {workerDelivery:handoff.deliveryState,requestState:handoff.requestState,
+            requestId:handoff.requestId, handoffCurrent:handoff.currentInstruction && !handoff.recoveryRequired,
+            ...(handoff.workerStartedAt ? {workerStartedAt:handoff.workerStartedAt} : {})}
             : {workerDelivery:'awaiting_dispatch', ...(wait ? {wait} : {})})};
         }).immediate();
         if (operation === 'delegate') context.notify();

@@ -652,8 +652,9 @@ export async function prepareAgentRun(
   const crossChatTaskStore = internalV3Dispatch && manifestActivationPayloads.some(({kind}) => kind === "coordination_request")
     ? runContext.assistantTaskStore() : undefined;
   const assertWorkspaceFollowupCurrent = crossChatTaskStore ? () => {
-    if (!crossChatTaskStore.workspaceFollowupRunCurrent(agent.id,runId)) {
-      throw new Error("The exact workspace task assignment is no longer current or authorized.");
+    if (!crossChatTaskStore.workspaceFollowupRunCurrent(agent.id,runId) ||
+        (delegatedAssignment && !crossChatTaskStore.nativeAssignmentRunCurrent(agent.id,runId))) {
+      throw new Error("The exact task assignment is no longer current or authorized.");
     }
   } : undefined;
   assertWorkspaceFollowupCurrent?.();
@@ -1665,12 +1666,11 @@ export async function prepareAgentRun(
       if (tasks.taskForSource(owner,source.eventId) !== taskId) return [];
       const task = tasks.get(owner,taskId);
       if (!task || !tasks.composerAssignment(task)) return [];
-      const requestId = "assistant-assignment:" + taskId;
-      const request = coordinationV3.getRequest(requestId);
-      const requestTask = (request?.payload as {assistantTaskId?: unknown} | undefined)?.assistantTaskId;
-      const delivery = requestTask === taskId ? coordinationV3.requestDelivery(requestId) : undefined;
+      const handoff = tasks.nativeAssignmentHandoff(owner,task);
       return [{sourceId:source.eventId,taskId,revision:task.revision,state:task.state,
-        ...(delivery ? {workerDelivery:delivery.deliveryState,requestState:delivery.requestState} : {})}];
+        ...(handoff ? {workerDelivery:handoff.deliveryState,requestState:handoff.requestState,
+          requestId:handoff.requestId, handoffCurrent:handoff.currentInstruction && !handoff.recoveryRequired,
+          ...(handoff.workerStartedAt ? {workerStartedAt:handoff.workerStartedAt} : {})} : {})}];
     });
     const sourceIds = manifestActivationPayloads.flatMap(({payload}) => {
       const communication = (payload as {communication?: CommunicationEvent} | undefined)?.communication;
@@ -1705,7 +1705,7 @@ export async function prepareAgentRun(
       timeZone ? 'Assistant scheduling context: ' + JSON.stringify({ operatorTimeZone: timeZone }) +
         '. Interpret unspecified local times in this zone. Use an explicitly requested zone instead when supplied. Persist the chosen zone with recurring schedules.' : '',
       assignmentReceipts.length ? 'Assistant task receipts for the current human input: ' + JSON.stringify(assignmentReceipts) +
-        '. Reply briefly once about the real status of these saved tasks. For open work awaiting a handoff, say the task is saved and awaiting dispatch. Follow the recorded task state if it is paused, cancelled or complete. A queued or attached Request does not prove the worker started. Keep the saved task and handoff; do not create replacement work. If a result is already ready, use current verified evidence and the existing result-delivery receipt.' : '',
+        '. Reply briefly once about the real status of these saved tasks. For open work awaiting a handoff, say the task is saved and awaiting dispatch. Follow the recorded task state if it is paused, cancelled or complete. Report assignment only for a current handoff with a Request ID. If the handoff is stale or requires recovery, keep the original Request and report the hold. Report a worker start only when the receipt has workerStartedAt. Completion requires current independently verified evidence. Keep the saved task and handoff; do not create replacement work. If a result is already ready, use current verified evidence and the existing result-delivery receipt.' : '',
       foregroundHandoffIds.length ? 'Assistant rapid handoff source IDs: ' + JSON.stringify(foregroundHandoffIds) +
         '. For a clear new independent assignment from one of these sources that you have not answered or handed off, immediately call ponderosa_assistant_task with operation delegate and assignment containing its exact communicationEventId, a short outcome and acceptance criteria. Leave planning, setup and execution to the worker. The receipt saves the Task and queues native dispatch, including its follow-up watch. Give one concise acknowledgment of the actual receipt and end the turn. Do not create a second Task, Request or watch. Answer questions directly and handle corrections, approvals and dependent work in the foreground.' : '',
       sourceIds.length ? 'Assistant assignment source IDs for this Run: ' + JSON.stringify(sourceIds) +

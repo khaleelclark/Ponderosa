@@ -279,6 +279,13 @@ export class AssistantTaskStore {
     return task.corrections?.at(-1)?.revision ?? task.instructionRevision ?? 1;
   }
 
+  private workspaceInstructionIdentity(task: AssistantTask): string {
+    return createHash("sha256").update(stableJson([
+      task.communicationEventId,task.outcome,task.acceptanceCriteria,task.constraints,
+      this.workspaceInstructionRevision(task),task.corrections?.at(-1)?.sourceId ?? null,
+    ])).digest("hex");
+  }
+
   hasPendingWorkspaceBuilder(owner: AssistantTaskOwner, taskId: string, exceptActionId?: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM workspace_agent_actions
       WHERE source_agent_id=? AND operation='start_work' AND id IS NOT ?
@@ -299,11 +306,8 @@ export class AssistantTaskStore {
     target?: AssistantTaskOwner, reservedInstruction?: string) {
     const task = this.get(owner,taskId);
     if (!task || !active(task.state) || this.access.canFollowTask?.(owner) === false) throw Error("Assistant task unavailable");
-    const correction = task.corrections?.at(-1);
     const instructionRevision = this.workspaceInstructionRevision(task);
-    const instructionIdentity = createHash("sha256").update(stableJson([
-      task.communicationEventId,task.outcome,task.acceptanceCriteria,task.constraints,instructionRevision,correction?.sourceId ?? null,
-    ])).digest("hex");
+    const instructionIdentity = this.workspaceInstructionIdentity(task);
     if (reservedInstruction !== undefined) {
       if (reservedInstruction !== instructionIdentity) throw Error("The reserved Task instructions changed. Inspect the original workspace receipt.");
     } else if (task.revision !== revision) throw Error("The task changed. Load the current revision.");
@@ -491,6 +495,72 @@ export class AssistantTaskStore {
       .get(`dispatch:${task.communicationEventId}:${task.agentId}`,task.projectId,task.agentId) as
       {dispatch: string | null} | undefined;
     return row?.dispatch ? JSON.parse(row.dispatch) : undefined;
+  }
+
+  nativeAssignmentInstructionIdentity(task: AssistantTask): string {
+    return createHash("sha256").update(stableJson([this.workspaceInstructionIdentity(task),task.feedbackEventIds])).digest("hex");
+  }
+
+  nativeAssignmentHandoff(owner: AssistantTaskOwner, task: AssistantTask) {
+    const requestId = "assistant-assignment:" + task.id;
+    if (task.agentId !== owner.agentId || task.projectId !== owner.projectId ||
+        task.conversationId !== owner.conversationId || !this.ownerIsCurrent(owner) ||
+        this.access.canFollowTask?.(owner) === false || !task.watches.some(watch =>
+          watch.target.kind === "request" && watch.target.id === requestId &&
+          watch.event === "terminal" && watch.commitment === "follow_through")) return;
+    const request = this.coordination.getRequest(requestId);
+    const payload = request?.payload as {assistantTaskId?: string; assistantTaskSource?: string; assistantTaskInstruction?: string} | undefined;
+    if (!request || request.requesterAgentId !== owner.agentId || request.projectId !== owner.projectId ||
+        request.conversationId !== owner.conversationId || payload?.assistantTaskId !== task.id ||
+        payload.assistantTaskSource !== task.communicationEventId || !this.db.prepare(`
+          SELECT 1 FROM coordination_requests request JOIN coordination_idempotency receipt ON receipt.project_id=request.project_id
+            AND receipt.actor_scope='user:local-operator' AND receipt.operation='coordinate'
+            AND receipt.idempotency_key=request.id AND json_extract(receipt.result_json,'$.requestIds[0]')=request.id
+          WHERE request.id=? AND request.communication_event_id=?`).get(request.id,task.communicationEventId)) return;
+    const worker = this.store.getAgent(request.recipientAgentId);
+    const destination = {...owner,agentId:request.recipientAgentId};
+    if (worker?.managerAgentId !== owner.agentId || !this.access.canReadDelegation?.(owner,destination) ||
+        !this.access.canManageDelegation?.(owner,destination) || !this.composerAssignment(task)) return;
+    const delivery = this.coordination.requestDelivery(request.id);
+    if (!delivery) return;
+    const start = this.db.prepare(`
+      SELECT min(injection.acknowledged_at) startedAt,
+        max(run.status IN ('leased','running')) activeWorkerStarted FROM activation_sources source
+      JOIN agent_activations activation ON activation.id=source.activation_id
+      JOIN scheduler_run_activations attached ON attached.activation_id=activation.id
+      JOIN scheduler_runs run ON run.id=attached.run_id AND run.agent_id=activation.agent_id
+        AND run.project_id=activation.project_id AND run.scope_key=activation.scope_key
+      JOIN scheduler_prompt_injections injection ON injection.run_id=run.id AND injection.state='acknowledged'
+      JOIN json_each(injection.activation_ids_json) member ON member.value=activation.id
+      WHERE source.source_kind='request' AND source.source_id=? AND activation.kind='coordination_request'
+        AND activation.agent_id=? AND activation.project_id=? AND activation.scope_key=?
+    `).get(request.id,worker.id,owner.projectId,"conversation:"+owner.conversationId) as {startedAt:string|null;activeWorkerStarted:number|null};
+    return {requestId,workerAgentId:worker.id,deliveryState:delivery.deliveryState,requestState:request.state,
+      activeWorkerStarted:start.activeWorkerStarted === 1,
+      currentInstruction:payload.assistantTaskInstruction === this.nativeAssignmentInstructionIdentity(task) &&
+        !this.store.getLatestCommunicationRevision(owner.projectId,task.communicationEventId),
+      recoveryRequired:Boolean(request.recoverySuccessorRequestId),
+      ...(start.startedAt ? {workerStartedAt:start.startedAt} : {})};
+  }
+
+  /** Exact ordinary-Send handoffs share the workspace admission and submission fences. */
+  nativeAssignmentRunCurrent(agentId: string, runId: string): boolean {
+    const sources = this.db.prepare(`
+      SELECT request.id, request.requester_agent_id agentId, request.project_id projectId,
+        request.conversation_id conversationId, json_extract(request.payload_json,'$.assistantTaskId') taskId
+      FROM scheduler_run_activations attached
+      JOIN activation_sources source ON source.activation_id=attached.activation_id AND source.source_kind='request'
+      JOIN coordination_requests request ON request.id=source.source_id AND request.recipient_agent_id=?
+      WHERE attached.run_id=? AND request.id='assistant-assignment:'||json_extract(request.payload_json,'$.assistantTaskId')
+        AND json_type(request.payload_json,'$.assistantTaskInstruction')='text'`)
+      .all(agentId,runId) as Array<AssistantTaskOwner & {id:string;taskId:string}>;
+    return sources.every(({id,taskId,...owner})=>{
+      const task = this.get(owner,taskId);
+      const handoff = task && active(task.state) && this.nativeAssignmentHandoff(owner,task);
+      return Boolean(handoff && handoff.requestId === id && handoff.workerAgentId === agentId &&
+        handoff.currentInstruction && !handoff.recoveryRequired && ['open','in_progress'].includes(handoff.requestState) &&
+        !['delivery_uncertain','delivery_failed','delivery_cancelled'].includes(handoff.deliveryState));
+    });
   }
 
   *parallelAssignments(owner: AssistantTaskOwner, defaultEngine: string, readyEngines: readonly string[]): Iterable<AssistantTask> {

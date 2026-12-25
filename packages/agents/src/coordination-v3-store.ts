@@ -48,7 +48,7 @@ import { CoordinationV3RequestRecoveryAuthority } from "./coordination-v3-reques
 import { CoordinationV3QuestionAuthority } from "./coordination-v3-question-authority.js";
 import { CoordinationV3SteeringAuthority } from "./coordination-v3-steering-authority.js";
 import { ReviewedSteeringAuthority } from "./coordination-v3-reviewed-steering.js";
-import { CoordinationV3SchedulerLeaseAuthority, readSchedulerDeliveryEligibility, type AssistantForegroundPreference } from "./coordination-v3-scheduler-lease-authority.js";
+import { CoordinationV3SchedulerLeaseAuthority, readSchedulerDeliveryEligibility, type AssistantForegroundPreference, type AssistantForegroundCapacity } from "./coordination-v3-scheduler-lease-authority.js";
 import { CoordinationV3RequestAuthority } from "./coordination-v3-request-authority.js";
 import { CoordinationV3RunLifecycleAuthority } from "./coordination-v3-run-lifecycle-authority.js";
 import {
@@ -1257,7 +1257,15 @@ export class CoordinationV3Store {
     this.schedulerLeaseAuthority.preferAssistantQuestion = preference;
   }
 
-  peekNextRunnable(input: { now?:string; excludedAgentIds?:readonly string[] } = {}) {
+  setAssistantForegroundCapacity(capacity: AssistantForegroundCapacity): void {
+    this.schedulerLeaseAuthority.assistantForegroundCapacity = capacity;
+  }
+
+  assistantForegroundReservationOwner(): string | undefined {
+    return this.schedulerLeaseAuthority.foregroundCapacity().reservedFor?.agentId;
+  }
+
+  peekNextRunnable(input: Parameters<CoordinationV3SchedulerLeaseAuthority["peekNextRunnable"]>[0] = {}) {
     return this.schedulerLeaseAuthority.peekNextRunnable(input);
   }
 

@@ -887,9 +887,12 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
       const registration = engines.get(agent.activeEngine);
       return registration ? runtimeAdmissionBlocker(agent.activeEngine, registration) : { kind: "provider_unavailable", providerId: agent.activeEngine.slice(0, 128) };
     },
+    foregroundReservationOwner: () => coordinationV3.assistantForegroundReservationOwner(),
     schedulerWait: () => {
       if (!coordinationV3Scheduler.isLeasingRuns()) return "deployment_drain";
-      if (coordinationV3.activeRunCount() >= coordinationV3Scheduler.getMaxConcurrentRuns()) return "scheduler_capacity";
+      if (coordinationV3.activeRunCount() + coordinationV3Scheduler.interpretationSlots() >= coordinationV3Scheduler.effectiveRunCapacity()) {
+        return "scheduler_capacity";
+      }
     },
     store,
     coordinationV3,
@@ -1593,7 +1596,8 @@ app.server.on("upgrade", linkPreviewUpgrade);
   };
   const assistantAssignmentWait = (id: string, agentId: string): "capacity" | "provider" | "access" | undefined => {
     const denied = assistantCheckPolicies.resolveForAgent(agentId).restrictedCapabilityIds;
-    if ([CAPABILITY_IDS.workspaceRead, CAPABILITY_IDS.managedAgentCreate].some(capability => denied.includes(capability))) return "access";
+    if ([CAPABILITY_IDS.workspaceRead, CAPABILITY_IDS.managedAgentCreate, CAPABILITY_IDS.workspaceStartWork]
+      .some(capability => denied.includes(capability))) return "access";
     if (!assignmentProviderAvailable(id)) return "provider";
     if (!coordinationV3Scheduler.isLeasingRuns() || coordinationV3.activeRunCount() >= coordinationV3Scheduler.getMaxConcurrentRuns()) return "capacity";
   };
@@ -2016,7 +2020,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
     permitted: owner => !closed && !deletingAgentIds.has(owner.agentId) &&
       !deletingProjectIds.has(owner.projectId) && !deletingConversationIds.has(owner.conversationId) &&
       !assistantCheckPolicies.resolveForAgent(owner.agentId).restrictedCapabilityIds.some(
-        id => id === CAPABILITY_IDS.workspaceRead || id === CAPABILITY_IDS.managedAgentCreate),
+        id => id === CAPABILITY_IDS.workspaceRead || id === CAPABILITY_IDS.managedAgentCreate || id === CAPABILITY_IDS.workspaceStartWork),
     hasBlockingDecision: (owner, runId) => workspace.listDecisions({...owner,status:"pending"})
       .some(decision => decision.blocking && (!runId || decision.coordinationRunId === runId)),
     permitsIdleIntake: owner => coordinationV3Scheduler.isLeasingRuns() &&
@@ -2046,6 +2050,14 @@ app.server.on("upgrade", linkPreviewUpgrade);
     },
   });
   coordinationV3.setAssistantForegroundPreference(assistantMessageIntake.preferQuestion);
+  coordinationV3.setAssistantForegroundCapacity(() => ({
+    owner: () => {
+      const speaker = outputApps.status().app;
+      return speaker && {agentId:speaker.agentId, scopeKey:`conversation:${speaker.chatId}`};
+    },
+    limit:coordinationV3Scheduler.effectiveRunCapacity(),
+    interpretationSlots:coordinationV3Scheduler.interpretationSlots(),
+  }));
   let dispatchAssistantAssignment: (() => boolean) | undefined;
   let nextNativeAssistantReconciliation = 0;
   reconcileNativeAssistantDeadlines = (force = false) => {

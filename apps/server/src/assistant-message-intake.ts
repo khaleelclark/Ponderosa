@@ -260,7 +260,15 @@ export function createAssistantMessageIntake(context: {
     const correction = task.corrections?.at(-1);
     if (correction && (!correction.requestId || correction.status === 'not_applied')) return false;
     const builder = task.assignments?.filter(binding=>binding.role === 'builder').at(-1);
-    if (!builder || builder.instructionRevision !== task.instructionRevision ||
+    if (!builder) {
+      // Host-dispatched work in the Assistant Chat has an exact Request and watch
+      // without a cross-Chat Workspace relay. An uncommitted Task cannot yield.
+      const native = !correction && tasks.nativeAssignmentHandoff(owner,task);
+      return Boolean(native && native.currentInstruction && !native.recoveryRequired &&
+        ['open','in_progress','completed'].includes(native.requestState) &&
+        !['delivery_uncertain','delivery_failed','delivery_cancelled'].includes(native.deliveryState));
+    }
+    if (builder.instructionRevision !== task.instructionRevision ||
         !task.watches.some(({target,event,commitment})=>target.kind === 'request' && target.id === builder.requestId &&
           event === 'terminal' && commitment === 'follow_through')) return false;
     const request = coordination.getRequest(builder.requestId);

@@ -339,6 +339,26 @@ export function createCoordinationScheduler(
       capacity: Number.isFinite(capacity) ? capacity : undefined, ...fields }, "Provider admission transition");
   };
 
+  let reservedActivations = new Set<string>();
+  const noteForegroundCapacity = () => {
+    const seen = new Set<string>();
+    const next = coordinationV3.peekNextRunnable({
+      onForegroundCapacityHold: activationId => {
+        seen.add(activationId);
+        if (!reservedActivations.has(activationId)) {
+          app.log.info({activationId, reason:"foreground_capacity_reserved", at:new Date().toISOString()},
+            "Scheduler activation admission hold");
+        }
+      },
+    });
+    if (next && reservedActivations.has(next.activationId)) {
+      app.log.info({activationId:next.activationId, reason:"foreground_capacity_cleared", at:new Date().toISOString()},
+        "Scheduler activation admission hold cleared");
+    }
+    reservedActivations = seen;
+    return next;
+  };
+
   const resolveDispatchAttachments = (lease: Pick<SchedulerLease, "activations" | "agentId" | "projectId">): AssetDto[] => {
     const dispatchAttachments = lease.activations.flatMap(({ payload }) => {
       if (!payload || typeof payload !== "object") return [];
@@ -498,6 +518,7 @@ export function createCoordinationScheduler(
     },
     workflowOperations: context.workflowOperations,
     beginAssistantIntake: context.beginAssistantIntake,
+    hostRunCapacity: () => context.resourceAdmission?.capacity() ?? Infinity,
     maxConcurrentRuns: opts.communicationV3?.maxConcurrentRuns ?? workspace.getPreferences().maxConcurrentAgentRuns,
     pollMs: opts.communicationV3?.pollMs,
     holdUntilStart: true,
@@ -822,7 +843,7 @@ export function createCoordinationScheduler(
           return null;
         }
       }
-      if (!coordinationV3.peekNextRunnable()) return null;
+      if (!noteForegroundCapacity()) return null;
 
       await context.resourceAdmission?.observe();
       if (atHostCapacity()) {

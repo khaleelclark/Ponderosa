@@ -53,6 +53,7 @@ interface ReadModelContext {
    * runtime authority itself, not by this observation. */
   runtimeCleanupFailed?(agentId: string): boolean;
   admissionBlocker?(agent: AgentDto): import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined;
+  foregroundReservationOwner?(): string | undefined;
   schedulerWait?(): "deployment_drain" | "scheduler_capacity" | undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
@@ -127,10 +128,12 @@ export function createServerReadModels(context: ReadModelContext) {
   function deliveryAdmission() {
     const current = new Map<string, ReturnType<NonNullable<ReadModelContext["admissionBlocker"]>>>();
     const schedulerWait = context.schedulerWait?.();
+    const reservedOwner = schedulerWait ? undefined : context.foregroundReservationOwner?.();
     return (agent: AgentDto, engine = agent.activeEngine) => {
       const key = agent.id + "\0" + engine;
       if (!current.has(key)) current.set(key, context.admissionBlocker?.({ ...agent, activeEngine: engine }));
-      return { provider: current.get(key), schedulerWait };
+      return { provider: current.get(key), schedulerWait: schedulerWait ??
+        (reservedOwner && reservedOwner !== agent.id ? "scheduler_capacity" as const : undefined) };
     };
   }
 

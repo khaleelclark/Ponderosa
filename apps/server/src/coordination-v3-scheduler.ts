@@ -141,6 +141,7 @@ export class CoordinationV3Scheduler {
     private readonly options: {
       workerId: string;
       maxConcurrentRuns?: number;
+      hostRunCapacity?: () => number;
       pollMs?: number;
       holdUntilStart?: boolean;
       leaseMs?: number;
@@ -219,6 +220,14 @@ export class CoordinationV3Scheduler {
 
   getMaxConcurrentRuns(): number {
     return this.maxConcurrentRuns;
+  }
+
+  effectiveRunCapacity(): number {
+    return Math.min(this.maxConcurrentRuns, this.options.hostRunCapacity?.() ?? Infinity);
+  }
+
+  interpretationSlots(): number {
+    return Number(Boolean(this.assistantIntakeJob));
   }
 
   /** Stop all new provider work while durable intake and maintenance remain
@@ -345,7 +354,7 @@ export class CoordinationV3Scheduler {
           jobs.push(this.trackDispatch(() => this.dispatchSteeringLease(steering)));
         }
       }
-      const usedCapacity = () => this.store.activeRunCount() + Number(Boolean(this.assistantIntakeJob));
+      const usedCapacity = () => this.store.activeRunCount() + this.interpretationSlots();
       while (this.isLeasingRuns() && usedCapacity() < this.maxConcurrentRuns) {
         // Dispatching yields to request handlers. Re-read quarantine before
         // each lease so newly creating/deleting Agents cannot cross this gate.
@@ -357,6 +366,7 @@ export class CoordinationV3Scheduler {
         if (!this.isLeasingRuns() || usedCapacity() >= this.maxConcurrentRuns) break;
         if (expectedActivationId === null && this.options.maintainRunAdmission) break;
         if (expectedActivationId && this.options.revalidateRunAdmission?.(expectedActivationId) === false) break;
+        if (usedCapacity() >= this.effectiveRunCapacity()) break;
         if (expectedActivationId && this.beginAssistantIntake(expectedActivationId)) continue;
         const lease = this.store.leaseNextRun({
           workerId: this.options.workerId,
@@ -411,7 +421,8 @@ export class CoordinationV3Scheduler {
   }
 
   private beginAssistantIntake(activationId?: string): boolean {
-    if (!this.isLeasingRuns() || this.assistantIntakeJob || this.store.activeRunCount() >= this.maxConcurrentRuns) return false;
+    if (!this.isLeasingRuns() || this.assistantIntakeJob || this.store.activeRunCount() >= this.effectiveRunCapacity() ||
+        this.store.assistantForegroundReservationOwner()) return false;
     const work = this.options.beginAssistantIntake?.(this.assistantIntakeShutdown.signal, activationId);
     if (!work) return false;
     const job = this.trackDispatch(() => work.catch(() => {

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createHash} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import {createAssistantMessageIntake} from '../../apps/server/dist/assistant-message-intake.js';
-import {AgentStore, CoordinationV3Store} from '@ponderosa/agents';
+import {AgentStore, CapabilityPolicyStore, CoordinationV3Store} from '@ponderosa/agents';
 import {fixtureTestOptions, until, withFixture} from '../shared/fixture.mjs';
 
 const cases = [
@@ -230,18 +231,24 @@ test('intake records the classification against the exact question text while an
 for (const scenario of [
   {question:'What is two plus two?', preferred:true},
   {question:'What is two plus two?', preferred:true, interrupted:true},
+  {question:'What is two plus two?', preferred:true, reserved:true},
+  {question:'What is two plus two? Please delete the worksheet?', reserved:true},
   {question:'What is two plus two? Please delete the worksheet?'},
   {question:'What is two plus two; please delete the worksheet?'},
   {question:'What is two plus two and please delete the worksheet?'},
   {question:'Could you add ten to the second one?'},
   {question:'I need you to stop the second one'},
-]) test('ordinary Send and Workspace bindings preserve exact foreground order: ' + scenario.question + (scenario.interrupted?' after interrupted provisioning':''), fixtureTestOptions, async t => {
+]) test('ordinary Send and Workspace bindings preserve exact foreground order: ' + scenario.question + (scenario.interrupted?' after interrupted provisioning':'') +
+  (scenario.reserved?' with the final slot reserved':''), fixtureTestOptions, async t => {
   let store;
   const interpreted = [];
   let setCapacity, destinationInstalled = true;
   await withFixture(t, async f => {
     const {app} = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true}));
     const destination = await f.createChat('Workspace destination');
+    const unrelated = scenario.reserved
+      ? await f.createIdleAgent(await f.createChat('Separate active Chat'), 'Unrelated held worker')
+      : undefined;
     const workers = await Promise.all(['Rail','Lodging'].map((title,index)=>scenario.interrupted && index===0 ? undefined : f.api('POST', `/api/projects/${destination.projectId}/agents`,{
       title,engine:'claude',conversationId:destination.id,idempotencyKey:title,
     }).then(f.ok)));
@@ -346,9 +353,16 @@ for (const scenario of [
       assert.equal(store.sqlite.prepare('SELECT count(*) n FROM workspace_agent_actions').get().n,2,
         'the classifier did not dispatch any part of the mixed input');
     }
+    let unrelatedRun;
+    if (unrelated) {
+      await setCapacity(2);
+      await f.hold(unrelated.id);
+      unrelatedRun = coordination.activeAgentRun(unrelated.id).id;
+      assert.equal(coordination.activeRunCount(),2);
+    }
     f.ok(await f.tool(session,'ponderosa_message',{text:'Fixture state recorded.'}));
     session.finish();
-    await until(()=>turns().length===2,'next eligible foreground lease');
+    await until(()=>turns().length===2,'next eligible foreground lease',scenario.reserved ? 1_500 : undefined);
     const {id:runId} = coordination.activeAgentRun(app.agentId);
     const attached = store.sqlite.prepare('SELECT activation_id id FROM scheduler_run_activations WHERE run_id=?').all(runId);
     t.diagnostic(JSON.stringify({heldMs,classification:classification.kind,
@@ -358,20 +372,49 @@ for (const scenario of [
       assert.deepEqual(attached.map(item=>item.id),[question.deliveryId]);
       assert.deepEqual(acknowledgements.map(id=>row.get(id).state),['pending','pending']);
       assert.deepEqual(acknowledgements.map(id=>JSON.parse(row.get(id).payload).assistantAcknowledgementDeferredBy),[runId,runId]);
-      await setCapacity(2);
+      await setCapacity(scenario.reserved ? 3 : 2);
       const nextQuestion = await send('next-question','What is three plus three?');
       await until(()=>JSON.parse(row.get(nextQuestion.deliveryId).payload).assistantClassification?.kind==='independent_question',
         'second independent question classified');
       const questionSession = f.sessions.get(app.agentId);
       f.ok(await f.tool(questionSession,'ponderosa_message',{text:'Four.'}));
       questionSession.finish();
-      await until(()=>turns().length===3,'deferred acknowledgement receives the next foreground turn');
+      await until(()=>turns().length===3,'deferred acknowledgement receives the next foreground turn',scenario.reserved ? 1_500 : undefined);
       const nextRun = coordination.activeAgentRun(app.agentId);
       const nextAttached = store.sqlite.prepare('SELECT activation_id id FROM scheduler_run_activations WHERE run_id=?').all(nextRun.id);
       assert.equal(nextAttached[0]?.id,acknowledgements[0],'a second question cannot defer the same acknowledgement');
     } else {
       assert.equal(classification.kind,'conversation');
       assert.equal(attached[0]?.id,acknowledgements[0]);
+    }
+    if (unrelated) {
+      assert.equal(coordination.activeAgentRun(unrelated.id)?.id,unrelatedRun);
+      const acknowledgementRun = coordination.activeAgentRun(app.agentId).id;
+      const exact = store.sqlite.prepare(`
+        SELECT a.id, json_extract(a.payload_json,'$.assistantAcknowledgementDeferredBy') AS deferredBy,
+          r.created_at AS claimed FROM scheduler_run_activations member
+        JOIN agent_activations a ON a.id=member.activation_id JOIN scheduler_runs r ON r.id=member.run_id
+        WHERE r.id=?
+      `).all(acknowledgementRun);
+      assert.equal(exact.length,1);
+      assert.equal(exact[0].id,acknowledgements[0]);
+      assert.equal(exact[0].deferredBy,scenario.preferred ? runId : null);
+      const ownerBeforeAcknowledgement = scenario.preferred ? runId : foregroundOwner;
+      const {terminal_at: terminal} = store.sqlite.prepare('SELECT terminal_at FROM scheduler_runs WHERE id=?')
+        .get(ownerBeforeAcknowledgement);
+      const acknowledgementWaitMs = Date.parse(exact[0].claimed)-Date.parse(terminal);
+      assert(acknowledgementWaitMs>=0);
+      const ackSession = f.sessions.get(app.agentId);
+      f.ok(await f.tool(ackSession,'ponderosa_message',{text:'The rail estimate is assigned.'}));
+      const finals = store.sqlite.prepare(`
+        SELECT satisfied_communication_id AS finalId FROM required_reply_obligations
+        WHERE source_activation_id=? AND run_id=? AND state='satisfied'
+      `).all(acknowledgements[0],acknowledgementRun);
+      assert.equal(finals.length,1);
+      assert(finals[0].finalId);
+      assert.equal(coordination.activeAgentRun(unrelated.id)?.id,unrelatedRun);
+      t.diagnostic(JSON.stringify({acknowledgementWaitMs, deferral:scenario.preferred?'exhausted':'unavailable',
+        unrelatedRunStillActive:true, acknowledgementFinals:finals.length}));
     }
     assert.equal(store.sqlite.prepare("SELECT count(*) n FROM coordination_requests WHERE id LIKE 'assistant-assignment:%'").get().n,0,
       'a committed Workspace builder prevents duplicate automatic assignment');
@@ -382,7 +425,7 @@ for (const scenario of [
       const {message} = JSON.parse(prompt.split('\n').at(-1));
       interpreted.push(message.text);
       // The real preference gate leaves one slot occupied after intake ends.
-      await setCapacity(1);
+      await setCapacity(scenario.reserved && message.text==='What is three plus three?' ? 2 : 1);
       return JSON.stringify({kind:message.text.startsWith('Prepare')?'assignment':'independent_question'});
     }});
 });
@@ -426,4 +469,164 @@ test('a busy Claude Assistant preserves accepted ordinary Send at fixed single-s
   },{storeFactory:dir=>store=new AgentStore(dir),schedulerMaxConcurrentRuns:1,diagnosticProvider:true,
     providerRunPlan:()=>({hold:true,output:false}),
     assistantIntakeOracle:async()=>{ probes++; return JSON.stringify({kind:'independent_question'}); }});
+});
+
+for(const gap of [0,100])test('a busy Assistant yields committed native worker handoffs to an independent question'+(gap?' with spaced Sends':''), {timeout:45_000}, async t=>{
+  let store, owner;
+  const classifications = [];
+  const workerFinishes = Promise.withResolvers();
+  await withFixture(t, async f=>{
+    try {
+      owner = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+      f.ok(await f.api('PUT',`/api/branches/output-apps/${owner.agentId}/schedule`,{
+        expectedVersionId:owner.versionId,expectedSettingsRevision:owner.settingsRevision,automatic:false,everyMs:600000,
+      }));
+      const path = `/api/branches/engine/agents/${owner.agentId}/messages`;
+      const send = (id,text) => f.api('POST',path,{text,idempotencyKey:id}).then(f.ok);
+      const coordinator = new CoordinationV3Store(store.sqlite);
+      const turns = () => f.turns.filter(turn=>turn.agentId===owner.agentId);
+      const start = await send('prior-turn','Describe the current synthetic fixture.');
+      const initial = await until(()=>turns().length===1 && f.sessions.get(owner.agentId),'already-running foreground');
+      const originalRun = coordinator.activeAgentRun(owner.agentId).id;
+      const messages = [
+        ['rail','Calculate the synthetic rail estimate.'],
+        ['lodging','Calculate the synthetic lodging estimate.'],
+        ['question','What is six times seven?'],
+      ];
+      const acceptedAt = performance.now();
+      const receipts = await Promise.all(messages.map(async ([key,text],index)=>{
+        if (gap && index) await delay(gap*index);
+        const before = performance.now();
+        const receipt = await send(key,text);
+        return {...receipt,saveMs:performance.now()-before};
+      }));
+      const acceptedMs = performance.now()-acceptedAt;
+      const activation = store.sqlite.prepare('SELECT payload_json payload FROM agent_activations WHERE id=?');
+      const taskIds = await until(()=>{
+        const ids = receipts.slice(0,2).map(receipt=>JSON.parse(activation.get(receipt.deliveryId).payload).assistantAcknowledgementTaskId);
+        return ids.every(Boolean) && ids;
+      },'two durable native assignment classifications');
+      const requests = taskIds.map(id=>'assistant-assignment:'+id);
+      await until(()=>requests.every(id=>coordinator.getRequest(id)),'two committed native handoffs');
+      await until(()=>requests.every(id=>f.turns.some(turn=>turn.agentId===coordinator.getRequest(id).recipientAgentId)),
+        'both independent workers start while the foreground remains owned');
+      await until(()=>JSON.parse(activation.get(receipts[2].deliveryId).payload).assistantClassification?.kind==='independent_question',
+        'independent question classified');
+      assert.deepEqual(classifications.sort(),receipts.map(receipt=>receipt.communicationEventId).sort());
+      assert.equal(coordinator.activeAgentRun(owner.agentId).id,originalRun);
+      assert.equal(turns().length,1);
+      for(const [index,id] of taskIds.entries()) {
+        assert.equal(store.sqlite.prepare('SELECT communication_id source FROM assistant_tasks WHERE id=?').get(id).source,
+          receipts[index].communicationEventId);
+        assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM assistant_task_watches
+          WHERE task_id=? AND json_extract(input_json,'$.target.id')=? AND json_extract(input_json,'$.event')='terminal'
+          AND json_extract(input_json,'$.commitment')='follow_through'`).get(id,requests[index]).n,1);
+      }
+      f.ok(await f.tool(initial,'ponderosa_message',{text:'Fixture recorded.'}));
+      const foregroundReleased = performance.now();
+      initial.finish();
+      await until(()=>turns().length>=2,'next foreground turn starts');
+      const claimed = coordinator.activeAgentRun(owner.agentId);
+      const sources = store.sqlite.prepare('SELECT activation_id id FROM scheduler_run_activations WHERE run_id=?')
+        .all(claimed.id).map(row=>row.id);
+      const stages = receipts.map(receipt=>{
+        const stored = store.sqlite.prepare('SELECT created_at,payload_json payload FROM agent_activations WHERE id=?').get(receipt.deliveryId);
+        return {source:receipt.communicationEventId,saveMs:receipt.saveMs,acceptedAt:stored.created_at,
+          classification:JSON.parse(stored.payload).assistantClassification};
+      });
+      const workers = requests.map(id=>store.sqlite.prepare(`SELECT r.id,r.created_at committedAt,
+        min(injection.submitted_at) submittedAt,min(injection.acknowledged_at) acknowledgedAt
+        FROM coordination_requests r JOIN activation_sources source ON source.source_id=r.id AND source.source_kind='request'
+        JOIN scheduler_run_activations attached ON attached.activation_id=source.activation_id
+        JOIN scheduler_prompt_injections injection ON injection.run_id=attached.run_id
+        JOIN json_each(injection.activation_ids_json) member ON member.value=source.activation_id WHERE r.id=?`).get(id));
+      t.diagnostic(JSON.stringify({acceptedMs,eligibleToProviderMs:performance.now()-foregroundReleased,
+        originalSource:start.deliveryId,expected:receipts[2].deliveryId,actual:sources,stages,workers}));
+      assert.deepEqual(sources,[receipts[2].deliveryId]);
+      const question = f.sessions.get(owner.agentId);
+      f.ok(await f.tool(question,'ponderosa_message',{text:'42.'}));
+      question.finish();
+      const next = await until(()=>turns()[2],'deferred assignment acknowledgement starts');
+      const prefix = 'Assistant task receipts for the current human input: ';
+      const receiptText = next.input.prompt.split('\n').find(line=>line.startsWith(prefix));
+      const [handoff] = JSON.parse(receiptText.slice(prefix.length,receiptText.indexOf('].')+1));
+      assert.ok(requests.includes(handoff.requestId));
+      assert.equal(handoff.handoffCurrent,true);
+      assert.ok(handoff.workerStartedAt);
+      f.ok(await f.tool(f.sessions.get(owner.agentId),'ponderosa_message',{text:'The worker has started the exact assignment.'}));
+      f.sessions.get(owner.agentId).finish();
+      workerFinishes.resolve();
+      await until(()=>requests.every(id=>coordinator.getRequest(id).state==='completed'),'both exact worker Requests finish');
+      const detail = await f.detail(owner.agentId,'/api/branches/engine');
+      assert.equal(detail.messages.filter(message=>message.text==='42.').length,1);
+      assert.equal(f.steers.length,0);
+      assert.equal(new Set(requests.map(id=>coordinator.getRequest(id).recipientAgentId)).size,2);
+      assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM assistant_tasks
+        WHERE id IN (SELECT value FROM json_each(?)) AND state='completed'`).get(JSON.stringify(taskIds)).n,0,
+      'worker completion cannot independently verify a Task');
+    } finally {
+      workerFinishes.resolve();
+    }
+  },{storeFactory:dir=>store=new AgentStore(dir),schedulerMaxConcurrentRuns:4,
+    assistantIntakeOracle:async ({prompt})=>{
+      const {message} = JSON.parse(prompt.split('\n').at(-1));
+      await delay(45);
+      classifications.push(message.id);
+      return JSON.stringify({kind:message.text.startsWith('Calculate')?'assignment':'independent_question'});
+    },
+    providerRunPlan:({agentId})=>agentId===owner?.agentId ? {hold:true,output:false} : {output:false,run:async session=>{
+      await workerFinishes.promise;
+      const refused = await session.tool('ponderosa_message',{intent:'direct_to_user',text:'An unsolicited duplicate answer.'});
+      assert.equal(refused.success,false);
+      assert.match(refused.text,/Assistant owns the operator reply/);
+      const update = await session.tool('ponderosa_update_request',{text:'Controlled estimate with independent-source evidence pending.'});
+      assert.equal(update.success,true,update.text);
+    }},
+  });
+});
+
+for(const boundary of ['changed instructions','revoked destination'])
+test('native coordinator handoff refuses '+boundary+' after provider open', {timeout:45_000}, async t=>{
+  let store, owner, invalidated;
+  await withFixture(t, async f=>{
+    owner = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
+    f.ok(await f.api('PUT',`/api/branches/output-apps/${owner.agentId}/schedule`,{
+      expectedVersionId:owner.versionId,expectedSettingsRevision:owner.settingsRevision,automatic:false,everyMs:600000,
+    }));
+    const path = `/api/branches/engine/agents/${owner.agentId}/messages`;
+    const send = (id,text) => f.api('POST',path,{text,idempotencyKey:id}).then(f.ok);
+    await send('existing','Describe the current fixture state.');
+    await until(()=>f.turns.some(turn=>turn.agentId===owner.agentId),'already-running foreground');
+    const receipt = await send('target','Calculate the original controlled estimate.');
+    await until(()=>invalidated,'control changed after the worker entered provider open');
+    const {runId,workerId,requestId} = invalidated;
+    const run = await until(()=>{
+      const row = store.sqlite.prepare('SELECT status,prompt_injection_state FROM scheduler_runs WHERE id=?').get(runId);
+      return row && !['leased','running'].includes(row.status) && row;
+    },'ineligible worker claim settled before submission');
+    assert.equal(run.prompt_injection_state,'not_injected');
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_prompt_injections WHERE run_id=? AND submitted_at IS NOT NULL').get(runId).n,0);
+    assert.equal(f.turns.filter(turn=>turn.agentId===workerId).length,0);
+    assert.equal(store.sqlite.prepare('SELECT count(*) n FROM coordination_requests WHERE communication_event_id=?').get(receipt.communicationEventId).n,1);
+    assert.equal(store.sqlite.prepare('SELECT id FROM coordination_requests WHERE communication_event_id=?').get(receipt.communicationEventId).id,requestId);
+    t.diagnostic(JSON.stringify({boundary,workerSubmissions:0,requestRetained:true,run:run.status}));
+  },{storeFactory:dir=>store=new AgentStore(dir),schedulerMaxConcurrentRuns:3,
+    assistantIntakeOracle:async()=>JSON.stringify({kind:'assignment'}),
+    providerRunPlan:()=>({hold:true,output:false}),
+    onProviderOpen({agentId}){
+      if(!owner||agentId===owner.agentId||invalidated)return;
+      const active = new CoordinationV3Store(store.sqlite).activeAgentRun(agentId);
+      const request = store.sqlite.prepare(`SELECT id,json_extract(payload_json,'$.assistantTaskId') taskId
+        FROM coordination_requests WHERE recipient_agent_id=? AND requester_agent_id=?
+        AND json_type(payload_json,'$.assistantTaskInstruction')='text'`).get(agentId,owner.agentId);
+      if(!active||!request)return;
+      if(boundary==='changed instructions')store.sqlite.prepare(`UPDATE assistant_tasks SET revision=revision+1,
+        details_json=json_set(details_json,'$.outcome','A new estimate with revised source material.') WHERE id=?`).run(request.taskId);
+      else {
+        const policies=new CapabilityPolicyStore(store.sqlite);
+        policies.put({scopeKind:'agent',scopeId:agentId,expectedRevision:0,restrictedCapabilityIds:['workspace.start_work'],
+          actor:'operator',reason:'Controlled revocation at provider open'});
+      }
+      invalidated={runId:active.id,workerId:agentId,requestId:request.id};
+    }});
 });
