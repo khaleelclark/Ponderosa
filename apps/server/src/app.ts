@@ -187,12 +187,14 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   startupDisposers.push(() => workspace.close());
   store.configureCommunicationAttachmentMetadataAuthority((projectId, artifact) =>
     assets.managedProjectArtifactMetadataIsAuthoritative(projectId, artifact));
-  let dispatchSettledModeratorFollowups = (_agentId?: string): void => {};
+  let dispatchSettledModeratorFollowups = (_scope: {agentId?: string; engineId?: string} = {}, _refreshReadiness = false): void => {};
+  const moderatorReadinessTimers = new Map<string, {at: number; timer: NodeJS.Timeout}>();
+  const moderatorHostHolds = new Set<string>();
   let dispatchSettledAssistantEvidence = (_agentId?: string): void => {};
   const coordinationV3 = new CoordinationV3Store(store.sqlite, {
     onRunSettled: agentId => {
       dispatchSettledAssistantEvidence(agentId);
-      dispatchSettledModeratorFollowups(agentId);
+      dispatchSettledModeratorFollowups({agentId});
     },
     canonicalTaskDecisions: runIds => workspace.decisionsForRuns(runIds),
     attachmentAuthority: {
@@ -294,9 +296,18 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     if (change.type === "notification_changed" && change.decisionId) {
       observeAssistantChatDeletion(change.decisionId);
       const decisionAgent = workspace.getDecision(change.decisionId)?.agentId;
-      if (decisionAgent) queueMicrotask(()=>dispatchSettledModeratorFollowups(decisionAgent));
+      if (decisionAgent) queueMicrotask(()=>dispatchSettledModeratorFollowups({agentId: decisionAgent}));
     }
-    if (change.type === "provider_status_changed") queueMicrotask(()=>dispatchSettledModeratorFollowups());
+    if (change.type === "provider_status_changed" && (!change.usageCreditsInvalidated || change.authenticationObserved)) {
+      queueMicrotask(()=>{
+        if (change.engineId) dispatchSettledModeratorFollowups({engineId: change.engineId});
+        else {
+          const held = [...moderatorHostHolds];
+          moderatorHostHolds.clear();
+          for (const engineId of held) dispatchSettledModeratorFollowups({engineId});
+        }
+      });
+    }
     if (((change.type === "notification_changed" && change.decisionId) ||
          (change.type === "conversation_changed" && change.action === "deleted") ||
          (change.type === "project_changed" && change.action !== "used")) && change.projectId) {
@@ -705,6 +716,8 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   });
   const setClosed = (): void => {
     closed = true;
+    for (const {timer} of moderatorReadinessTimers.values()) clearTimeout(timer);
+    moderatorReadinessTimers.clear();
     stopCommunicationReconciliation();
   };
   const executionLeaseMs = 6 * 60 * 1000;
@@ -2010,14 +2023,50 @@ app.server.on("upgrade", linkPreviewUpgrade);
     }
   };
   const moderatorFollowups = new ModeratorFollowups(store,coordinationV3);
-  dispatchSettledModeratorFollowups = agentId => {
+  const wakeModeratorAtProviderRetry = (engineId: string, nextAttemptAt: string): void => {
+    const at = Date.parse(nextAttemptAt);
+    const previous = moderatorReadinessTimers.get(engineId);
+    if (!Number.isFinite(at) || previous?.at === at) return;
+    if (previous) clearTimeout(previous.timer);
+    // Use the provider admission deadline for a one-shot readiness wake.
+    const timer = setTimeout(()=>{
+      moderatorReadinessTimers.delete(engineId);
+      dispatchSettledModeratorFollowups({engineId},true);
+    }, Math.max(1, at - Date.now()));
+    timer.unref();
+    moderatorReadinessTimers.set(engineId, {at,timer});
+  };
+  dispatchSettledModeratorFollowups = (scope = {}, refreshReadiness = false) => {
     if (closed) return;
     try {
-      const published = moderatorFollowups.reconcile(agentId,plan=>{
-        const respondent = store.getAgent(plan.respondent_id);
-        const registration = respondent && engines.get(respondent.activeEngine);
-        return !registration || Boolean(runtimeAdmissionBlocker(registration.adapter.id,registration)) ||
-          moderatorFollowups.decisionPending(plan,workspace);
+      const refreshing = new Set<string>();
+      const published = moderatorFollowups.reconcile(scope,plan=>{
+        if (moderatorFollowups.decisionPending(plan,workspace)) return true;
+        let held = false;
+        for (const agentId of [plan.moderator_id, plan.respondent_id]) {
+          const engineId = store.getAgent(agentId)?.activeEngine;
+          const registration = engineId && engines.get(engineId);
+          if (!engineId || !registration) {
+            held = true;
+            continue;
+          }
+          const blocker = runtimeAdmissionBlocker(engineId,registration);
+          if (blocker?.reason === "provider_refusal" && blocker.nextAttemptAt) {
+            wakeModeratorAtProviderRetry(engineId,blocker.nextAttemptAt);
+          }
+          if (refreshReadiness && blocker?.kind === "authentication_unknown" && !refreshing.has(engineId)) {
+            refreshing.add(engineId);
+            // Startup and the refusal deadline may have no runnable delivery to refresh auth.
+            void runtimeStatus(engineId,registration).then(status=>{
+              if (status.intakeReady || status.admissionBlocker?.reason === "provider_refusal") {
+                dispatchSettledModeratorFollowups({engineId});
+              }
+            }).catch(error=>app.log.warn(freshFailureDiagnostic(error,"Moderator provider readiness check failed")));
+          }
+          if (blocker?.kind === "host_resource_pressure") moderatorHostHolds.add(engineId);
+          held ||= Boolean(blocker);
+        }
+        return held;
       },plan=>{
         createOperationalNotification({dedupeKey:`moderator-unresolved:${plan.id}`,informational:true,
           projectId:plan.project_id,conversationId:plan.conversation_id,agentId:plan.moderator_id,
@@ -2033,7 +2082,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
       app.log.warn(freshFailureDiagnostic(error,"Moderator follow-up reconciliation failed"));
     }
   };
-  app.addHook("onReady",async ()=>{ dispatchSettledModeratorFollowups(); });
+  app.addHook("onReady",async ()=>{ dispatchSettledModeratorFollowups({},true); });
   let nextAssistantReconciliation = 0;
   reconcileAssistantTasks = (event,includeDue=false) => {
     const now = Date.now();

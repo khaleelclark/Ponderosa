@@ -3,11 +3,26 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import test from 'node:test';
 import {AgentStore,CoordinationV3Store,WorkspaceStore} from '@ponderosa/agents';
+import {EngineAvailabilityStore} from '../../apps/server/dist/engine-availability-store.js';
+import {ModeratorFollowups} from '../../apps/server/dist/moderator-followup.js';
 import {withFixture,until} from '../shared/fixture.mjs';
 
-for(const mode of ['off','silence','held','stopped','team','resolved','peer-spoof','corrected','revoked','uncertain','arguments'])
-test(`scoped moderator follow-up with ${mode}`,{timeout:45000},t=>{
- let store, quietAgents;
+for(const mode of ['off','silence','held','stopped','team','private','multi','repeat','new-challenge','decision','provider','resolved','peer-spoof','corrected','revoked','uncertain','arguments'])
+test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000:45_000},t=>{
+ let store, quietAgents, availability;
+ const providerWakes=[];
+ if (mode==='provider') {
+  const denial=EngineAvailabilityStore.prototype.denial;
+  t.mock.method(EngineAvailabilityStore.prototype,'denial',function(id) {
+   availability=this;
+   return denial.call(this,id);
+  });
+  const reconcile=ModeratorFollowups.prototype.reconcile;
+  t.mock.method(ModeratorFollowups.prototype,'reconcile',function(scope,...args){
+   providerWakes.push({scope,at:Date.now()});
+   return reconcile.call(this,scope,...args);
+  });
+ }
  const noop={output:false,run:async()=>{}};
  return withFixture(t,async f=>{
   const chat=await f.createChat('Disposable debate');
@@ -21,7 +36,13 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:45000},t=>{
   const followups=()=>store.sqlite.prepare("SELECT id,payload_json FROM runtime_communications WHERE id GLOB 'moderator-followup:*'").all();
   const notices=()=>store.sqlite.prepare("SELECT count(*) n FROM moderator_followups WHERE state='reported'").get().n;
 
-  const sendModerator=text=>mode==='team' ? f.api('POST',`/api/conversations/${chat.id}/messages`,{
+  const sendPrivate=(text,ids=[moderator.id],idempotencyKey=randomUUID())=>f.api('POST',`/api/conversations/${chat.id}/direct-messages`,{
+   text,idempotencyKey,recipients:ids.map(agentId=>({agentId})),
+  }).then(response=>{
+   const body=f.ok(response);
+   return {...body,communicationEventId:body.messageId};
+  });
+  const sendModerator=text=>mode==='private' ? sendPrivate(text) : mode==='team' ? f.api('POST',`/api/conversations/${chat.id}/messages`,{
    text:`#${moderator.handle} ${text}`,idempotencyKey:randomUUID(),recipientAgentMentions:[
     {agentId:moderator.id,projectId:moderator.projectId,handle:moderator.handle,currentHandle:moderator.handle,currentTitle:moderator.title},
    ],
@@ -29,11 +50,11 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:45000},t=>{
   const assignment=await sendModerator('Moderate this discussion and keep the ordinary collaboration rules.');
   await f.settled(moderator.id);
   const eventId=assignment.communicationEventId;
-  let challengeId,responseId,accepted;
+  let challengeId,responseId,unrelatedResponseId,accepted,decision;
   const published=[];
   if(mode==='peer-spoof')f.plans.set(moderator.id,[noop]);
   f.plans.set(author.id,[{output:false,run:async session=>{
-   const messages=mode==='arguments'?
+   const messages=mode==='new-challenge'?['Can you defend the last row?','Can you explain the first subtotal?']:mode==='arguments'?
     ['Can the estimate account for the last row?','The first subtotal is exact.','The heading matches the sample.','The units match.']:
     ['Can the estimate account for the last row?'];
    for(const text of messages)published.push(f.ok(await f.tool(session,'ponderosa_message',{intent:'collaboration',
@@ -48,6 +69,9 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:45000},t=>{
   const afterReminder=mode==='resolved'?{output:false,run:async session=>{
    f.plans.set(moderator.id,[{output:false,run:async moderatorSession=>{
     await until(()=>responseId,'saved response evidence');
+    const unrelated=await f.tool(moderatorSession,'ponderosa_message',{intent:'direct_to_user',
+     text:`Resolve follow-up ${accepted.communicationEventId} for assignment ${eventId} with response ${unrelatedResponseId}.`});
+    assert.equal(unrelated.status,409,'an unrelated FYI cannot settle a challenge');
     f.ok(await f.tool(moderatorSession,'ponderosa_message',{intent:'direct_to_user',
      text:`Resolve follow-up ${accepted.communicationEventId} for assignment ${eventId} with response ${responseId}.`}));
    }}]);
@@ -62,23 +86,89 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:45000},t=>{
   await until(()=>turns(respondent.id)>0&&turns(other.id)>0,'both peer inputs submitted');
   if(mode!=='revoked')await f.settled(other.id);
   if(mode==='peer-spoof')await f.settled(moderator.id);
-  if(mode==='arguments'){
-   assert.equal(published.length,4);
+  if(mode==='arguments'||mode==='new-challenge'){
+   const expected=mode==='arguments'?4:2;
+   assert.equal(published.length,expected);
    await until(()=>published.flatMap(id=>coordination().deliveryReceiptsForCommunication(chat.projectId,id))
-    .filter(item=>item.state==='processed'&&item.providerAcknowledged).length===8,'all eight argument deliveries acknowledge');
+    .filter(item=>item.state==='processed'&&item.providerAcknowledged).length===2*expected,'all argument deliveries acknowledge');
+  }
+  if(mode==='resolved'){
+   const prior=(await f.detail(respondent.id)).runs.map(run=>run.id);
+   f.plans.set(moderator.id,[noop]);
+   f.plans.set(respondent.id,[{output:false,run:async session=>{
+    unrelatedResponseId=f.ok(await f.tool(session,'ponderosa_message',{intent:'collaboration',
+     messagePurpose:'fyi',recipientAgentIds:[moderator.id],text:'FYI: the cafeteria closes at noon.'})).eventId;
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'FYI sent.'}));
+   }}]);
+   await f.send(respondent.id,'Send the unrelated cafeteria FYI.');
+   await f.settled(respondent.id,prior);
+   await f.settled(moderator.id);
+   f.plans.set(respondent.id,[afterReminder]);
   }
   const beforeRespondent=turns(respondent.id),beforeOther=turns(other.id);
+  const instructions=()=>store.sqlite.prepare("SELECT * FROM moderator_followups").all();
   const control=mode==='off'||mode==='peer-spoof'?`Stop follow-up for assignment ${eventId}.`:
    `Follow up once on challenge ${challengeId} with ${respondent.id} for assignment ${eventId}.`;
   const previous=(await f.detail(moderator.id)).runs.map(run=>run.id);
-  accepted=await sendModerator(control);
+  if(mode==='decision')f.plans.set(moderator.id,[{output:false,run:async session=>{
+   decision=f.ok(await f.tool(session,'ponderosa_decision',{mode:'text',blocking:true,
+    question:'May this assignment continue?',idempotencyKey:randomUUID()}));
+  }}]);
+  let providerRetryAt;
+  if(mode==='provider')f.plans.set(moderator.id,[{output:false,run:async()=>{
+   const evidence=availability.record({engineId:'codex',available:false,source:'operator_probe',
+    failureCategory:'unavailable',detail:'Controlled provider hold'});
+   providerRetryAt=Date.parse(evidence.observedAt)+60_000;
+  }}]);
+  if(mode==='multi'){
+   await sendPrivate(control,[moderator.id,other.id]);
+   assert.equal(instructions().length,0,'a private message to multiple recipients is ineligible');
+   await sendPrivate(control,[moderator.id,'missing-agent']);
+   assert.equal(instructions().length,0,'losing a recipient cannot turn a group send into an instruction');
+   await f.settled(moderator.id,previous);
+   assert.equal(followups().length,0);
+   return;
+  }
+  if(mode==='private'){
+   const invalid=await f.api('POST',`/api/conversations/${chat.id}/direct-messages`,{
+    text:`Follow up once on challenge missing with ${respondent.id} for assignment ${eventId}.`,
+    idempotencyKey:randomUUID(),recipients:[{agentId:moderator.id}],
+   });
+   assert.equal(invalid.status,409);
+   assert.equal(instructions().length,0);
+   assert.equal(store.sqlite.prepare("SELECT count(*) n FROM runtime_communications WHERE json_extract(payload_json,'$.communication.text') LIKE 'Follow up once on challenge missing with %'").get().n,0);
+   const key=randomUUID();
+   accepted=await sendPrivate(control,[moderator.id],key);
+   assert.equal(instructions().find(row=>row.id===accepted.communicationEventId)?.state,'watching');
+   const replay=await sendPrivate(control,[moderator.id],key);
+   assert.equal(replay.communicationEventId,accepted.communicationEventId);
+   assert.equal(replay.replayed,true);
+   assert.equal(instructions().length,1);
+  }else accepted=await sendModerator(control);
   assert.ok(accepted.communicationEventId);
   await f.settled(moderator.id,previous);
+  if(mode==='decision'){
+   assert.ok(decision?.id);
+   assert.equal(followups().length,0,'a pending Decision holds the reminder');
+   f.ok(await f.api('POST',`/api/decisions/${decision.id}/respond`,{text:'Continue the exact assignment.'}));
+  }
+  if(mode==='provider'){
+   assert.ok(providerRetryAt>Date.now());
+   assert.equal(followups().length,0,'provider refusal holds the moderator plan');
+   await f.reopen();
+   assert.equal(followups().length,0,'a restart cannot bypass the provider hold');
+   assert.equal(instructions().find(row=>row.id===accepted.communicationEventId)?.state,'watching');
+   const heldWakes=providerWakes.length;
+   await until(()=>followups().length===1,'the provider refusal expires without a human wake',65_000);
+   assert.ok(providerWakes.slice(heldWakes).some(wake=>wake.scope?.engineId==='codex'&&wake.at>=providerRetryAt));
+   assert.ok(providerWakes.slice(heldWakes).every(wake=>wake.scope?.engineId||wake.scope?.agentId));
+  }
   if(holdsTarget){
    assert.equal(followups().length,0,'an active challenge recipient blocks follow-up');
    if(mode==='stopped'){
     const ids=(await f.detail(moderator.id)).runs.map(run=>run.id);
-    await f.send(moderator.id,`Stop follow-up for assignment ${eventId}.`);
+    await sendPrivate(`Stop follow-up for assignment ${eventId}.`);
+    assert.equal(instructions().find(row=>row.id===accepted.communicationEventId)?.state,'stopped');
     await f.settled(moderator.id,ids);
    }
    if(mode==='corrected'){
@@ -99,7 +189,7 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:45000},t=>{
    await until(()=>store.sqlite.prepare("SELECT state FROM moderator_followups WHERE id=?").get(accepted.communicationEventId).state==='stopped',
     'current authorization revoked while another challenge delivery settles');
   }
-  const reminds=['silence','held','team','resolved','corrected','uncertain','arguments'].includes(mode);
+  const reminds=['silence','held','team','private','repeat','new-challenge','decision','provider','resolved','corrected','uncertain','arguments'].includes(mode);
   if(reminds){
    await until(()=>followups().length===1,'one targeted communication');
    await until(()=>turns(respondent.id)===beforeRespondent+1,'one reminder submission');
@@ -132,11 +222,52 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:45000},t=>{
    await f.settled(respondent.id);
    assert.equal(followups().length,0);
   }
+  const ledger=instructions();
   await f.reopen();
+  assert.deepEqual(instructions(),ledger,'Chat projection rebuild preserves the canonical follow-up ledger');
+  if(mode==='repeat'||mode==='new-challenge'){
+   const turnsAtCorrection=turns(respondent.id);
+   const prior=(await f.detail(moderator.id)).runs.map(run=>run.id);
+   const revised=mode==='new-challenge'
+    ? `Follow up once on challenges ${challengeId}, ${published[1]} with ${respondent.id} for assignment ${eventId}.`
+    : control;
+   const revision=await sendModerator(revised);
+   await f.settled(moderator.id,prior);
+   if(mode==='new-challenge'){
+    assert.deepEqual(JSON.parse(instructions().find(row=>row.id===revision.communicationEventId).challenges_json),[published[1]]);
+    await until(()=>followups().length===2&&notices()===1,'one additional reminder for the genuinely new challenge');
+    const workspace=new WorkspaceStore(f.dataDir);
+    try{
+     assert.ok(workspace.getNotificationByDedupeKey(`moderator-unresolved:${accepted.communicationEventId}`));
+     assert.ok(workspace.getNotificationByDedupeKey(`moderator-unresolved:${revision.communicationEventId}`));
+    }finally{workspace.close();}
+    assert.equal(turns(respondent.id),turnsAtCorrection+1);
+    return;
+   }
+   assert.equal(notices(),1);
+   assert.equal(instructions().length,1,'repeating the consumed instruction keeps its original disposition');
+  }
   if(mode==='uncertain')assert.equal(notices(),0);
   assert.equal(followups().length,reminds?1:0);
   assert.equal(turns(other.id),beforeOther);
   assert.equal(turns(respondent.id),beforeRespondent+(reminds?1:0));
   assert.equal(coordination().deliveryReceiptsForCommunication(chat.projectId,challengeId).filter(item=>item.providerAcknowledged).length,2);
  },{storeFactory:directory=>store=new AgentStore(directory),providerRunPlan:({agentId})=>quietAgents?.has(agentId)?noop:undefined});
+});
+
+test('moderator ledger is removed only by canonical Chat and Project deletion', {timeout:30_000}, t=>{
+ let store;
+ return withFixture(t,async f=>{
+  const gone=await f.createChat('Removable Chat');
+  const retained=await f.createChat('Other Chat');
+  const insert=store.sqlite.prepare(`INSERT INTO moderator_followups
+    (id,project_id,conversation_id,assignment_id,moderator_id,respondent_id,challenges_json,state)
+    VALUES (?,?,?,'fixture-assignment','fixture-moderator','fixture-respondent','[]','stopped')`);
+  insert.run(randomUUID(),gone.projectId,gone.id);
+  insert.run(randomUUID(),retained.projectId,retained.id);
+  assert.ok(store.commitConversationDeletion(gone.id)?.canonicalDeletionCompleted);
+  assert.deepEqual(store.sqlite.prepare('SELECT conversation_id FROM moderator_followups').all().map(row=>row.conversation_id),[retained.id]);
+  assert.equal(store.commitProjectDeletion(retained.projectId)?.projectId,retained.projectId);
+  assert.deepEqual(store.sqlite.prepare('SELECT conversation_id FROM moderator_followups').all(),[]);
+ },{storeFactory:directory=>store=new AgentStore(directory)});
 });

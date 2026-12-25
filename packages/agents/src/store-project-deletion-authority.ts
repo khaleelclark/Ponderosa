@@ -321,6 +321,7 @@ export class AgentProjectDeletionAuthority {
         this.client.prepare(`DELETE FROM managed_artifact_projection WHERE project_id = ?`).run(id);
         this.client.prepare("DELETE FROM chat_archives WHERE conversation_id IN (SELECT id FROM conversations WHERE project_id=?)").run(id);
         this.client.prepare("DELETE FROM assistant_tasks WHERE project_id=?").run(id);
+        this.client.prepare("DELETE FROM moderator_followups WHERE project_id=?").run(id);
         this.client.prepare("DELETE FROM assistant_gmail_subscriptions WHERE agent_id IN (SELECT id FROM agents WHERE project_id=?)").run(id);
         this.client.prepare("DELETE FROM assistant_worker_retirements WHERE project_id=?").run(id);
         this.client.prepare(`DELETE FROM conversations WHERE project_id = ?`).run(id);

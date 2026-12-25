@@ -869,7 +869,8 @@ export function registerConversationDeliveryRoutes(
           ...(prepared.document ? { document: prepared.document } : {}),
           createdAt, idempotencyKey: receiptKey,
         };
-        const intake = coordinationV3.recordRuntimeCommunication({
+        const preparedMessage = prepared;
+        const record = () => coordinationV3.recordRuntimeCommunication({
           id: eventId,
           projectId: master.projectId,
           sender: communication.sender,
@@ -882,11 +883,11 @@ export function registerConversationDeliveryRoutes(
             communication,
             dispatch: {
               conversationId: master.id,
-              text: prepared.publishedText,
+              text: preparedMessage.publishedText,
               conversationAttachmentIds: (attachmentsByAgent[0] ?? []).map((attachment) => attachment.id),
-              ...(prepared.artifact ? {
-                artifactId: prepared.artifact.id,
-                resultRef: `ponderosa://artifact/${prepared.artifact.id}`,
+              ...(preparedMessage.artifact ? {
+                artifactId: preparedMessage.artifact.id,
+                resultRef: `ponderosa://artifact/${preparedMessage.artifact.id}`,
               } : {}),
               activeRunDelivery,
               ...runtimeSelection,
@@ -899,7 +900,7 @@ export function registerConversationDeliveryRoutes(
               })),
             },
           },
-          ...(prepared.artifact ? { artifacts: [runtimeArtifactMetadata(prepared.artifact)] } : {}),
+          ...(preparedMessage.artifact ? { artifacts: [runtimeArtifactMetadata(preparedMessage.artifact)] } : {}),
           activations: recipients.map((recipient, index) => ({
             agentId: recipient.agentId,
             kind: "human_message",
@@ -911,6 +912,9 @@ export function registerConversationDeliveryRoutes(
           })),
           now: createdAt,
         });
+        const intake = recipients.length === 1 && !unavailableRecipients.length
+          ? new ModeratorFollowups(store, coordinationV3).recordOperatorInstruction(communication, record)
+          : record();
         artifactCommitted = true;
         const deliveryIdByAgentId = new Map(
           (intake.activations ?? []).map((activation) => [activation.agentId, activation.id]),

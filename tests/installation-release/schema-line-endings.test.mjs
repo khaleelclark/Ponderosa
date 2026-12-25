@@ -26,10 +26,16 @@ function signature(sql) {
 test('schema inspection accepts the fixed object ceiling and refuses excess objects and oversized declarations',()=>{
   assert.throws(()=>signature(`CREATE TABLE oversized (value TEXT DEFAULT '${'a'.repeat(1_100_000)}')`),
     /bounded state read refused|unsupported bounded state schema metadata/);
-  // Pin the finite 655-object envelope independently of runtime constants.
-  const atLimit = Array.from({length:655},(_,i)=>`CREATE TABLE t${i} (value TEXT);`).join('\n');
-  assert.equal(JSON.parse(signature(atLimit)).objects.length, 655);
-  assert.throws(()=>signature(`${atLimit}\nCREATE TABLE excess (value TEXT);`),
+  // One more top-level object fits while the separate table envelope still holds.
+  const tables = Array.from({length:655},(_,i)=>`CREATE TABLE t${i} (value TEXT);`).join('\n');
+  const atLimit = `${tables}
+CREATE INDEX t0_value ON t0(value);`;
+  assert.equal(JSON.parse(signature(atLimit)).objects.length, 656);
+  assert.throws(()=>signature(`${atLimit}
+CREATE INDEX t1_value ON t1(value);`),
+    /unsupported bounded state schema metadata/);
+  assert.throws(()=>signature(`${tables}
+CREATE TABLE excess (value TEXT);`),
     /unsupported bounded state schema metadata/);
 });
 
@@ -107,7 +113,7 @@ test('current-state admission accepts a CRLF-created real database without rewri
   };
   try {
     const before = read();
-    assert.equal(before.length, 655, 'the complete current schema fits the fixed object ceiling');
+    assert.equal(before.length, 656, 'the complete current schema fits the fixed object ceiling');
     assert.ok(before.some(row => row.sql?.includes('\r\n')), 'fixture stores real CRLF declarations');
     assert.ok(before.every(row => !row.sql?.includes('\r\r\n')), 'fixture does not double existing CRLF');
     admission = admitDataDirectory(fixture.data);
@@ -139,7 +145,7 @@ test('clean AgentStore bootstrap admits the complete canonical schema and reopen
   try {
     store = new AgentStore(root);
     const original = stateSchemaSignature(store.sqlite);
-    assert.equal(JSON.parse(original).objects.length, 655);
+    assert.equal(JSON.parse(original).objects.length, 656);
     store.close(); store = undefined;
     store = new AgentStore(root);
     assert.equal(stateSchemaSignature(store.sqlite), original);

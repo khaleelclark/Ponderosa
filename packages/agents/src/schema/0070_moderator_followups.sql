@@ -1,7 +1,7 @@
 CREATE TABLE moderator_followups (
   id TEXT NOT NULL,
   project_id TEXT NOT NULL,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL,
   assignment_id TEXT NOT NULL,
   moderator_id TEXT NOT NULL,
   respondent_id TEXT NOT NULL,
