@@ -12,7 +12,7 @@ import { BrowserSessionManager } from '../../apps/server/dist/browser-session-ma
 import { BrowserServiceClient, startBrowserService } from '../../apps/server/dist/browser-service.js';
 import { ChromeCdpDriver, chromeBrowserDriverFactory, findBrowserExecutable } from '../../apps/server/dist/chrome-cdp-driver.js';
 import { AgentStore } from '../../packages/agents/dist/index.js';
-import { fixture } from '../shared/fixture.mjs';
+import { fixture, until } from '../shared/fixture.mjs';
 
 function enableMultiplePages(t) {
   const previous = process.env.PONDEROSA_BROWSER_MULTI_PAGE;
@@ -186,6 +186,20 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [
     return info;
   });
 
+  const finishRun = async ({ runtime, runId, activationId }) => {
+    f.ok(await f.tool(runtime, 'ponderosa_message', { text: 'The synthetic browser check is complete.' }));
+    assert.equal(store.sqlite.prepare(
+      'SELECT state FROM required_reply_obligations WHERE run_id=? AND source_activation_id=?',
+    ).get(runId, activationId)?.state, 'satisfied');
+    runtime.finish();
+    await until(() => {
+      const { status } = store.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(runId);
+      if (status === 'leased' || status === 'running') return false;
+      assert.equal(status, 'completed');
+      return true;
+    }, 'exact fixture Run completion');
+  };
+
   const prepare = async (restarting = false) => {
     const open = async () => {
       const session = f.ok(await f.api('POST', path, { url, rememberSignIns: false }));
@@ -193,12 +207,24 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [
       return session;
     };
     let session = await open();
-    let runtime, runId;
+    let runtime, runId, activationId;
     const startRun = async () => {
-      runtime = await f.hold(agent.id);
-      ({ id: runId } = store.sqlite.prepare(
-        "SELECT id FROM scheduler_runs WHERE agent_id=? AND status IN ('leased','running')",
-      ).get(agent.id));
+      const turnCount = f.turns.length;
+      f.plans.set(agent.id, [{ hold: true }]);
+      ({ deliveryId: activationId } = await f.send(agent.id, 'Controlled held task'));
+      assert.ok(activationId);
+      const lease = await until(() => {
+        if (f.turns.length === turnCount) return false;
+        assert.equal(f.turns.length, turnCount + 1);
+        return store.sqlite.prepare(
+          `SELECT r.id, r.status, r.prompt_injection_state FROM scheduler_runs r
+           JOIN scheduler_run_activations a ON a.run_id=r.id
+           WHERE r.agent_id=? AND a.activation_id=? AND r.status IN ('leased','running')`,
+        ).get(agent.id, activationId);
+      }, 'held provider input for the exact fixture activation');
+      runId = lease.id;
+      runtime = f.sessions.get(agent.id);
+      if (restarting) t.diagnostic(JSON.stringify({ stage: 'restart admission', activationId, ...lease }));
     };
     const runtimeAct = (pageId, args) => f.tool(runtime, 'ponderosa_browser_act', {
       action: 'click', selector: '#submit', page_id: pageId, consequence: 'submission', attempt_id: attemptId, ...args,
@@ -219,7 +245,7 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [
       const prior = await f.api('PUT', path + '/control', { ...scope(), hostedSubmission: hostedSubmission() });
       assert.equal(prior.body.code, 'submission_attempt_consumed');
       assert.equal((await f.api('PUT', path + '/control', scope())).status, 409);
-      return { runtime, session, runId };
+      return { runtime, session, runId, activationId };
     }
     if (!loseAck) {
       const assertNoDispatch = async (stage, status, code, pageId) => {
@@ -240,8 +266,7 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [
       assert.equal(session.id, revocable.id);
       assert.equal(session.controlOwner, 'operator');
       await assertNoDispatch('after revocation', 409, 'hosted_submission_final_only', revocable.activePageId);
-      runtime.finish();
-      await f.settled(agent.id);
+      await finishRun({ runtime, runId, activationId });
       await startRun();
 
       if (!brokered || contained) {
@@ -252,8 +277,7 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [
         assert.equal(closed.id, closable.id);
         assert.equal(closed.status, 'closed');
         await assertNoDispatch('after closure', 409, 'hosted_submission_final_only', closable.activePageId);
-        runtime.finish();
-        await f.settled(agent.id);
+        await finishRun({ runtime, runId, activationId });
         session = await open();
         assert.notEqual(session.id, closed.id);
         await startRun();
@@ -289,7 +313,7 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [
     }
     assert.match(f.ok(await f.tool(runtime, 'ponderosa_browser_inspect', {})).snapshot, /Submit/);
     assert.equal(employerPosts, 0);
-    return { runtime, act, grant };
+    return { runtime, act, grant, runId, activationId };
   };
 
   const first = await prepare();
@@ -318,8 +342,7 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [
   })).status, 409);
   assert.equal((await f.tool(first.runtime, 'ponderosa_browser_open', { browser: 'temporary' })).body.code,
     'hosted_submission_final_only');
-  first.runtime.finish();
-  await f.settled(agent.id);
+  await finishRun(first);
   let reconnected;
   if (released.manualControl) {
     const paused = f.ok(await f.api('POST', path + '/manual', {
@@ -341,8 +364,23 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [
   await f.shutdownProduct();
   await f.restartAfterProductShutdown();
 
+  if (brokered) {
+    const readBrowserStatus = async () => (await f.api('GET', '/api/ready')).body.managedBrowser;
+    const firstAvailability = (await readBrowserStatus()).availability;
+    await until(async () => {
+      const { availability } = await readBrowserStatus();
+      assert.ok(availability === 'recovering' || availability === 'configured', availability);
+      return availability === 'configured';
+    }, 'broker recovery');
+    const recovered = f.ok(await f.api('GET', path));
+    assert.equal(recovered.id, reconnected.id);
+    assert.equal(recovered.status, 'ready');
+    assert.equal(employerPosts, 1);
+    t.diagnostic(JSON.stringify({ stage: 'broker recovery', firstAvailability, status: recovered.status, posts: employerPosts }));
+  }
   const restarted = await prepare(true);
-  if (!brokered) assert.notEqual(restarted.session.id, first.grant.id);
+  if (brokered) assert.equal(restarted.session.id, reconnected.id);
+  else assert.notEqual(restarted.session.id, first.grant.id);
   assert.notEqual(restarted.runId, first.grant.controllerRunId);
   assert.equal((await f.tool(restarted.runtime, 'ponderosa_browser_open', {})).body.code,
     'hosted_submission_final_only');
@@ -350,8 +388,10 @@ for (const [brokered, loseAck] of [[false, true], [true, true], [true, false], [
   const dispatches = rows().filter(event => event.action === 'submission_dispatch').length;
   assert.equal(dispatches, 1);
   t.diagnostic(JSON.stringify({ stage: 'after restart', posts: employerPosts, dispatches }));
-  restarted.runtime.finish();
-  await f.settled(agent.id);
+  await finishRun(restarted);
+  assert.equal(store.sqlite.prepare(
+    "SELECT COUNT(*) AS count FROM agent_activations WHERE agent_id=? AND kind='required_reply_recovery'",
+  ).get(agent.id).count, 0);
 });
 
 test('the broker releases a native launch rejected before spawning for missing display packages', {
