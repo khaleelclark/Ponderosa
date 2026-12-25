@@ -2183,6 +2183,14 @@
       "origin": "Assistant workspace and editorial result coverage through native replay and restart"
     },
     {
+      "path": "tests/branches/moderator-followup.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, current built native workspaces, inert provider fixture; no provider account",
+      "origin": "Scoped operator-authorized moderator follow-up through ordinary Send"
+    },
+    {
       "path": "tests/chats/chat-input-evidence.test.mjs",
       "feature": "chats",
       "lane": "web",

@@ -1,3 +1,4 @@
+import { ModeratorFollowups } from "../moderator-followup.js";
 import { correctionSelectionForAnswer, correctionExchangeForAnswer } from "../assistant-correction-choices.js";
 import { acknowledgedInputSequence } from "../request-steering-evidence.js";
 import { CapabilityPolicyStore } from "@ponderosa/agents";
@@ -1065,7 +1066,7 @@ export function registerAgentCommunicationRoutes(
           return reply.code(409).send({ error: "Memory changed during the voice reply; start a fresh turn" });
         }
         if (!nativeTextCommitCurrent()) return reply.code(409).send({ error: "Native text reply authority changed before publication" });
-        const publishDirect = (sourceIds = replyRequest.sourceActivationIds, assistantCorrectionPromptId?: string) => coordinationV3.recordRuntimeCommunication({
+        const publishDirect = (sourceIds = replyRequest.sourceActivationIds, assistantCorrectionPromptId?: string) => new ModeratorFollowups(store,coordinationV3).recordModeratorPublication(proposedCommunication,()=>coordinationV3.recordRuntimeCommunication({
           id: proposedCommunication.eventId,
           projectId: currentAuthor.projectId,
           sender: proposedCommunication.sender,
@@ -1095,7 +1096,7 @@ export function registerAgentCommunicationRoutes(
         steeringInjectionId: suppliedSteeringFence ?? null,
           ...(taskDelivery ? { taskDelivery } : {}),
           now: proposedCommunication.createdAt,
-        });
+        }));
         intake = assistantCorrectionSourceEventId ? store.sqlite.transaction(() => {
           const authorization = runAuthorization(capability);
           coordinationV3.requireCurrentPromptInjection(authorization, suppliedSteeringFence ?? null);

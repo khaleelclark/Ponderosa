@@ -1,3 +1,4 @@
+import { ModeratorFollowups } from "../moderator-followup.js";
 import { afterAssistantMemoryHistoryFloor, assistantMemoryRefreshInput, assistantMemoryRetirements, unfinishedAssistantMemoryRetirement } from "../assistant-memory-retirement.js";
 import { independentWorkflowRefreshProof } from "../independent-workflow-refresh.js";
 import { freshAssistantSpecialistAssignment } from "../assistant-specialists.js";
@@ -654,7 +655,12 @@ export async function prepareAgentRun(
     }
   } : undefined;
   assertWorkspaceFollowupCurrent?.();
-  const assertAssistantAssignmentCurrent = delegatedAssignment || freshSpecialist || assertWorkspaceFollowupCurrent ? () => {
+  const moderatorFollowups = internalV3Dispatch && manifestActivationPayloads.some(({payload}) =>
+    typeof (payload as {moderatorFollowupId?:unknown}|undefined)?.moderatorFollowupId === "string")
+    ? new ModeratorFollowups(store,coordinationV3) : undefined;
+  moderatorFollowups?.requireCurrentRun(runId,workspace);
+  const assertAssistantAssignmentCurrent = delegatedAssignment || freshSpecialist || assertWorkspaceFollowupCurrent || moderatorFollowups ? () => {
+    moderatorFollowups?.requireCurrentRun(runId,workspace);
     assertWorkspaceFollowupCurrent?.();
     const currentAgent = store.getAgent(agent.id);
     const current = delegatedAssignment && currentAgent && assistantAssignmentSource(store, currentAgent, runId);

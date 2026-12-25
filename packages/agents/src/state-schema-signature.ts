@@ -6,6 +6,8 @@ const fail = (): never => { throw new Error("unsupported bounded state schema me
 // over 1 MiB under the conservative pre-materialization accounting. Keep a fixed
 // 2 MiB schema envelope; ordinary row and statement limits remain unchanged.
 const schemaMetadataBytes = 2 * limits.metadataBytes;
+// The bounded current store adds one WITHOUT ROWID moderator ledger.
+const schemaObjects = limits.objects + 1;
 type ObjectRow = { type: string; name: string; tbl_name: string; sql: string | null };
 export interface IndexOrdinalReceipt { table: string; name: string; seq: number }
 
@@ -60,9 +62,9 @@ export function stateSchemaMetadata(sqlite: Database.Database): { signature: str
       metadataBytes += bytes;
     };
     const n = reads.population("sqlite_master");
-    if (n > limits.objects) fail();
+    if (n > schemaObjects) fail();
     const objects = reads.all<ObjectRow>("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name",
-      ["type", "name", "tbl_name", "sql"], limits.objects, schemaMetadataBytes, n, [], reserve).map(row => {
+      ["type", "name", "tbl_name", "sql"], schemaObjects, schemaMetadataBytes, n, [], reserve).map(row => {
       if (!row.sql?.includes("\r\n")) return row;
       // Two bounded UTF-8 buffers plus the resulting UTF-16 string. Charge the
       // existing invocation before allocating; no metadata/work ceiling changes.

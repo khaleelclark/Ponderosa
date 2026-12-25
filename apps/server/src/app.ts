@@ -1,3 +1,4 @@
+import { ModeratorFollowups } from "./moderator-followup.js";
 import { unfinishedAssistantMemoryRetirement } from "./assistant-memory-retirement.js";
 import { createAssistantMessageIntake } from "./assistant-message-intake.js";
 import { BrowserSessionError } from "./browser-security.js";
@@ -186,9 +187,13 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   startupDisposers.push(() => workspace.close());
   store.configureCommunicationAttachmentMetadataAuthority((projectId, artifact) =>
     assets.managedProjectArtifactMetadataIsAuthoritative(projectId, artifact));
+  let dispatchSettledModeratorFollowups = (_agentId?: string): void => {};
   let dispatchSettledAssistantEvidence = (_agentId?: string): void => {};
   const coordinationV3 = new CoordinationV3Store(store.sqlite, {
-    onRunSettled: agentId => dispatchSettledAssistantEvidence(agentId),
+    onRunSettled: agentId => {
+      dispatchSettledAssistantEvidence(agentId);
+      dispatchSettledModeratorFollowups(agentId);
+    },
     canonicalTaskDecisions: runIds => workspace.decisionsForRuns(runIds),
     attachmentAuthority: {
       resolve: (projectId, agentId, attachmentId) =>
@@ -286,7 +291,12 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   const publishWorkspace = (event: WorkspaceEventEnvelope): void => {
     const change = event.event;
     reconcileAssistantTasks(change);
-    if (change.type === "notification_changed" && change.decisionId) observeAssistantChatDeletion(change.decisionId);
+    if (change.type === "notification_changed" && change.decisionId) {
+      observeAssistantChatDeletion(change.decisionId);
+      const decisionAgent = workspace.getDecision(change.decisionId)?.agentId;
+      if (decisionAgent) queueMicrotask(()=>dispatchSettledModeratorFollowups(decisionAgent));
+    }
+    if (change.type === "provider_status_changed") queueMicrotask(()=>dispatchSettledModeratorFollowups());
     if (((change.type === "notification_changed" && change.decisionId) ||
          (change.type === "conversation_changed" && change.action === "deleted") ||
          (change.type === "project_changed" && change.action !== "used")) && change.projectId) {
@@ -1999,6 +2009,31 @@ app.server.on("upgrade", linkPreviewUpgrade);
       app.log.warn(freshFailureDiagnostic(error,"Deferred Assistant evidence could not be dispatched"));
     }
   };
+  const moderatorFollowups = new ModeratorFollowups(store,coordinationV3);
+  dispatchSettledModeratorFollowups = agentId => {
+    if (closed) return;
+    try {
+      const published = moderatorFollowups.reconcile(agentId,plan=>{
+        const respondent = store.getAgent(plan.respondent_id);
+        const registration = respondent && engines.get(respondent.activeEngine);
+        return !registration || Boolean(runtimeAdmissionBlocker(registration.adapter.id,registration)) ||
+          moderatorFollowups.decisionPending(plan,workspace);
+      },plan=>{
+        createOperationalNotification({dedupeKey:`moderator-unresolved:${plan.id}`,informational:true,
+          projectId:plan.project_id,conversationId:plan.conversation_id,agentId:plan.moderator_id,
+          communicationEventId:plan.assignment_id,category:"coordination",severity:"info",
+          title:"Moderator follow-up remains unresolved",
+          body:`No resolution was recorded after one reminder for ${(JSON.parse(plan.challenges_json) as string[]).join(", ")}. The assignment remains open.`,
+          action:{kind:"open_conversation",targetId:plan.conversation_id}});
+      });
+      for (const scope of published) void reconcileRuntimeCommunicationProjections(scope).catch(error=>
+        app.log.warn(freshFailureDiagnostic(error,"Moderator follow-up projection failed")));
+      if (published.length) coordinationV3Scheduler.notify();
+    } catch (error) {
+      app.log.warn(freshFailureDiagnostic(error,"Moderator follow-up reconciliation failed"));
+    }
+  };
+  app.addHook("onReady",async ()=>{ dispatchSettledModeratorFollowups(); });
   let nextAssistantReconciliation = 0;
   reconcileAssistantTasks = (event,includeDue=false) => {
     const now = Date.now();

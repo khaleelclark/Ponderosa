@@ -1,3 +1,4 @@
+import { ModeratorFollowups } from "../moderator-followup.js";
 import { chatArchiveBlocksChat } from "@ponderosa/agents";
 import { parseNativeTurnCommand } from "@ponderosa/core";
 import { createHash } from "node:crypto";
@@ -492,7 +493,7 @@ export function registerConversationDeliveryRoutes(
     let intake;
     try {
       const preparedMessage = prepared;
-      const record = () => coordinationV3.recordRuntimeCommunication({
+      const record = () => new ModeratorFollowups(store,coordinationV3).recordOperatorInstruction(communicationInput,()=>coordinationV3.recordRuntimeCommunication({
         id: eventId,
         projectId: master.projectId,
         sender: communicationInput.sender,
@@ -541,7 +542,7 @@ export function registerConversationDeliveryRoutes(
           })),
         } : {}),
         now: createdAt,
-      });
+      }),recipientAgentIds.length===1 ? recipientAgentIds[0] : undefined);
       // A passive text-only intake owns one Project row and no provider work
       // or artifact/attachment effects. All other intake remains conservative.
       intake = !recipientAgentIds.length && !validatedAssets.length && !preparedMessage.artifact

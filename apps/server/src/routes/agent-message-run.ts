@@ -1,3 +1,4 @@
+import { ModeratorFollowups } from "../moderator-followup.js";
 import {assistantIntakeDeadlineMs, assistantIntakeTextLimit} from "../assistant-message-intake.js";
 import { branchAdmissionHoldsRun } from "@ponderosa/agents";
 import { chatArchiveBlocksAgent } from "@ponderosa/agents";
@@ -896,7 +897,7 @@ export function registerAgentMessageRunRoute(
       let v3Intake: ReturnType<CoordinationV3Store["recordRuntimeCommunication"]> | undefined;
       if (!internalV3Dispatch && intendedCommunicationEventId && proposedCommunication) {
         try {
-          v3Intake = coordinationV3.recordRuntimeCommunication({
+          v3Intake = new ModeratorFollowups(store,coordinationV3).recordOperatorInstruction(proposedCommunication,()=>coordinationV3.recordRuntimeCommunication({
             id: `dispatch:${intendedCommunicationEventId}:${agent.id}`,
             projectId: project.id,
             sender: proposedCommunication.sender,
@@ -946,7 +947,7 @@ export function registerAgentMessageRunRoute(
               ...(intakeRun ? {availableAt:new Date(Date.now() + assistantIntakeDeadlineMs).toISOString()} : {}),
             },
             now: assistantDirectInput ? new Date().toISOString() : proposedCommunication.createdAt,
-          });
+          }));
         } catch (error) {
           return reply.code(409).send({ error: error instanceof Error ? error.message : "message intake failed" });
         }

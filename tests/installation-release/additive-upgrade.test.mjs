@@ -9,7 +9,7 @@ import {AgentStore,BranchStore,CoordinationV3Store} from '@ponderosa/agents';
 import {initializePredecessorSchema} from '../../packages/agents/dist/db.js';
 const require=createRequire(new URL('../../packages/agents/package.json',import.meta.url));
 const Database=require('better-sqlite3');
-const versions=['0027_schedule_work_lookup.sql','0028_capability_policy_history.sql','0029_assistant_workspace.sql','0030_agent_run_pauses.sql','0031_branch_initial_checkpoints.sql','0032_branch_unit_snapshots.sql','0033_branch_checkpoint_invocations.sql','0042_destination_retained_sources.sql','0043_package_export_cache.sql','0044_memory_scope_provisioning.sql','0045_agent_import_submission_intents.sql','0046_retained_coordination_cut_sources.sql','0047_memory_exposure_receipts.sql','0050_coordination_retry_and_deadlines.sql','0059_assistant_gmail_subscriptions.sql','0061_assistant_intake_inputs.sql','0062_assistant_branch_drafts.sql','0064_chat_deletion_batch_receipt_ownership.sql','0065_project_coordination_attention.sql','0066_coordination_attention_generations.sql','0067_coordination_attention_scope.sql','0068_coordination_attention_changes.sql'];
+const versions=['0027_schedule_work_lookup.sql','0028_capability_policy_history.sql','0029_assistant_workspace.sql','0030_agent_run_pauses.sql','0031_branch_initial_checkpoints.sql','0032_branch_unit_snapshots.sql','0033_branch_checkpoint_invocations.sql','0042_destination_retained_sources.sql','0043_package_export_cache.sql','0044_memory_scope_provisioning.sql','0045_agent_import_submission_intents.sql','0046_retained_coordination_cut_sources.sql','0047_memory_exposure_receipts.sql','0050_coordination_retry_and_deadlines.sql','0059_assistant_gmail_subscriptions.sql','0061_assistant_intake_inputs.sql','0062_assistant_branch_drafts.sql','0064_chat_deletion_batch_receipt_ownership.sql','0065_project_coordination_attention.sql','0066_coordination_attention_generations.sql','0067_coordination_attention_scope.sql','0068_coordination_attention_changes.sql','0069_assistant_memory_retirements.sql'];
 const quote=name=>'"'+name.replaceAll('"','""')+'"';
 
 const cases=[{version:'0024_asset_browser_metadata.sql',shape:'v0.1.1'},...versions.map(version=>({version,shape:'current-prefix'})),
@@ -89,6 +89,7 @@ for(const {version,shape} of cases)test(`populated exact additive predecessor ${
   assert.deepEqual(found,{communication_event_id:eventId,text:'Evergreen audit proof'});
   assert.ok(store.sqlite.prepare("SELECT 1 FROM sqlite_master WHERE name='provider_context_recovery_requests'").get());
   assert.ok(store.sqlite.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_exposure_runs'").get());
+  if(version.startsWith("0069_"))assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM moderator_followups").get().n,0);
   assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM memory_exposure_runs").get().n,0);
   assert.equal(store.sqlite.prepare("SELECT count(*) AS n FROM chat_archives").get().n,0);
   if (version.startsWith('0059_')) assert.deepEqual(store.sqlite.prepare(
