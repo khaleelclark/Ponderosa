@@ -365,7 +365,7 @@ test('Q01 accepted pending work and its durable draft identity survive restart w
   const latest = f.ok(await f.api('GET', `${url}?ownerId=${ownerId}`));
   const retired = f.ok(await f.api('PUT', url, { ownerId, clientId: 'pending-tab', expectedRevision: latest.revision, text: latest.text, attachmentIds: [], retirePendingSubmissionIds: [key] }));
   assert.equal(retired.text, 'Newer unsent draft'); assert.ok(!retired.pendingSubmissions?.some(item => item.idempotencyKey === key));
-}));
+}, { schedulerMaxConcurrentRuns: 5 }));
 
 test('Q01 exhausted required-reply recovery stops automatically and same-key explicit retry has one lineage', { timeout: process.platform === 'win32' ? 90000 : options.timeout }, t => withFixture(t, async f => {
   const chat = await f.createChat('Reply exhaustion'), agent = await f.createIdleAgent(chat, 'Silent reader'), marker = `Unanswered ${randomUUID()}`;
