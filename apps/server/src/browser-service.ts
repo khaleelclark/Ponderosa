@@ -419,7 +419,14 @@ export class BrowserServiceClient {
         });
         res.on("error", reject);
       });
-      if (timeoutMs > 0) req.setTimeout(timeoutMs, () => req.destroy(new Error("Browser service did not respond. No replacement was opened.")));
+      const expire = () => req.destroy(new Error("Browser service did not respond. No replacement was opened."));
+      if (body.operation === "verify_application_lease" || body.operation === "check_custody") {
+        const deadline = setTimeout(expire, timeoutMs);
+        deadline.unref();
+        req.once("close", () => clearTimeout(deadline));
+      } else if (timeoutMs > 0) {
+        req.setTimeout(timeoutMs, expire);
+      }
       req.on("error", reject); req.end(JSON.stringify({ ...body, ownerProtocol: OWNER_PROTOCOL, lease: admittedLease }));
     });
   }

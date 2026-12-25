@@ -239,3 +239,114 @@ test('invalid explicit managed-browser policy fails before opening application s
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('drained enabled broker rechecks a lease hold without releasing queued work or unresolved custody', options, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'managed-browser-drain-'));
+  const socket = path.join(root, 'inert-browser.sock');
+  const operations = [];
+  let healthy = false, custodyChecks = 0, firstCustodyClosed = false;
+  let finishCustody;
+  const broker = createHttpServer(async (req, res) => {
+    let body = '';
+    for await (const part of req) body += part;
+    const { operation, ownerProtocol } = JSON.parse(body);
+    operations.push(operation);
+    if (operation === 'verify_application_lease' && !healthy) return;
+    if (operation === 'check_custody') {
+      custodyChecks++;
+      if (custodyChecks === 1) {
+        // A partial response must not keep the maintenance pass alive.
+        res.write(' ');
+        const trickle = setInterval(() => res.write(' '), 100);
+        res.once('close', () => { clearInterval(trickle); firstCustodyClosed = true; });
+        return;
+      }
+      finishCustody = () => res.end(JSON.stringify({ result: [] }));
+      return;
+    }
+    const results = {
+      negotiate_owner: { ownerProtocol },
+      claim: { ownerProtocol, lease: 'inert-fixture', sessions: [] },
+      verify_application_lease: true,
+    };
+    res.end(JSON.stringify(Object.hasOwn(results, operation)
+      ? { result: results[operation] } : { error: 'Unexpected browser effect in drain fixture' }));
+  });
+  broker.listen(socket);
+  await once(broker, 'listening');
+  const previous = process.env.PONDEROSA_MANAGED_BROWSER;
+  process.env.PONDEROSA_MANAGED_BROWSER = 'on';
+  let f, checkpoint;
+  try {
+    f = await fixture({ suppliedRoot: root, browserServiceSocket: socket });
+    const chat = await f.createChat('Enabled broker maintenance');
+    const agent = await f.createIdleAgent(chat, 'Inert worker');
+    const status = async () => (await f.api('GET', '/api/ready')).body;
+    await until(async () => (await status()).managedBrowser?.availability === 'configured', 'broker claim');
+    const denied = await f.api('POST', `/api/projects/${chatBrowserOwnerId(chat.id)}/browser`, {});
+    assert.equal(denied.status, 503);
+    assert.match(denied.body.error, /verification timed out/);
+    const originalHold = (await status()).deploymentDrain.browserBrokerHold;
+    assert.equal(originalHold.phase, 'lease');
+    assert.equal(originalHold.code, 'timeout');
+
+    healthy = true;
+    assert.equal(f.ok(await f.api('POST', '/api/deployment/drain')).readyForRestart, false);
+    await f.send(agent.id, 'Stay queued until the explicit resume.');
+    await until(() => firstCustodyClosed && finishCustody, 'bounded custody check and maintenance retry', 6_000);
+    assert.deepEqual((await status()).deploymentDrain.browserBrokerHold, originalHold);
+    finishCustody();
+    const recovered = await until(async () => {
+      const snapshot = await status();
+      return snapshot.deploymentDrain.readyForRestart && snapshot;
+    }, 'restart readiness after proving lease and custody');
+    assert.equal(recovered.leasingRuns, false);
+    assert.equal(recovered.deploymentDrain.browserBrokerHold.failedAt, originalHold.failedAt);
+    assert.ok(recovered.deploymentDrain.browserBrokerHold.recoveredAt);
+    assert.equal(f.turns.length, 0);
+    assert.ok(operations.every(op => ['negotiate_owner', 'claim', 'verify_application_lease', 'check_custody'].includes(op)));
+    f.ok(await f.api('POST', '/api/deployment/resume'));
+    await f.settled(agent.id);
+    assert.equal(f.turns.length, 1);
+
+    healthy = false;
+    finishCustody = undefined;
+    assert.equal((await f.api('POST', `/api/projects/${chatBrowserOwnerId(chat.id)}/browser`, {})).status, 503);
+    const secondHold = (await status()).deploymentDrain.browserBrokerHold;
+    assert.equal(secondHold.recoveredAt, undefined);
+    healthy = true;
+    f.ok(await f.api('POST', '/api/deployment/drain'));
+    await until(() => finishCustody, 'second outage reaches drain custody verification');
+    const custodyDir = path.join(f.dataDir, 'retained-browser-sessions');
+    checkpoint = path.join(custodyDir, randomUUID() + '.json');
+    const checkpointBody = '{}';
+    await mkdir(custodyDir, { recursive: true });
+    await writeFile(checkpoint, checkpointBody, { mode: 0o600 });
+    const verifiesBefore = operations.filter(op => op === 'verify_application_lease').length;
+    finishCustody();
+    await until(() => operations.filter(op => op === 'verify_application_lease').length > verifiesBefore,
+      'maintenance kept the unresolved lease hold');
+    const unresolved = await status();
+    assert.equal(unresolved.deploymentDrain.readyForRestart, false);
+    assert.equal(unresolved.deploymentDrain.retainedBrowserCustody, 1);
+    assert.deepEqual(unresolved.deploymentDrain.browserBrokerHold, secondHold);
+    assert.equal(await readFile(checkpoint, 'utf8'), checkpointBody);
+    assert.equal(f.turns.length, 1);
+    t.diagnostic(JSON.stringify({ operations, custodyChecks, pausedAtRecovery: !recovered.leasingRuns, resumedTurns: f.turns.length }));
+  } finally {
+    if (previous === undefined) delete process.env.PONDEROSA_MANAGED_BROWSER;
+    else process.env.PONDEROSA_MANAGED_BROWSER = previous;
+    if (checkpoint) await rm(checkpoint, { force: true });
+    try { await f?.dispose(false); }
+    catch (error) {
+      // Fixture teardown retains the recorded unknown custody.
+      if (!checkpoint) throw error;
+      assert.match(String(error), /server shutdown did not complete/);
+    }
+    finally {
+      broker.closeAllConnections();
+      await new Promise(resolve => broker.close(resolve));
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});

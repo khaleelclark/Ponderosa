@@ -996,10 +996,12 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
   let browserRecovery: Promise<void> | undefined;
   let browserRecoveryFailed = false;
   let brokerHold: BrowserBrokerHoldDto | undefined;
+  let browserBrokerRecheck: ReturnType<typeof setTimeout> | undefined;
   function holdBrowserBroker(phase: BrowserBrokerHoldDto["phase"], code: BrowserBrokerHoldDto["code"], reason: string): void {
     if (!brokerHold || brokerHold.recoveredAt) {
       brokerHold = { failedAt: new Date().toISOString(), phase, code, reason };
       app.log.warn(brokerHold, "Managed browser broker unavailable");
+      scheduleBrowserBrokerRecheck();
     }
   }
   function recoverBrowserBroker(): void {
@@ -1007,14 +1009,43 @@ export function createServer(opts: CreateServerOptions): PonderosaServer {
     brokerHold = { ...brokerHold, recoveredAt: new Date().toISOString() };
     app.log.info(brokerHold, "Managed browser broker recovered");
   }
+  async function verifyBrowserHoldCustody(hold: BrowserBrokerHoldDto): Promise<boolean> {
+    return !closed && brokerHold === hold && !hold.recoveredAt &&
+      !projectBrowserSessions.unresolvedRetainedCustody(browserSessions) &&
+      await verifyRetainedBrowserCustody() && !closed && brokerHold === hold;
+  }
+  function pendingDrainBrokerHold(): BrowserBrokerHoldDto | undefined {
+    if (!closed && managedBrowserPolicy.mode === "on" && deploymentControl.isDraining() &&
+        !browserRecovery && !browserRecoveryFailed && brokerHold?.phase === "lease" && !brokerHold.recoveredAt) {
+      return brokerHold;
+    }
+  }
+  function scheduleBrowserBrokerRecheck(delayMs = 0): void {
+    if (browserBrokerRecheck || !verifyBrowserBrokerLease || !pendingDrainBrokerHold()) return;
+    const verifyLease = verifyBrowserBrokerLease;
+    // Keep restart maintenance independent of ordinary admission and readiness reads.
+    browserBrokerRecheck = setTimeout(async () => {
+      try {
+        const hold = pendingDrainBrokerHold();
+        if (hold && await verifyLease() && pendingDrainBrokerHold() === hold &&
+            await verifyBrowserHoldCustody(hold) && pendingDrainBrokerHold() === hold) {
+          recoverBrowserBroker();
+        }
+      } catch {
+        // An unavailable broker or unverified custody still blocks restart.
+      } finally {
+        browserBrokerRecheck = undefined;
+        scheduleBrowserBrokerRecheck(1_000);
+      }
+    }, delayMs);
+    browserBrokerRecheck.unref();
+  }
   async function verifyManagedBrowserBroker(): Promise<void> {
     let code: BrowserBrokerHoldDto["code"] = "unknown";
     let reason = "The browser broker verification failed.";
     try {
       if (await verifyBrowserBrokerLease?.()) {
-        if (brokerHold && !brokerHold.recoveredAt &&
-            !projectBrowserSessions.unresolvedRetainedCustody(browserSessions) &&
-            await verifyRetainedBrowserCustody()) recoverBrowserBroker();
+        if (brokerHold && await verifyBrowserHoldCustody(brokerHold)) recoverBrowserBroker();
         return;
       }
       code = "lease_rejected";
@@ -1278,6 +1309,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   let deploymentControl!: ReturnType<typeof createDeploymentControl>;
   function drainDeploymentIdleAuthorities(): void {
     deploymentControl.drainIdleAuthorities();
+    scheduleBrowserBrokerRecheck();
   }
   deploymentControl = createDeploymentControl(app, {
     dataDir: opts.dataDir,
@@ -1375,6 +1407,7 @@ app.server.on("upgrade", linkPreviewUpgrade);
   // Stop new scheduler/resource admissions before the existing memory fence.
   app.addHook("preClose", async () => {
     app.prepareForShutdown();
+    clearTimeout(browserBrokerRecheck);
     coordinationV3Scheduler.requestStop();
     await desktopSessions.shutdown();
   });
