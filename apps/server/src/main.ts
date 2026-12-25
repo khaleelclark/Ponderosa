@@ -8,6 +8,7 @@ import { loadConfig } from "@ponderosa/core/config";
 import { defaultEngineRegistrations } from "@ponderosa/engines";
 import { processBirthMarker } from "@ponderosa/engines";
 import { createServer } from "./app.js";
+import { exposePackagedAgentPlaywright } from "./packaged-agent-playwright.js";
 import { readInstallationManagedBrowserPolicy } from "./managed-browser-policy.js";
 import { LauncherRecordAuthority, validateLauncherRecord } from "./launcher-record-authority.js";
 import { installProcessShutdownHandlers } from "./shutdown.js";
@@ -29,6 +30,9 @@ assertProductionBuildIdentity({
   buildVersion: process.env.PONDEROSA_BUILD_VERSION,
   manifestPath: buildManifest,
 });
+if (managedBrowserPolicy.mode === "off" && process.env.PONDEROSA_SHUTDOWN_RECOVERY !== "1") {
+  exposePackagedAgentPlaywright(here);
+}
 
 const launcherControlToken = process.env.PONDEROSA_LAUNCHER_CONTROL_TOKEN?.trim();
 delete process.env.PONDEROSA_LAUNCHER_CONTROL_TOKEN;
