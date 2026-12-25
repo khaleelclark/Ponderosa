@@ -21,7 +21,7 @@ import { canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256, pinCanoni
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { hasUnresolvedHumanSteering, unfinishedHumanSourceActivationIds } from "./coordination-v3-required-reply-authority.js";
 import { renderUnfinishedHumanTaskContext } from "./coordination-v3-task-objective.js";
-import { delegationOriginsForActivation, hasOutstandingDelegation, openWorkerQuestionSql, pendingTaskWakeIds, runOwnsAwaitedDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
+import { delegationReplyOrigins, hasOutstandingDelegation, openWorkerQuestionSql, pendingTaskWakeIds, runOwnsAwaitedDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
 import type { DirectMessageHistoryProof } from "./direct-message-history.js";
 
 const MAX_INTERNAL_ROLLOVER_FAILURE_CHARACTERS = 1_000;
@@ -1251,7 +1251,7 @@ export class CoordinationV3ContextRolloverAuthority {
       if (retry && (!transition || !this.canRetryDecisionConfirmation(current, transition))) return current;
       if (!transition && current.triggerKind === "automatic" && (this.hasOwnedDelegation(current) || this.hasOutstandingDecisionWait(current))) {
         const wake = pendingTaskWakeIds(this.sqlite, { projectId: current.projectId, agentId: current.agentId,
-          scopeKey: current.scopeKey, originRunIds: taskOriginRunIds(this.sqlite, current.sourceRunId) })
+          scopeKey: current.scopeKey, replyRunId: current.sourceRunId, originRunIds: taskOriginRunIds(this.sqlite, current.sourceRunId) })
           .find(id => this.wakeBelongsToTask(current, id));
         if (wake) return this.bindDelegationWake(current, wake, now);
         if (this.hasOwnedDelegation(current, true) || this.hasOutstandingDecisionWait(current)) {
@@ -1388,7 +1388,7 @@ export class CoordinationV3ContextRolloverAuthority {
 
   private settingsQuestionWake(r: ContextRolloverV3): string | undefined {
     const wakes = pendingTaskWakeIds(this.sqlite, {
-      ...r, originRunIds: taskOriginRunIds(this.sqlite, r.sourceRunId),
+      ...r, replyRunId: r.sourceRunId, originRunIds: taskOriginRunIds(this.sqlite, r.sourceRunId),
     });
     const exact = this.sqlite.prepare(`SELECT 1 FROM agent_activations wake
       WHERE wake.id = ? AND ${openWorkerQuestionSql('wake')} AND ${transitionUnsubmittedActivationSql('wake')}
@@ -1511,12 +1511,16 @@ export class CoordinationV3ContextRolloverAuthority {
       WHERE id = ? AND agent_id = ? AND project_id = ? AND scope_key = ?`)
       .get(r.sourceRunId, r.agentId, r.projectId, r.scopeKey) as { status: string } | undefined;
     if (!source || source.status === 'cancelled') return false;
-    const origins = delegationOriginsForActivation(this.sqlite, activationId);
-    if (!origins.some(id => taskOriginRunIds(this.sqlite, r.sourceRunId).includes(id))) return false;
+    const taskRuns = taskOriginRunIds(this.sqlite, r.sourceRunId);
+    const origins = delegationReplyOrigins(this.sqlite, activationId).filter(origin => origin.sourceActivationId
+      ? origin.runId === r.sourceRunId : taskRuns.includes(origin.runId));
+    if (!origins.length) return false;
     const roots = this.sqlite.prepare(`SELECT source_activation_id FROM required_reply_obligations WHERE run_id = ?`)
       .all(r.sourceRunId) as Array<{ source_activation_id: string }>;
     if (!roots.length) return this.continuationObligationRemains(r);
-    return this.hasOutstandingDecisionWait(r, activationId) || roots.some(root => Boolean(this.sqlite.prepare(`SELECT 1 FROM (
+    const matchingRoots = roots.filter(root => origins.some(origin =>
+      origin.sourceActivationId === null || origin.sourceActivationId === root.source_activation_id));
+    return this.hasOutstandingDecisionWait(r, activationId) || matchingRoots.some(root => Boolean(this.sqlite.prepare(`SELECT 1 FROM (
       SELECT obligation.state, obligation.delivery_phase, obligation.blocking_decision_id, run.status AS run_status FROM required_reply_obligations obligation
       JOIN scheduler_runs run ON run.id = obligation.run_id
       WHERE obligation.source_activation_id = ? AND obligation.agent_id = ?

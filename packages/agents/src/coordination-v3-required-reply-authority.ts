@@ -8,7 +8,7 @@ import type {
 } from "@ponderosa/core";
 import { PRIORITY } from "./coordination-v3-activation.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
-import { delegationOriginsForActivation, hasOutstandingDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
+import { delegationReplyOrigins, hasOutstandingDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
 import type { CreateActivationV3Input } from "./coordination-v3-runtime-communication-authority.js";
 import { requireProviderStartsDrained } from "./provider-start-journal.js";
 import { CoordinationV3SourceEffectsAuthority } from "./coordination-v3-source-effects-authority.js";
@@ -574,12 +574,17 @@ export class CoordinationV3RequiredReplyAuthority {
     const reviewedActivations = input.activations.filter(a => Boolean(this.sqlite.prepare(
       "SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='reviewed_steering'"
     ).get(a.id)));
-    this.transferFromOrigins(input, reviewedActivations.flatMap(a =>
-      delegationOriginsForActivation(this.sqlite, a.id)), false);
-    this.transferFromOrigins(input, input.activations.flatMap(a =>
-      delegationOriginsForActivation(this.sqlite, a.id)), true);
-    const inheritedFinalRoutes = new Set(input.activations.flatMap(a => delegationOriginsForActivation(this.sqlite, a.id))
-      .flatMap(origin => this.forRun(origin)).filter(o => o.deliveryPhase === 'final')
+    const reviewedIds = new Set(reviewedActivations.map(a => a.id));
+    const origins = input.activations.flatMap(a => delegationReplyOrigins(this.sqlite, a.id)
+      .map(origin => ({...origin, reviewed: reviewedIds.has(a.id)})));
+    for (const origin of origins.filter(o => o.reviewed)) {
+      this.transferFromOrigins(input, [origin.runId], false, false, origin.sourceActivationId);
+    }
+    for (const origin of origins) {
+      this.transferFromOrigins(input, [origin.runId], true, false, origin.sourceActivationId);
+    }
+    const inheritedFinalRoutes = new Set(origins.flatMap(origin => this.forRun(origin.runId)
+      .filter(o => o.deliveryPhase === 'final' && (!origin.sourceActivationId || o.sourceActivationId === origin.sourceActivationId)))
       .map(o => stableJson(o.replyAuthority)));
     const required = requiredReplyAuthoritiesForActivations(input.activations);
     const insert = this.sqlite.prepare(`
@@ -759,11 +764,12 @@ export class CoordinationV3RequiredReplyAuthority {
   private transferFromOrigins(input: {
     runId: string; projectId: string; agentId: string; scopeKey: string; now: string;
     activations?: readonly ActivationInput[];
-  }, originRunIds: string[], finalOnly = false, paused = false): void {
+  }, originRunIds: string[], finalOnly = false, paused = false, recoverySource?: string | null): void {
     for (const originRunId of new Set(originRunIds)) {
       const roots = this.forRun(originRunId).filter(o =>
         o.projectId === input.projectId && o.agentId === input.agentId && o.scopeKey === input.scopeKey);
       for (const root of roots) {
+        if (recoverySource && root.sourceActivationId !== recoverySource) continue;
         const row = this.sqlite.prepare(`
           SELECT obligation.run_id, run.status AS run_status FROM required_reply_obligations obligation
           JOIN scheduler_runs run ON run.id = obligation.run_id
@@ -774,6 +780,7 @@ export class CoordinationV3RequiredReplyAuthority {
         const predecessor = row ? this.forRun(row.run_id).find(o => o.sourceActivationId === root.sourceActivationId) : undefined;
         if (!predecessor || predecessor.runId === input.runId) continue;
         const isRecovery = input.activations?.some(a => a.id === predecessor.recoveryActivationId && a.kind === 'required_reply_recovery');
+        if (recoverySource && !isRecovery) continue;
         const answeredDecision = predecessor.blockingDecisionId && input.activations?.some(a => Boolean(this.sqlite.prepare(`
           SELECT 1 FROM activation_sources source JOIN agent_activations wake ON wake.id=source.activation_id
           WHERE source.activation_id=? AND source.source_kind='task_decision' AND source.source_id=?
