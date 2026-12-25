@@ -1423,6 +1423,10 @@ export class CoordinationV3Store {
     this.runLifecycleAuthority.deferUninjectedRun(runId, fence, new Date().toISOString(), workerId);
   }
 
+  deferUnsubmittedModeratorRun(runId: string, fence: number, workerId: string): void {
+    this.runLifecycleAuthority.deferUninjectedRun(runId, fence, new Date().toISOString(), workerId, true);
+  }
+
   setRunContextDisposition(
     runId: string,
     fence: number,

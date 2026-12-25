@@ -39,6 +39,7 @@ export const DISPATCH_LATENCY_SAMPLE_LIMIT = 256;
 
 export interface ActivationPromptCompilation {
   inputFiles?: RuntimeInputFile[];
+  moderatorChallengeScope?: Record<string, string[]>;
   prompt: string;
 }
 

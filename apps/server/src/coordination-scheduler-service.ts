@@ -1,3 +1,4 @@
+import { ModeratorFollowups } from "./moderator-followup.js";
 import { assistantAssignmentSource } from "./assistant-assignment-source.js";
 import { freshFailureDiagnostic } from "./working-copy-diagnostic.js";
 import { pauseOwnedNativeGoal } from "./native-goal-stop.js";
@@ -372,7 +373,7 @@ export function createCoordinationScheduler(
 
   return new CoordinationV3Scheduler(
   coordinationV3,
-  async (lease, prompt) => {
+  async (lease, prompt, { moderatorChallengeScope }) => {
     const activationPayloads = lease.activations
       .map((activation) => activation.payload)
       .filter((payload): payload is Record<string, unknown> => Boolean(payload) && typeof payload === "object");
@@ -416,7 +417,7 @@ export function createCoordinationScheduler(
     // A coalesced bundle can start with a recovery/coordination source before
     // the authored message selected above. Preserve the complete compiled
     // authority rather than assuming the authored message was Activation 1.
-    const originalDispatchText = lease.activations.length > 1
+    const originalDispatchText = moderatorChallengeScope || lease.activations.length > 1
       ? prompt
       : typeof dispatch?.text === "string" ? dispatch.text : prompt;
     const dispatchText = lease.activations.length === 1 && originalDispatchText !== prompt && typeof steeringRecovery?.instruction === "string"
@@ -461,6 +462,7 @@ export function createCoordinationScheduler(
         v3FreshProviderSession: recoveredDecision || coordinationV3.isReviewedSteeringRun(lease.runId)
           || coordinationV3.runChangesScope(lease.runId, lease.agentId),
         v3ActivationPrompt: prompt,
+        ...(moderatorChallengeScope ? {v3ModeratorChallengeScope:moderatorChallengeScope} : {}),
         ...(communication?.eventId ? { v3CommunicationEventId: communication.eventId } : {}),
       },
     });
@@ -633,7 +635,12 @@ export function createCoordinationScheduler(
         }
       }
       signal.throwIfAborted();
-      const compilation = compileActivationPrompt(lease, {
+      const moderatorChallengeScope: Record<string,string[]> = {};
+      const followups = new ModeratorFollowups(store,coordinationV3);
+      const activations = lease.activations.map(activation => ({
+        ...activation,payload:followups.projectReminder(activation.id,activation.payload,moderatorChallengeScope),
+      }));
+      const compilation = compileActivationPrompt({...lease,activations}, {
         maxUtf8Bytes: MAX_INTERNAL_DISPATCH_UTF8_BYTES,
         signal,
         deadlineAt,
@@ -692,7 +699,8 @@ export function createCoordinationScheduler(
         if (defaultReply) capability.defaultReply = defaultReply;
         else delete capability.defaultReply;
       }
-      return { ...compilation, prompt, inputFiles };
+      return { ...compilation, prompt, inputFiles,
+        ...(Object.keys(moderatorChallengeScope).length ? {moderatorChallengeScope} : {}) };
     },
     dispatchProviderOperation: async (operation) => {
       const entry = [...activeRuns.entries()].find(([, run]) => run.runId === operation.runId);

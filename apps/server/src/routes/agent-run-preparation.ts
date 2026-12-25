@@ -103,6 +103,7 @@ interface PrepareAgentRunInput {
   v3InjectionId: string | undefined;
   v3FreshProviderSession: boolean | undefined;
   v3ActivationPrompt: string | undefined;
+  moderatorChallengeScope?: Record<string,string[]>;
   effectiveModel: string | undefined;
   effectiveEffort: string | undefined;
   effectiveSpeed: string | undefined;
@@ -258,6 +259,7 @@ export async function prepareAgentRun(
     v3InjectionId,
     v3FreshProviderSession,
     v3ActivationPrompt,
+    moderatorChallengeScope,
     effectiveModel,
     effectiveEffort,
     effectiveSpeed,
@@ -659,6 +661,7 @@ export async function prepareAgentRun(
     typeof (payload as {moderatorFollowupId?:unknown}|undefined)?.moderatorFollowupId === "string")
     ? new ModeratorFollowups(store,coordinationV3) : undefined;
   moderatorFollowups?.requireCurrentRun(runId,workspace);
+  if (moderatorFollowups && !moderatorChallengeScope) throw new Error("The moderator reminder has no scoped prompt.");
   const assertAssistantAssignmentCurrent = delegatedAssignment || freshSpecialist || assertWorkspaceFollowupCurrent || moderatorFollowups ? () => {
     moderatorFollowups?.requireCurrentRun(runId,workspace);
     assertWorkspaceFollowupCurrent?.();
@@ -1968,6 +1971,7 @@ export async function prepareAgentRun(
     if (exactDirectSource && !clipped.has(exactDirectSource.eventId)) complete.add(exactDirectSource.eventId);
     return {
       schemaVersion: 3,
+      ...(moderatorChallengeScope ? {moderatorChallengeScope} : {}),
       inputFiles,
       contextBudget: input.contextBudget,
       historyContext: { boundary: historyRetrievalBoundary, additionalHistory: input.additionalHistory,
@@ -2094,6 +2098,7 @@ export async function prepareAgentRun(
   const recoveryProviderInput = preflightRecoveryRollover?.replacementRunId
     ? store.getProviderInput(preflightRecoveryRollover.replacementRunId, true)
     : undefined;
+  if (moderatorChallengeScope && recoveryProviderInput) throw new Error("A moderator reminder cannot reuse a saved provider packet.");
   if (preflightRecoveryRollover && (!recoveryProviderInput?.exactPrompt ||
       recoveryProviderInput.exactSystemPrompt === undefined ||
       recoveryProviderInput.sourceManifest.schemaVersion !== 3)) {

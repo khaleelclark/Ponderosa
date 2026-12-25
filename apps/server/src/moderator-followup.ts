@@ -32,6 +32,10 @@ function privateRecipient(event: CommunicationEvent): string | undefined {
   }
 }
 
+function reminderText(moderator: string, challenges: string[]): string {
+  return `The operator asked the moderator to follow up once on ${challenges.join(", ")}. If you have a substantive answer or concession, send it to the moderator (${moderator}) and cite the challenge. Do not start another round.`;
+}
+
 export class ModeratorFollowups {
   constructor(private readonly store: AgentStore, private readonly coordination: CoordinationV3Store) {}
 
@@ -171,10 +175,12 @@ export class ModeratorFollowups {
   }
 
   private responseAddresses(plan: Followup, evidence: CommunicationEvent, challenges: string[]): boolean {
-    const inputs = this.db.prepare(`SELECT COALESCE(json_extract(message.payload_json,'$.communication.eventId'),message.id) AS id
+    const inputs = this.db.prepare(`SELECT COALESCE(json_extract(message.payload_json,'$.communication.eventId'),message.id) AS id,
+        packet.source_manifest_json AS manifest
       FROM runtime_communications response
       JOIN scheduler_runs run ON run.id=json_extract(response.sender_json,'$.executionId')
         AND run.project_id=response.project_id AND run.agent_id=? AND run.scope_key=?
+      LEFT JOIN provider_inputs packet ON packet.execution_id=run.id AND packet.scheduler_run_id=run.id
       JOIN scheduler_prompt_injections injection ON injection.run_id=run.id
         AND injection.state='acknowledged' AND injection.acknowledged_at<=response.created_at
         AND (injection.kind='turn' OR injection.sequence<=json_extract(response.payload_json,'$.acknowledgedInputSequence'))
@@ -187,12 +193,15 @@ export class ModeratorFollowups {
         SELECT 1 FROM activation_sources revision WHERE revision.activation_id=activation.id
           AND revision.source_kind='queued_message_revision'
       )`)
-      .all(plan.respondent_id,`conversation:${plan.conversation_id}`,evidence.eventId,plan.project_id) as Array<{id:string}>;
+      .all(plan.respondent_id,`conversation:${plan.conversation_id}`,evidence.eventId,plan.project_id) as Array<{id:string;manifest:string|null}>;
     const ids = new Set(inputs.map(input => input.id));
-    const reminder = ids.has(`moderator-followup:${plan.id}`)
-      ? this.coordination.runtimeCommunication(`moderator-followup:${plan.id}`) : undefined;
-    const prompted = (reminder?.payload as {moderatorChallengeIds?: string[]}|undefined)?.moderatorChallengeIds
+    const reminderId = `moderator-followup:${plan.id}`;
+    const reminderInput = inputs.find(input => input.id === reminderId);
+    const manifest = JSON.parse(reminderInput?.manifest ?? "{}") as {moderatorChallengeScope?: Record<string,string[]>};
+    const reminder = reminderInput && this.coordination.runtimeCommunication(reminderId);
+    const originalScope = (reminder?.payload as {moderatorChallengeIds?: string[]}|undefined)?.moderatorChallengeIds
       ?? (JSON.parse(plan.challenges_json) as string[]);
+    const prompted = manifest.moderatorChallengeScope ? manifest.moderatorChallengeScope[reminderId] ?? [] : originalScope;
     return challenges.every(challenge => ids.has(challenge) || Boolean(reminder && prompted.includes(challenge)));
   }
 
@@ -297,6 +306,19 @@ export class ModeratorFollowups {
       WHERE attached.run_id=? AND json_type(a.payload_json,'$.moderatorFollowupId')='text'`).all(runId) as Followup[];
   }
 
+  projectReminder(activationId: string, payload: unknown, scope: Record<string,string[]>): unknown {
+    const reminder = payload as {moderatorFollowupId?: string;communication?: CommunicationEvent;dispatch?: object} | undefined;
+    if (!reminder?.moderatorFollowupId || !reminder.communication) return payload;
+    const plan = this.db.prepare("SELECT * FROM moderator_followups WHERE reminder_activation_id=? AND state='reminded'")
+      .get(activationId) as Followup|undefined;
+    if (!plan || plan.id !== reminder.moderatorFollowupId) return payload;
+    const challenges = this.openChallenges(plan);
+    scope[reminder.communication.eventId] = challenges;
+    const text = reminderText(plan.moderator_id,challenges);
+    return {...reminder,moderatorChallengeIds:challenges,communication:{...reminder.communication,text},
+      dispatch:{...reminder.dispatch,text}};
+  }
+
   requireCurrentRun(runId: string, workspace: Pick<WorkspaceStore,"listDecisions">): void {
     const rows = this.runPlans(runId);
     if (!rows.length || rows.some(row=>!row.id || !this.allowed(row) || this.scopeRevised(row) || this.decisionPending(row,workspace) || !this.settled(row,runId))) {
@@ -305,10 +327,24 @@ export class ModeratorFollowups {
   }
 
   deferProviderBlockedRun(runId: string, fence: number, blocked: (plan: Followup) => boolean): boolean {
+    return this.deferReminderRun(runId,fence,blocked);
+  }
+
+  deferChangedSubmission(runId: string, fence: number, workerId: string, scope: Record<string,string[]>,
+    blocked: (plan: Followup) => boolean): boolean {
+    return this.deferReminderRun(runId,fence,blocked,{workerId,scope});
+  }
+
+  private deferReminderRun(runId: string, fence: number, blocked: (plan: Followup) => boolean,
+    submission?: {workerId:string;scope:Record<string,string[]>}): boolean {
     return this.db.transaction(()=>{
-      const held = this.runPlans(runId).filter(plan=>plan.id && blocked(plan));
-      if (!held.length) return false;
-      this.coordination.deferUninjectedRun(runId,fence);
+      const plans = this.runPlans(runId).filter(plan=>plan.id);
+      const held = plans.filter(blocked);
+      const changed = submission && plans.some(plan =>
+        JSON.stringify(submission.scope[`moderator-followup:${plan.id}`]) !== JSON.stringify(this.openChallenges(plan)));
+      if (!held.length && !changed) return false;
+      if (submission) this.coordination.deferUnsubmittedModeratorRun(runId,fence,submission.workerId);
+      else this.coordination.deferUninjectedRun(runId,fence);
       const hold = this.db.prepare(`UPDATE agent_activations SET available_at=?
         WHERE id=? AND state IN ('pending','retry_pending')`);
       for (const plan of held) {
@@ -346,7 +382,7 @@ export class ModeratorFollowups {
           eventId:id,schemaVersion:2,projectId:plan.project_id,conversationId:plan.conversation_id,
           sender:{kind:"system",component:"collaboration-supervision"},intent:"collaboration",
           audience:{kind:"agents",agentIds:[plan.respondent_id]},causationId:plan.id,correlationId:plan.assignment_id,
-          text:`The operator asked the moderator to follow up once on ${challenges.join(", ")}. If you have a substantive answer or concession, send it to the moderator (${plan.moderator_id}) and cite the challenge. Do not start another round.`,
+          text:reminderText(plan.moderator_id,challenges),
           createdAt:new Date().toISOString(),
         };
         const result = this.coordination.recordRuntimeCommunication({id,projectId:plan.project_id,

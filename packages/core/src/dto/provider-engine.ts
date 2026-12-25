@@ -65,6 +65,8 @@ export interface RetainedNormalRuntimeContract {
 }
 
 export interface ProviderInputSourceManifestV3 {
+  /** Challenge IDs rendered for each moderator reminder in this exact packet. */
+  moderatorChallengeScope?: Record<string, string[]>;
   /** Speaker identity observed by the host when authorizing this packet. */
   assistantSpeakerAgentId?: string | null;
   /** Exact additional structured input submitted alongside this accepted packet. */

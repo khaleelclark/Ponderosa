@@ -300,6 +300,7 @@ export function registerAgentMessageRunRoute(
       v3FreshProviderSession?: boolean;
       /** Server-only durable activation bundle assembled by the scheduler. */
       v3ActivationPrompt?: string;
+      v3ModeratorChallengeScope?: Record<string,string[]>;
       /** Server-only canonical authored communication referenced by the activation. */
       v3CommunicationEventId?: string;
     };
@@ -315,7 +316,7 @@ export function registerAgentMessageRunRoute(
         "text", "assistantTask", "idempotencyKey", "engine", "model", "effort", "speed", "agentMentionDepth", "agentMentionTrail", "sourceChannel",
         "shareWithOrganization", "activeRunDelivery", "sourceConversationId",
         "attachmentIds", "draftAttachmentIds", "draftId", "draftOwnerId", "v3SchedulerRunId", "v3FencingToken", "v3InjectionId",
-        "v3FreshProviderSession", "v3ActivationPrompt", "v3CommunicationEventId",
+        "v3FreshProviderSession", "v3ActivationPrompt", "v3CommunicationEventId", "v3ModeratorChallengeScope",
       ]);
       const unknownMessageFields = Object.keys(candidate).filter((key) => !allowedMessageFields.has(key));
       if (unknownMessageFields.length) {
@@ -404,6 +405,7 @@ export function registerAgentMessageRunRoute(
         candidate.v3InjectionId,
         candidate.v3FreshProviderSession,
         candidate.v3ActivationPrompt,
+        candidate.v3ModeratorChallengeScope,
         candidate.v3CommunicationEventId,
       ].some((value) => value !== undefined);
       const savedUserRuntime = () => !carriesSchedulerIdentity && proposedCommunicationEventId
@@ -580,7 +582,7 @@ export function registerAgentMessageRunRoute(
       const v3CommunicationEventId = request.body.v3CommunicationEventId;
       if ((v3SchedulerRunId !== undefined || v3FencingToken !== undefined || v3InjectionId !== undefined ||
           v3FreshProviderSession !== undefined || v3ActivationPrompt !== undefined ||
-          v3CommunicationEventId !== undefined) && !internalV3Dispatch) {
+          v3CommunicationEventId !== undefined || request.body.v3ModeratorChallengeScope !== undefined) && !internalV3Dispatch) {
         return reply.code(403).send({ error: "V3 scheduler identity is server-controlled" });
       }
       if (internalV3Dispatch && (!v3SchedulerRunId || !Number.isSafeInteger(v3FencingToken) || !v3InjectionId ||
@@ -1142,6 +1144,7 @@ export function registerAgentMessageRunRoute(
         v3InjectionId,
         v3FreshProviderSession,
         v3ActivationPrompt,
+        moderatorChallengeScope:request.body.v3ModeratorChallengeScope,
         effectiveModel,
         effectiveEffort,
         effectiveSpeed,
@@ -1516,6 +1519,7 @@ export function registerAgentMessageRunRoute(
         capabilityRestrictions,
         connectedToolApprovals,
         assertAssistantAssignmentCurrent,
+        moderatorChallengeScope:request.body.v3ModeratorChallengeScope,
         inputFiles,
         runtimeAttachmentDirectory,
         runtimeAttachmentCleanupAfterRun,
