@@ -40,16 +40,23 @@ export function assistantMemoryRefreshUnsubmittedSql(run:string):string {
         AND NOT EXISTS(SELECT 1 FROM scheduler_run_activations other WHERE other.run_id=${run}.id AND other.activation_id<>a.id)))`;
 }
 
-// Only the fenced host return before native submission can attest a prepared
-// ordinary continuation. Keep the exact packet and injection as audit evidence.
-function deferredRetainedPromptSql(activation:string, run:string):string {
+// A fenced host return can attest a prepared packet only before submission.
+// The receipt, packet, and cancelled injection must name the same work.
+function deferredPreparedPromptSql(activation:string, run:string):string {
   return `(${noSubmissionSql(run)} AND ${run}.status='cancelled' AND ${run}.side_effects_fenced_at IS NOT NULL
-    AND ${run}.context_disposition='continued_session'
-    AND EXISTS (SELECT 1 FROM activation_sources receipt WHERE receipt.activation_id=${activation}.id
-      AND receipt.source_kind='retained_prompt_admission_deferred' AND receipt.source_id=${run}.id)
-    AND EXISTS (SELECT 1 FROM provider_inputs packet WHERE packet.execution_id=${run}.id
-      AND packet.scheduler_run_id=${run}.id AND packet.agent_id=${run}.agent_id AND packet.project_id=${run}.project_id
-      AND EXISTS (SELECT 1 FROM json_each(packet.source_manifest_json,'$.activationIds') item WHERE item.value=${activation}.id))
+    AND EXISTS (SELECT 1 FROM provider_inputs packet
+      JOIN activation_sources receipt ON receipt.activation_id=${activation}.id AND receipt.source_id=${run}.id
+      WHERE packet.execution_id=${run}.id AND packet.scheduler_run_id=${run}.id
+        AND packet.agent_id=${run}.agent_id AND packet.project_id=${run}.project_id
+        AND EXISTS (SELECT 1 FROM json_each(packet.source_manifest_json,'$.activationIds') item WHERE item.value=${activation}.id)
+        AND ((receipt.source_kind='retained_prompt_admission_deferred' AND ${run}.context_disposition='continued_session')
+          OR (receipt.source_kind='moderator_prompt_admission_deferred' AND EXISTS (
+            SELECT 1 FROM moderator_followups plan
+            JOIN json_each(packet.source_manifest_json,'$.moderatorChallengeScope') challenge
+              ON challenge.key='moderator-followup:' || plan.id AND challenge.type='array'
+            WHERE plan.reminder_activation_id=${activation}.id AND plan.project_id=${activation}.project_id
+              AND plan.respondent_id=${activation}.agent_id AND ${activation}.scope_key='conversation:' || plan.conversation_id
+              AND plan.id=json_extract(${activation}.payload_json,'$.moderatorFollowupId')))))
     AND EXISTS (SELECT 1 FROM scheduler_prompt_injections delivery WHERE delivery.run_id=${run}.id
       AND delivery.kind='turn' AND delivery.state='cancelled'
       AND EXISTS (SELECT 1 FROM json_each(delivery.activation_ids_json) item WHERE item.value=${activation}.id)))`;
@@ -70,7 +77,7 @@ export function transitionUnsubmittedActivationSql(activation:string):string {
           run.id IS NULL OR run.project_id<>${activation}.project_id OR run.agent_id<>${activation}.agent_id
           OR run.scope_key<>${activation}.scope_key OR run.status NOT IN ('failed','cancelled')
           OR run.terminal_at IS NULL OR attached.consumed_at IS NOT NULL
-          OR NOT (${runUnsubmittedSql('run')} OR ${deferredRetainedPromptSql(activation,'run')}
+          OR NOT (${runUnsubmittedSql('run')} OR ${deferredPreparedPromptSql(activation,'run')}
             OR ${assistantMemoryRefreshUnsubmittedSql('run')})
         )
       ))

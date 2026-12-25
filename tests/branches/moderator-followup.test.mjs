@@ -7,10 +7,12 @@ import {EngineAvailabilityStore} from '../../apps/server/dist/engine-availabilit
 import {ResourceAdmission} from '../../apps/server/dist/resource-admission.js';
 import {ModeratorFollowups} from '../../apps/server/dist/moderator-followup.js';
 import {withFixture,until} from '../shared/fixture.mjs';
+import {inertCodex} from '../shared/inert-codex.mjs';
 
 for(const mode of ['off','silence','held','stopped','team','private','multi','repeat','new-challenge','decision','provider','cross-engine','late-claim','queued-partial','resolved','partial','peer-spoof','corrected','revoked','uncertain','arguments'])
 test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000:45_000},t=>{
  let store, quietAgents, availability, lateDenial;
+ let unguardedSubmissions=0;
  const crossEngine=['cross-engine','late-claim','queued-partial'].includes(mode);
  const holdEngine=mode==='queued-partial'?'codex':'claude';
  const providerWakes=[];
@@ -253,6 +255,7 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
     recent:f.turns.filter(turn=>turn.agentId===respondent.id).slice(beforeRespondent).map(turn=>({clientMessageId:turn.input.clientMessageId,reminder:turn.input.prompt.includes('operator asked the moderator')})),
     engineDenied:availability.denial(holdEngine)?.failureCategory}));
    assert.equal(reminderTurns().length,0);
+   if(mode==='late-claim')assert.equal(unguardedSubmissions,0);
    const originalReminders=followups();
    assert.equal(originalReminders.length,1);
    const receipt=store.sqlite.prepare(`SELECT a.delivery_failures,run.status,run.prompt_injection_state,
@@ -387,13 +390,38 @@ test(`scoped moderator follow-up with ${mode}`,{timeout:mode==='provider'?90_000
    assert.equal(notices(),1);
    assert.equal(instructions().length,1,'repeating the consumed instruction keeps its original disposition');
   }
-  if(mode==='uncertain')assert.equal(notices(),0);
+  if(mode==='uncertain'){
+   assert.equal(notices(),0);
+   assert.equal(unguardedSubmissions,1);
+   const activationId=instructions()[0].reminder_activation_id;
+   assert.equal(coordination().settingsTransitionUnsubmittedActivation({
+    projectId:chat.projectId,agentId:respondent.id,activationId,scopeKey:`conversation:${chat.id}`,
+   }),false,'an interrupted unguarded adapter submission cannot become a proven no-write return');
+  }
+  if(mode==='late-claim')assert.equal(unguardedSubmissions,1);
   assert.equal(followups().length,reminds?1:0);
   assert.equal(turns(other.id),beforeOther);
   if(mode==='queued-partial')assert.equal(reminderTurns().length,1);
   else assert.equal(turns(respondent.id),beforeRespondent+(reminds?1:0));
   assert.equal(coordination().deliveryReceiptsForCommunication(chat.projectId,challengeId).filter(item=>item.providerAcknowledged).length,2);
- },{diagnosticProvider:crossEngine,storeFactory:directory=>store=new AgentStore(directory),providerRunPlan:({agentId})=>quietAgents?.has(agentId)?noop:undefined});
+ },{diagnosticProvider:crossEngine,storeFactory:directory=>store=new AgentStore(directory),
+  onProviderSession:mode==='late-claim'||mode==='uncertain' ? session=>{
+   const start=session.startTurn.bind(session);
+   session.startTurn=input=>{
+    if(input.prompt.includes('operator asked the moderator')){
+     const injection=store.sqlite.prepare(`SELECT i.state,i.submitted_at FROM moderator_followups plan
+      JOIN scheduler_run_activations attached ON attached.activation_id=plan.reminder_activation_id
+      JOIN scheduler_prompt_injections i ON i.run_id=attached.run_id
+      WHERE plan.state='reminded' ORDER BY i.created_at DESC LIMIT 1`).get();
+     assert.equal(input.beforeSubmit,undefined,'unguarded adapters have no trusted adapter-internal hook');
+     assert.equal(injection?.state,'submitted','host records submission before entering the adapter');
+     assert.ok(injection.submitted_at);
+     unguardedSubmissions++;
+    }
+    return start(input);
+   };
+  } : undefined,
+  providerRunPlan:({agentId})=>quietAgents?.has(agentId)?noop:undefined});
 });
 
 test('moderator ledger is removed only by canonical Chat and Project deletion', {timeout:30_000}, t=>{
@@ -411,4 +439,122 @@ test('moderator ledger is removed only by canonical Chat and Project deletion', 
   assert.equal(store.commitProjectDeletion(retained.projectId)?.projectId,retained.projectId);
   assert.deepEqual(store.sqlite.prepare('SELECT conversation_id FROM moderator_followups').all(),[]);
  },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+test('durably claimed native moderator turn stops before a Codex turn/start RPC', {timeout:45_000}, t=>{
+ let store, availability, refused, native, respondent;
+ const denial=EngineAvailabilityStore.prototype.denial;
+ t.mock.method(EngineAvailabilityStore.prototype,'denial',function(id){
+  availability=this;
+  return denial.call(this,id);
+ });
+ const append=AgentStore.prototype.appendEvent;
+ t.mock.method(AgentStore.prototype,'appendEvent',function(agentId,event,...args){
+  const result=append.call(this,agentId,event,...args);
+  if(!refused && this===store && event.type==='agent_lifecycle' && event.status==='running' &&
+     store.sqlite.prepare(`SELECT 1 FROM moderator_followups plan
+       JOIN scheduler_run_activations a ON a.activation_id=plan.reminder_activation_id
+       JOIN provider_inputs packet ON packet.scheduler_run_id=a.run_id
+       WHERE a.run_id=? AND plan.state='reminded'`).get(event.executionId)){
+   refused=availability.record({engineId:'claude',available:false,source:'operator_probe',
+    failureCategory:'unavailable',detail:'Inert protocol test refusal after durable claim'});
+  }
+  return result;
+ });
+ return withFixture(t,async f=>{
+  const chat=await f.createChat('Disposable native protocol debate');
+  const moderator=f.ok(await f.api('POST',`/api/projects/${chat.projectId}/agents`,{
+   title:'Moderator',engine:'claude',conversationId:chat.id,idempotencyKey:randomUUID(),
+  }));
+  const author=f.ok(await f.api('POST',`/api/projects/${chat.projectId}/agents`,{title:'Author',engine:'claude',conversationId:chat.id,idempotencyKey:randomUUID()}));
+  respondent=await f.createIdleAgent(chat,'Respondent');
+  const assignment=await f.send(moderator.id,'Moderate the disposable debate.');
+  await f.settled(moderator.id);
+  let challenge;
+  f.plans.set(author.id,[{output:false,run:async session=>{
+   challenge=f.ok(await f.tool(session,'ponderosa_message',{intent:'collaboration',
+    recipientAgentIds:[respondent.id],text:'Why is the total lower?',idempotencyKey:randomUUID()})).eventId;
+   f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Challenge issued.'}));
+  }}]);
+  const requests=async()=> (await native.requests()).filter(msg=>msg.method==='turn/start');
+  await f.send(author.id,'Issue one challenge.');
+  await until(()=>challenge,'challenge identity');
+  const original=await until(async()=> (await requests())[0],'challenge RPC');
+  await native.sendAnswer('Ordinary private completion.',original.params.threadId);
+  const coordination=()=>new CoordinationV3Store(store.sqlite);
+  await until(()=>coordination().deliveryReceiptsForCommunication(chat.projectId,challenge)
+   .some(r=>r.state==='processed'&&r.providerAcknowledged),'acknowledged challenge receipt');
+  const instruction=await f.send(moderator.id,`Follow up once on challenge ${challenge} with ${respondent.id} for assignment ${assignment.communicationEventId}.`);
+  const reminder=()=>store.sqlite.prepare(`SELECT a.id,a.delivery_failures,run.id AS run_id,run.status,injection.state,injection.submitted_at
+     FROM moderator_followups plan JOIN agent_activations a ON a.id=plan.reminder_activation_id
+     JOIN scheduler_run_activations attached ON attached.activation_id=a.id JOIN scheduler_runs run ON run.id=attached.run_id
+     JOIN scheduler_prompt_injections injection ON injection.run_id=run.id
+     WHERE plan.id=? ORDER BY run.created_at DESC LIMIT 1`).get(instruction.communicationEventId);
+  await until(async()=>refused&&((await requests()).length>1||reminder()?.state==='cancelled'),'post-claim refusal');
+  assert.equal((await requests()).length,1,'refusal must precede the built-in native RPC');
+  const held=reminder();
+  const scopeKey=`conversation:${chat.id}`;
+  const unsubmitted=()=>coordination().settingsTransitionUnsubmittedActivation({
+   projectId:chat.projectId,agentId:respondent.id,activationId:held.id,scopeKey,
+  });
+  const marker=store.sqlite.prepare(`SELECT source_kind FROM activation_sources
+   WHERE activation_id=? AND source_kind='moderator_prompt_admission_deferred'`).get(held.id);
+  const beforeRestart=unsubmitted();
+
+  assert.equal(marker?.source_kind,'moderator_prompt_admission_deferred');
+  assert.equal(held.status,'cancelled');
+  assert.equal(held.submitted_at,null);
+  assert.equal(held.delivery_failures,0);
+  await f.reopen();
+  assert.equal(reminder().id,held.id);
+  t.diagnostic(JSON.stringify({marker:marker?.source_kind,activationId:held.id,
+   inputSubmitted:held.submitted_at,unsubmittedBeforeRestart:beforeRestart,unsubmittedAfterRestart:unsubmitted()}));
+
+  // Each mutation is rolled back before readiness returns.
+  for (const [label,sql,value] of [
+   ['wrong receipt Run',"UPDATE activation_sources SET source_id='unrelated' WHERE source_kind='moderator_prompt_admission_deferred' AND source_id=?",held.run_id],
+   ['wrong plan attachment',"UPDATE moderator_followups SET reminder_activation_id=NULL WHERE reminder_activation_id=?",held.id],
+   ['wrong packet member',"UPDATE provider_inputs SET source_manifest_json=json_set(source_manifest_json,'$.activationIds',json('[]')) WHERE scheduler_run_id=?",held.run_id],
+   ['missing challenge proof',"UPDATE provider_inputs SET source_manifest_json=json_remove(source_manifest_json,'$.moderatorChallengeScope') WHERE scheduler_run_id=?",held.run_id],
+   ['wrong injection member',"UPDATE scheduler_prompt_injections SET activation_ids_json='[]' WHERE run_id=?",held.run_id],
+   ['submission evidence',"UPDATE scheduler_prompt_injections SET submitted_at=created_at WHERE run_id=?",held.run_id],
+   ['unknown injection',"UPDATE scheduler_prompt_injections SET state='outcome_unknown' WHERE run_id=?",held.run_id],
+  ]) {
+   store.sqlite.exec('SAVEPOINT moderator_proof_control');
+   try {
+    assert.equal(store.sqlite.prepare(sql).run(value).changes,1,label);
+    assert.equal(unsubmitted(),false,label);
+   } finally {
+    store.sqlite.exec('ROLLBACK TO moderator_proof_control');
+    store.sqlite.exec('RELEASE moderator_proof_control');
+   }
+  }
+  assert.equal(unsubmitted(),true,'settings preflight recognizes only the exact fenced no-write receipt');
+
+  assert.equal((await requests()).length,1);
+  assert.ok(availability.record({engineId:'claude',available:true,source:'operator_probe'}).available);
+  const followup=await until(async()=> (await requests())[1] ||
+   store.sqlite.prepare("SELECT source_id FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").get(held.id),
+   'native recovery admission outcome');
+  t.diagnostic(JSON.stringify({secondRpc:(await requests()).length>1,reservation:!followup.params,retainedActivation:reminder().id===held.id}));
+  assert.ok(followup.params,'proven uninjected reminder must advance instead of entering settings review');
+  assert.ok(JSON.stringify(followup.params.input).includes(`follow up once on ${challenge}.`));
+  await native.sendAnswer('Ordinary private completion.',followup.params.threadId);
+  await until(()=>store.sqlite.prepare("SELECT 1 FROM moderator_followups WHERE id=? AND state='reported'").get(instruction.communicationEventId),'unresolved report');
+  assert.equal((await requests()).length,2);
+  assert.equal(beforeRestart,true);
+  await f.reopen();
+  const workspace=new WorkspaceStore(f.dataDir);
+  try {
+   const notice=workspace.getNotificationByDedupeKey(`moderator-unresolved:${instruction.communicationEventId}`);
+   assert.equal(notice?.communicationEventId,assignment.communicationEventId);
+   assert.ok(notice.body.includes(challenge));
+  } finally {
+   workspace.close();
+  }
+  assert.equal((await requests()).length,2);
+
+  t.diagnostic(JSON.stringify({nativeTurnsBeforeRefusal:1,nativeTurnsDuringRefusal:1,nativeTurnsAfterRecovery:2,activationPreserved:true,unresolvedReports:1}));
+ },{diagnosticProvider:true,storeFactory:dir=>store=new AgentStore(dir),
+  nativeAdapterForEngine:async root=>{native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true});return native.adapter;}});
 });
