@@ -660,7 +660,7 @@ function creationStorage(){removeBrowserStorage('sessionStorage',creationJournal
 async function creationActionFixture(){
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/NewChatComposer.tsx',import.meta.url),'utf8');
  const code=source.slice(source.indexOf('  const retire ='),source.indexOf('  useEffect(() => {\n    if (!creationKey')),errors=[],opened=[],invalidated=[],requests=[];
- const scope={...creationJournal,ApiRequestError,definitiveSubmissionStatus,resolveConversationEngine,owner:{product:'branches',branchId:'owner'},creationKey:'same-intent',browserAllowed:true,locked:{current:false},mounted:{current:true},engines:[{id:'codex',installed:true,enabled:true,authentication:'authenticated',intakeReady:true}],setBusy(){},setRejectedOpening(){},setRetryNeeded(){},importOnCreate:{current:false},draftKey:undefined,folder:undefined,setError:value=>errors.push(value),queryKeys:{projects:{all:['projects']},workspaceDirectory:{all:['directory']}},queryClient:{invalidateQueries:async value=>invalidated.push(value.queryKey)},onCreated:(projectId,id)=>opened.push({projectId,id}),submitCreationAttempt:async attempt=>{requests.push(attempt);return {id:'created',projectId:'project'}}};
+ const scope={...creationJournal,ApiRequestError,definitiveSubmissionStatus,resolveConversationEngine,owner:{product:'branches',branchId:'owner'},creationKey:'same-intent',browserAllowed:true,browserOff:false,setBrowserRecovery(){},locked:{current:false},mounted:{current:true},engines:[{id:'codex',installed:true,enabled:true,authentication:'authenticated',intakeReady:true}],setBusy(){},setRejectedOpening(){},setRetryNeeded(){},importOnCreate:{current:false},draftKey:undefined,folder:undefined,setError:value=>errors.push(value),queryKeys:{projects:{all:['projects']},workspaceDirectory:{all:['directory']}},queryClient:{invalidateQueries:async value=>invalidated.push(value.queryKey)},onCreated:(projectId,id)=>opened.push({projectId,id}),submitCreationAttempt:async attempt=>{requests.push(attempt);return {id:'created',projectId:'project'}}};
  vm.runInNewContext(ts.transpileModule(code+'\nglobalThis.create=create;',{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,scope);return {scope,errors,opened,invalidated,requests};
 }
 
@@ -680,7 +680,7 @@ test('creation transport sends exact payload/key through its persisted Branch or
 test('installation-disabled browser requests cannot create a Chat or retry a browser continuation',async()=>{
  const original=globalThis.window,storage=creationStorage();globalThis.window={sessionStorage:storage};
  try{
-  const f=await creationActionFixture();f.scope.browserAllowed=false;
+  const f=await creationActionFixture();f.scope.browserAllowed=false;f.scope.browserOff=true;
   await f.scope.create(undefined,{initialAction:'browser'});
   assert.equal(f.requests.length,0);assert.equal(creationJournal.readCreationAttempts().length,0);
   f.scope.owner=undefined;

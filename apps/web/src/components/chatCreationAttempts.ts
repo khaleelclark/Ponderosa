@@ -145,7 +145,7 @@ async function creationText(attempt: ChatCreationAttempt): Promise<ChatCreationT
 }
 
 /** Replay the saved opening through its original conversation or Agent route. */
-export async function submitChatOpening(attempt: ChatCreationAttempt, chat: ConversationDto): Promise<void> {
+export async function submitChatOpening(attempt: ChatCreationAttempt, chat: Pick<ConversationDto, "id" | "projectId">): Promise<void> {
   const opening = attempt.opening;
   if (!opening) return;
   if (!attempt.chat || !mayRecordCreationReceipt(readDurableChatAttempts(), attempt, chat)) {
@@ -520,6 +520,17 @@ export function saveCreationAttempts(items: ChatCreationAttempt[]): boolean {
 
 /** Optional-storage memory fallback is recovery UI, never dispatch authority.
  * A durable original still permits exact replay if its later receipt write fails. */
+/** A legacy continuation may have a local draft but no captured draft yet. */
+export function captureRetainedCreationDraft(original: ChatCreationAttempt, attempt: ChatCreationAttempt): boolean {
+  const journal = readDurableChatAttempts();
+  const matches = journal.filter(item => sameCreationAttempt(item, original));
+  const existing = matches[0];
+  if (matches.length !== 1 || !existing || existing.draft || !sameCreationInput(existing, original) ||
+      existing.origin !== original.origin || existing.chat?.id !== original.chat?.id ||
+      existing.chat?.projectId !== original.chat?.projectId) return false;
+  return saveCreationAttempts(journal.map(item => item === existing ? attempt : item));
+}
+
 export function ensureCreationAttemptPersisted(attempt: ChatCreationAttempt): boolean {
   try {
     const journal=readDurableChatAttempts(),matches=journal.filter(item=>sameCreationAttempt(item,attempt));

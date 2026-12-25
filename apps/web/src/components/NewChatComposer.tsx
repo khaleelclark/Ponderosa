@@ -28,7 +28,7 @@ import { ApiRequestError } from "../api/types";
 import { definitiveSubmissionStatus } from "./idempotentAttempt";
 import { engineIsAvailable, engineUnavailableReason, resolveConversationEngine, resolveRuntimeSelection, type RuntimeSelection } from "../conversationEngine";
 import { queryKeys } from "../queryKeys";
-import { discardCreationCapture, ensureCreationAttemptPersisted, prepareCreationAttempt, mayRecordCreationReceipt, mayRetryCreationAttempt, readDurableChatAttempts, saveCreationAttempts, sameCreationOwner, sameCreationAttempt, keepChatOpeningAsDraft, moveCreationDraft, settleCreationContinuation, settleCreationDraft, submitChatOpening, submitCreationAttempt, withChatCreationReceipt, type ChatCreationAttempt, type ChatCreationContinuation, type ChatCreationOwner } from "./chatCreationAttempts";
+import { captureRetainedCreationDraft, discardCreationCapture, ensureCreationAttemptPersisted, prepareCreationAttempt, mayRecordCreationReceipt, mayRetryCreationAttempt, readDurableChatAttempts, saveCreationAttempts, sameCreationOwner, sameCreationAttempt, keepChatOpeningAsDraft, moveCreationDraft, settleCreationContinuation, settleCreationDraft, submitChatOpening, submitCreationAttempt, withChatCreationReceipt, type ChatCreationAttempt, type ChatCreationContinuation, type ChatCreationOwner } from "./chatCreationAttempts";
 
 type NewChatSettings = { folder?: string; runtime?: { engineId: string; selection: RuntimeSelection } };
 
@@ -64,6 +64,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [retryNeeded, setRetryNeeded] = useState(false);
+  const [browserRecovery, setBrowserRecovery] = useState<ChatCreationAttempt>();
   const [rejectedOpening, setRejectedOpening] = useState<ChatCreationAttempt>();
   const snapshotRef = useRef<() => ComposerDraftSnapshot>(null);
   const draftKey = creationKey ? chatStateKey("draft", `new-chat.${creationKey}`) : undefined;
@@ -127,11 +128,11 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
       return saveCreationAttempts(journal.filter(item=>!sameCreationAttempt(item,attempt)));
     }catch{return false;}
   };
-  const open = (chat: Pick<ConversationDto, "id" | "projectId">, attempt?: ChatCreationAttempt) => {
+  const open = (chat: Pick<ConversationDto, "id" | "projectId">, attempt?: ChatCreationAttempt, skipBrowser = false) => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects.all }).catch(() => {});
     void queryClient.invalidateQueries({ queryKey: queryKeys.workspaceDirectory.all }).catch(() => {});
     if (!mounted.current) return;
-    if (onCreated(chat.projectId, chat.id, attempt?.continuation) === false) {
+    if (onCreated(chat.projectId, chat.id, skipBrowser ? undefined : attempt?.continuation) === false) {
       setError("Chat was saved. Retry to open the same Chat when navigation is available.");
     } else if (attempt?.continuation) {
       settleCreationContinuation(attempt, chat);
@@ -144,14 +145,21 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
     if ((existing && existing !== text) || !writeChatState(key, text))
       throw new Error("The draft could not be moved. Copy it before opening the Chat.");
   };
-  const create = async (retry?: ChatCreationAttempt, request?: { text: string } | ChatCreationContinuation) => {
+  const create = async (retry?: ChatCreationAttempt, request?: { text: string } | ChatCreationContinuation, recoverBrowser = false) => {
     if (locked.current || !creationKey) return;
     let journal: ChatCreationAttempt[];
     try { journal = readDurableChatAttempts(); }
     catch { setError("Chat creation storage is unavailable or unreadable. Preserve browser data and recover the earlier request."); return; }
     const saved = retry ?? journal.find(item => item.key === creationKey && sameCreationOwner(item.owner, owner));
-    const continuation = saved?.continuation ?? request;
-    if (!browserAllowed && continuation && "initialAction" in continuation && continuation.initialAction === "browser") return;
+    if (!browserAllowed && request && "initialAction" in request && request.initialAction === "browser") return;
+    const retainedBrowser = saved?.continuation && "initialAction" in saved.continuation &&
+      saved.continuation.initialAction === "browser" ? saved : undefined;
+    if (retainedBrowser && !browserAllowed && (!recoverBrowser || !browserOff)) {
+      setBrowserRecovery(retainedBrowser);
+      return;
+    }
+    const recovering = browserOff && recoverBrowser ? retainedBrowser : undefined;
+    if (recoverBrowser && !recovering) return;
     const engineId = owner ? resolveConversationEngine(undefined, engines) : selectedEngineId;
     if (!saved && !engineId) {
       setError("No provider is configured. Configure a provider, then open a new Chat.");
@@ -161,7 +169,9 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
       setError(saved.origin === "import_destination" ? "Use Recover import destination to review this saved request." : "Open New Agent to resume this workflow Chat request.");
       return;
     }
-    const snapshot = !saved && request ? snapshotRef.current?.() : undefined;
+    const captureRecoveryDraft = recovering && !recovering.draft && localDraft.hasContent ? recovering : undefined;
+    const snapshot = (!saved && request) || captureRecoveryDraft ? snapshotRef.current?.() : undefined;
+    if (captureRecoveryDraft && (!snapshot || localDraft.saving || localDraft.error || localDraft.conflict)) return;
     if (!saved && request && (!snapshot || localDraft.saving || localDraft.error || settingsError)) return;
     const capturedFiles = snapshot ? [
       ...snapshot.files,
@@ -200,27 +210,40 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
         ? { opening: { text: request.text, title: pickAgentName([]) } }
         : { continuation: request })),
     };
+    if (captureRecoveryDraft && snapshot) {
+      current = { ...current, draft: {
+        text: snapshot.text,
+        rawText: snapshot.rawText,
+        ownerId: snapshot.ownerId,
+        ...(fileCapture ? { files: fileCapture } : {}),
+      } };
+    }
     locked.current = true;
     setBusy(true);
     setError(undefined);
     setRejectedOpening(undefined);
     setRetryNeeded(true);
     let completed: ChatCreationAttempt | undefined;
-    let persisted = Boolean(saved);
+    let persisted = Boolean(saved) && !captureRecoveryDraft;
     try {
       if (snapshot && current.draft) {
         current.draft.sourceRevision = await localDraft.captureRevision();
         current = await prepareCreationAttempt(current);
       }
       if (fileCapture) await chatCreationFiles("write", fileCapture.key, capturedFiles);
-      if (!ensureCreationAttemptPersisted(current)) {
+      const custodySaved = captureRecoveryDraft
+        ? captureRetainedCreationDraft(captureRecoveryDraft, current)
+        : ensureCreationAttemptPersisted(current);
+      if (!custodySaved) {
         if (snapshot) await discardCreationCapture(current).catch(() => {});
         setRetryNeeded(Boolean(saved));
         setError("Browser storage is unavailable. Enable it so an unconfirmed Chat creation can be retried safely.");
         return;
       }
       persisted = true;
-      const chat = await submitCreationAttempt(current);
+      const knownDestination = recovering && current.chat;
+      const createdChat = knownDestination ? undefined : await submitCreationAttempt(current);
+      const chat = createdChat ?? knownDestination!;
       // Refresh the original owner even if navigation or the receipt write fails.
       if (owner) void queryClient.invalidateQueries({ queryKey: ["branch-chats", owner.branchId] }).catch(() => {});
       // History/settings can revisit a committed key even after navigation.
@@ -231,22 +254,23 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
       if (!mayRecordCreationReceipt(journal, current, chat)) {
         throw new Error("Destination receipt conflicts with saved information. The original evidence is retained.");
       }
-      const receipt = withChatCreationReceipt(current, chat);
+      const receipt = createdChat ? withChatCreationReceipt(current, createdChat) : current;
       if (!saveCreationAttempts([...journal.filter(item => !sameCreationAttempt(item, current)), receipt])) {
         // The already-persisted original attempt remains safe for exact replay.
         if (mounted.current) setError("Chat was saved, but its local receipt could not be saved. Retry to open the same Chat.");
         return;
       }
       completed = receipt;
+      if (recovering && mounted.current) setBrowserRecovery(receipt);
       if (completed.opening) await submitChatOpening(completed, chat);
       else if (completed.draft) completed = await moveCreationDraft(completed, chat);
       if (!owner) localDraft.markTransferred();
-      open(chat, completed);
+      open(chat, completed, Boolean(recovering));
       return true;
     } catch (failure) {
       const definite = current.origin !== "import_destination" && failure instanceof ApiRequestError && definitiveSubmissionStatus(failure.status, failure.message) &&
         !(failure.status === 409 && /reused|replay conflict|memory setup/iu.test(failure.message));
-      const retired = definite && !completed && !current.chat &&
+      const retired = !recovering && definite && !completed && !current.chat &&
         // On reload the captured copy may be the only copy of the files.
         (!current.draft?.files || Boolean(snapshot)) && retire(current);
       if ((retired && current.draft) || (snapshot && !persisted)) {
@@ -276,10 +300,16 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
   };
   useEffect(() => {
     if (!creationKey || !enginesLoaded || autoStarted.current) return;
-    autoStarted.current = true;
-    if (owner) { void create(); return; }
+    if (owner) {
+      autoStarted.current = true;
+      void create();
+      return;
+    }
     try {
       const saved = readDurableChatAttempts().find(item => item.key === creationKey && sameCreationOwner(item.owner, owner));
+      if (saved?.continuation && "initialAction" in saved.continuation &&
+          saved.continuation.initialAction === "browser" && !workspacePreferences.data) return;
+      autoStarted.current = true;
       if (saved) {
         const input = saved.input;
         setFolder(input.hostPath);
@@ -294,7 +324,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
         void create(saved);
       }
     } catch { setError("Chat creation storage is unavailable or unreadable. Preserve browser data and recover the earlier request."); }
-  }, [creationKey, enginesLoaded, engines, owner]);
+  }, [creationKey, enginesLoaded, engines, owner, workspacePreferences.data]);
   if (owner) return <Stack spacing={2} alignItems="center" sx={{ p: inline ? 1 : 2 }}>
     {error ? <>
       <Alert severity="error">{error}</Alert>
@@ -307,7 +337,8 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
   </Stack>;
 
   const canCreate = Boolean(creationKey && enginesLoaded && engineIsAvailable(selectedEngine));
-  const actionsDisabled = busy || retryNeeded || !canCreate || !localDraft.initial || localDraft.saving || Boolean(localDraft.error || localDraft.conflict || settingsError) || discarding;
+  const needsBrowserRecovery = browserOff && Boolean(browserRecovery);
+  const actionsDisabled = busy || retryNeeded || needsBrowserRecovery || !canCreate || !localDraft.initial || localDraft.saving || Boolean(localDraft.error || localDraft.conflict || settingsError) || discarding;
   const closeFolder = () => setFolderAnchor(null);
   const recoverDraft = async (attempt: ChatCreationAttempt) => {
     if (!attempt.chat || locked.current) return;
@@ -370,6 +401,15 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
     </Box>
     <ChatComposerDock>
       <Stack spacing={0.5} alignItems="center" sx={{ mx: "auto", width: composerSurfaceWidth, mb: 0.5 }}>
+        {needsBrowserRecovery && <Alert severity="info" sx={{ alignSelf: "stretch" }}
+          action={<Button disabled={busy || !localDraft.initial || localDraft.saving || Boolean(localDraft.error || localDraft.conflict)}
+            onClick={() => void create(undefined, undefined, true)}>
+            {browserRecovery?.chat ? "Open Saved Chat" : "Recover Chat Without Browser"}
+          </Button>}>
+          {browserRecovery?.chat
+            ? "This Chat was saved. Open it to continue your draft."
+            : "The earlier Chat creation is unconfirmed. Recover the same request to continue your draft without Browser."}
+        </Alert>}
         {error && <Alert severity="error" sx={{ alignSelf: "stretch" }}>{error}</Alert>}
         {localDraft.conflict && <Alert severity="warning" sx={{ alignSelf: "stretch" }}
           action={<Button disabled={localDraft.saving || Boolean(localDraft.error)} onClick={() => window.location.reload()}>Reload Draft</Button>}>
@@ -382,12 +422,12 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
           }}>Retry Saving Draft</Button>}>
           {localDraft.error ?? settingsError}
         </Alert>}
-        {!retryNeeded && !localDraft.conflict && (localDraft.hasContent || localDraft.error) &&
+        {!retryNeeded && !needsBrowserRecovery && !localDraft.conflict && (localDraft.hasContent || localDraft.error) &&
           <Button size="small" color="inherit" disabled={busy || localDraft.saving || discarding}
             onClick={() => { setDiscardError(undefined); setShowDiscard(true); }}>Discard Draft</Button>}
         {enginesLoaded && !canCreate && onConfigureProvider &&
           <Button size="small" onClick={onConfigureProvider}>Provider Settings</Button>}
-        {retryNeeded && <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
+        {retryNeeded && !needsBrowserRecovery && <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
           <Button size="small" disabled={busy || !enginesLoaded} onClick={() => void create()}>Retry</Button>
           {rejectedOpening?.chat && <Button size="small" disabled={busy} onClick={() => void recoverDraft(rejectedOpening)}>
             Open Chat With Draft
@@ -407,7 +447,7 @@ export function NewChatComposer({ creationKey, engines, enginesLoaded = true, on
       {!localDraft.initial && !localDraft.error && <CircularProgress size={20} aria-label="Restoring New Chat draft" />}
       {localDraft.initial && <Composer
         key={draftIncarnation}
-        disabled={discarding || busy || retryNeeded}
+        disabled={discarding || busy || retryNeeded || (needsBrowserRecovery && Boolean(browserRecovery?.draft))}
         localDraft={{
           ...localDraft.initial,
           onChange: localDraft.updateAttachments,
