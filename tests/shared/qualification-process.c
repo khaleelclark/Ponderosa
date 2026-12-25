@@ -20,7 +20,7 @@ static int fail(const char *operation) {
     return 125; // The caller must retain fixture state and stop the shard.
 }
 
-int main(int argc, char **argv) {
+int supervise_qualification_process(int argc, char **argv, int (*prepare)(void)) {
     struct sigaction handler = {.sa_handler = request_stop};
     sigemptyset(&handler.sa_mask);
     if (argc < 3) return 125;
@@ -32,6 +32,11 @@ int main(int argc, char **argv) {
     char children_path[100];
     snprintf(children_path, sizeof children_path, "/proc/self/task/%ld/children", (long)getpid());
     if (access(children_path, R_OK)) return fail("direct child inventory");
+    // Optional caller-owned resources are created after parent-death supervision is armed.
+    if (prepare) {
+        if (prepare()) return 1;
+        if (stop_requested) return 128 + SIGTERM;
+    }
     pid_t root = fork();
     if (root < 0) return fail("fork test");
     if (root == 0) {
@@ -83,3 +88,9 @@ int main(int argc, char **argv) {
         nanosleep(&pause, NULL);
     }
 }
+
+#ifndef PONDEROSA_QUALIFICATION_EMBEDDED
+int main(int argc, char **argv) {
+    return supervise_qualification_process(argc, argv, NULL);
+}
+#endif

@@ -20,13 +20,23 @@ export default async function (context) {
 
 This command takes existing harness authority. It cannot grant execution, filesystem or network permission. Keep actions, uploads and output within the authorization of the task. A restricted harness can use an already-authorized worker where allowed, or report its limitation. A failed command may have already reached an authorized remote endpoint. Check its existing receipt before considering a retry.
 
-Each invocation owns a short private temporary directory, one nonpersistent context and one browser. The existing Linux subreaper bounds subprocess lifetime, including processes detached from the task. Normal completion, task hard crash, deadline and trappable cancellation drain the process tree before removing temporary state. Supervisor failure leaves temporary state with a scoped error. A hard kill of the outer launcher can leave its private directory even though a surviving supervisor drains processes. Whole-service abrupt-loss residue requires a separately qualified workload/recovery contract.
+Each invocation owns a short private temporary directory, one nonpersistent context and one browser. The existing Linux subreaper bounds subprocess lifetime, including processes detached from the task. Normal completion, task hard crash, deadline and trappable cancellation drain the process tree before removing temporary state. Supervisor failure leaves temporary state with a scoped error. The native supervisor also removes its owned profile after the outer launcher dies, provided the supervisor itself survives and verifies process exit. It refuses a replacement directory at the original path. Simultaneous loss of the supervisor or machine still requires a separately qualified workload and recovery contract.
 
 Run the synthetic fixture against a newly staged scratch prefix:
 
 ```sh
 node packaging/agent-playwright/qualification.mjs PACKAGE_PREFIX
 ```
+
+For the browser-independent supervisor fixture, run:
+
+```sh
+node packaging/agent-playwright/supervisor-qualification.mjs \
+  PACKAGE_PREFIX/lib/ponderosa-agent-playwright/run.sh \
+  PACKAGE_PREFIX/lib/ponderosa-agent-playwright/supervisor
+```
+
+The synthetic worker uses a detached Node child and checks normal exit, TERM, SIGKILL of the outer launcher, and preservation of a replacement directory.
 
 The fictional server binds loopback. Two concurrent tasks upload separate dummy files, count actual POSTs, verify separate cookies, inspect a second page and take screenshots. The fixture then tests cancellation, a task process crash, missing pinned Chromium, a process limit and a fresh launch. The fixture needs the same sandbox support as a real launch. It has no provider credentials and it makes no claims about ordinary Chat/provider execution.
 

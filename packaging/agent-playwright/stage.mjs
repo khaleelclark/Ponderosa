@@ -30,7 +30,8 @@ export function stageAgentPlaywright(prefix, coreDirectory, browserCache) {
   cpSync(join(source, 'run.sh'), join(lib, 'run.sh'));
   chmodSync(join(lib, 'run.sh'), 0o755);
   execFileSync('cc', ['-std=c11', '-Wall', '-Wextra', '-Werror',
-    join(source, '../../tests/shared/qualification-process.c'), '-o', join(lib, 'supervisor')]);
+    '-DPONDEROSA_QUALIFICATION_EMBEDDED', join(source, '../../tests/shared/qualification-process.c'),
+    join(source, 'supervisor.c'), '-o', join(lib, 'supervisor')]);
   mkdirSync(join(prefix, 'bin'), { recursive: true });
   symlinkSync('../lib/ponderosa-agent-playwright/run.sh', join(prefix, 'bin/ponderosa-playwright'));
 }
