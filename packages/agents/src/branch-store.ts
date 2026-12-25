@@ -87,6 +87,8 @@ export class BranchStore {
   private readonly capabilityPolicies: CapabilityPolicyStore;
   readonly unitSaver: BranchUnitSaver;
   private unit?: BranchUnitContext;
+  private savedResultCandidates?: Database.Statement<[string, string], Row>;
+  private nativeSavedResults?: Database.Statement<[string, string, number, string, string, string, string], Row>;
   private unitGeneration = 0;
   private readonly functionalCursors = new Map<string, {preferAttempt:boolean; path:number}>();
   private readonly approvalParked = new Set<string>();
@@ -4028,10 +4030,9 @@ export class BranchStore {
   }
 
   inspectOperatorSavedResult(executionId:string,stepExecutionId:string) {
-    const saved=this.savedResultCandidate(executionId,stepExecutionId);
-    if(!saved)return;
-    const execution=this.execution(executionId)!;
-    const step=this.savedResultStep(execution,stepExecutionId)!;
+    const selection=this.savedResultSelection(executionId,stepExecutionId);
+    if(!selection)return;
+    const {execution,step,saved}=selection;
     const completionBlockedReason=this.savedResultCompletionRefusal(execution,step,saved.text);
     // Pinned recovery diagnostics explain automatic holds without controlling operator review.
     const reason=completionBlockedReason??(step.target.kind==='persistent_agent'||step.target.kind==='ephemeral_agent'
@@ -4040,10 +4041,9 @@ export class BranchStore {
   }
 
   inspectSavedResult(executionId:string,stepExecutionId:string) {
-    const saved=this.savedResultCandidate(executionId,stepExecutionId);
-    if(!saved)return;
-    const execution=this.execution(executionId)!;
-    const step=this.savedResultStep(execution,stepExecutionId)!;
+    const selection=this.savedResultSelection(executionId,stepExecutionId);
+    if(!selection)return;
+    const {execution,step,saved}=selection;
     const completionBlockedReason=this.savedResultCompletionRefusal(execution,step,saved.text);
     return this.inspectPinnedSavedResult(execution,stepExecutionId,step,saved,completionBlockedReason);
   }
@@ -4070,18 +4070,30 @@ export class BranchStore {
   }
 
   savedResultCandidate(executionId:string,stepExecutionId:string):SavedBranchResult|undefined {
+    return this.savedResultSelection(executionId,stepExecutionId)?.saved;
+  }
+
+  private savedResultSelection(executionId:string,stepExecutionId:string) {
     const execution=this.execution(executionId);
     if(!execution||!['queued','running','waiting'].includes(execution.state))return;
-    if(!this.savedResultStep(execution,stepExecutionId))return;
+    const step=this.savedResultStep(execution,stepExecutionId);
+    if(!step)return;
+    const saved=this.readSavedResultCandidate(executionId,stepExecutionId);
+    if(saved)return {execution,step,saved};
+  }
+
+  private readSavedResultCandidate(executionId:string,stepExecutionId:string):SavedBranchResult|undefined {
+    // Bind the latest attempt by step and number before probing the exact Request links.
     // Both forms of evidence require one exclusive, acknowledged Request.
-    const rows=this.rows(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
+    const candidates=this.savedResultCandidates??=this.sqlite.prepare(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
         source.agent_id AS agentId,source.fencing_token AS fence,source.lease_owner AS workerId,source.terminal_at AS terminalAt
       FROM branch_executions execution JOIN branch_step_executions step ON step.execution_id=execution.id
       JOIN branch_paths path ON path.id=step.path_id AND path.step_execution_id=step.id
       JOIN branch_attempts attempt ON attempt.step_execution_id=step.id
+        AND attempt.number=(SELECT MAX(latest.number) FROM branch_attempts latest WHERE latest.step_execution_id=step.id)
       JOIN coordination_requests request ON request.id=attempt.request_id
-      JOIN activation_sources report_link ON report_link.source_kind='request' AND report_link.source_id=request.id
-      JOIN agent_activations report ON report.id=report_link.activation_id AND report.project_id=request.project_id
+      CROSS JOIN activation_sources report_link ON report_link.source_kind='request' AND report_link.source_id=request.id
+      CROSS JOIN agent_activations report ON report.id=report_link.activation_id AND report.project_id=request.project_id
         AND report.agent_id=request.recipient_agent_id AND report.kind='coordination_request'
         AND report.scope_key=CASE WHEN request.conversation_id IS NOT NULL THEN 'conversation:'||request.conversation_id
           ELSE 'agent:'||request.recipient_agent_id END
@@ -4091,7 +4103,6 @@ export class BranchStore {
         AND packet.agent_id=source.agent_id AND packet.project_id=source.project_id
       WHERE execution.id=? AND step.id=? AND execution.cancel_requested=0 AND attempt.cancel_requested=0
         AND step.state='waiting' AND attempt.state='waiting' AND request.state IN ('open','in_progress')
-        AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=step.id AND newer.number>attempt.number)
         AND json_extract(report.payload_json,'$.requestId')=request.id
         AND source.status='completed' AND source.terminal_at IS NOT NULL AND source.prompt_injection_state='injected'
         AND report.state IN ('pending','retry_pending') AND report.dispatch_policy='next_run'
@@ -4129,11 +4140,12 @@ export class BranchStore {
             AND (rollover.terminal_at IS NULL OR EXISTS(SELECT 1 FROM scheduler_run_activations held
               JOIN scheduler_runs run ON run.id=held.run_id WHERE held.activation_id=handoff.id
                 AND (run.terminal_at IS NULL OR ${runExitUnprovenSql('run.id','run.prompt_injection_state')}))))
-      LIMIT 2`,executionId,stepExecutionId);
+      LIMIT 2`);
+    const rows=candidates.all(executionId,stepExecutionId);
     if(rows.length!==1)return;
     const {requestId,sourceRunId,reportId,agentId,fence,workerId,terminalAt}=rows[0]!;
     // Older receipts can still be reviewed. Only a matching worker and independently bound turn can auto-complete.
-    const native=this.rows(`SELECT receipt.seq AS outputSeq,json_extract(receipt.payload_json,'$.text') AS text,
+    const nativeResults=this.nativeSavedResults??=this.sqlite.prepare(`SELECT receipt.seq AS outputSeq,json_extract(receipt.payload_json,'$.text') AS text,
         json_extract(receipt.payload_json,'$.outputHash') AS outputHash,
         json_extract(receipt.payload_json,'$.workerId')=? AND
           delivery.provider_turn_id=json_extract(receipt.payload_json,'$.providerTurnId') AS nativeCustody,
@@ -4149,8 +4161,8 @@ export class BranchStore {
         ON delivery.id=json_extract(receipt.payload_json,'$.injectionId') AND delivery.run_id=?
         AND delivery.kind='turn' AND delivery.state='acknowledged'
       WHERE receipt.agent_id=? AND receipt.type='provider_final_result'
-        AND json_extract(receipt.payload_json,'$.executionId')=? LIMIT 2`,
-      workerId,terminalAt,fence,workerId,sourceRunId,agentId,sourceRunId);
+        AND json_extract(receipt.payload_json,'$.executionId')=? LIMIT 2`);
+    const native=nativeResults.all(workerId,terminalAt,fence,workerId,sourceRunId,agentId,sourceRunId);
     const proof=native.length===0
       ? this.savedWorkLogResult(agentId,sourceRunId)
       : native.length===1&&native[0]?.valid ? native[0] : undefined;

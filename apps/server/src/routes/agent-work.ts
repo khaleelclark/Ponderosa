@@ -57,6 +57,7 @@ export class AgentWorkProjection {
     limit?: number;
     /** Host-only: enabled by the operator inspector route, never by Agent tools. */
     includeChatChanges?: true;
+    omitRunFailureDetails?: true;
   }): AgentWorkInspectorDto {
     const projectAgents = this.store.listAgents(input.projectId);
     const names = new Map(projectAgents.map((agent) => [agent.id, agent.title]));
@@ -87,7 +88,7 @@ export class AgentWorkProjection {
               : `${agentName(item.agentIds[0])}'s work input ended ${item.state.replaceAll("_", " ")}`;
       } else if (item.kind === "run") {
         item.title = `${agentName(item.agentIds[0])} Run`;
-        const details = this.failureDetails(input.projectId, item.recordId);
+        const details = input.omitRunFailureDetails ? undefined : this.failureDetails(input.projectId, item.recordId);
         if (details?.length) item.details = [
           ...(this.coordination.agentWorkItemDetails({ ...input, kind: "run", recordId: item.recordId }) ?? []),
           ...details,

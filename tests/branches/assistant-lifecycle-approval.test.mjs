@@ -298,6 +298,55 @@ test('Assistant reviews only the exact saved Branch result approved by the opera
     const saved=branches().savedResultCandidate(execution.id,ids.stepExecutionId);
     assert.equal(saved.text,output);
     assert.equal(saved.finalResult,false);
+    await t.test('saved result seeks the latest exact attempt and Request links under unrelated load', () => {
+      const db=store().sqlite;
+      const prepare=db.prepare.bind(db);
+      const plans=[];
+      const instrumented=t.mock.method(db,'prepare',sql=>{
+        if(sql.includes('SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId')){
+          plans.push(...prepare('EXPLAIN QUERY PLAN '+sql).all(execution.id,ids.stepExecutionId).map(row=>row.detail));
+        }
+        return prepare(sql);
+      });
+      db.exec('SAVEPOINT saved_result_plan');
+      try {
+        const createExecution=prepare(`INSERT INTO branch_executions
+          (id,branch_id,version_id,binding_revision_id,occurrence_key,input_text,input_hash,provenance_json,state,created_at,updated_at)
+          SELECT ?,branch_id,version_id,binding_revision_id,?,input_text,input_hash,provenance_json,'waiting',created_at,updated_at
+          FROM branch_executions WHERE id=?`);
+        const createStep=prepare(`INSERT INTO branch_step_executions
+          (id,step_id,path_id,execution_id,invocation,state,input_text) VALUES (?,'unrelated',?,?,1,'waiting','')`);
+        const createAttempt=prepare(`INSERT INTO branch_attempts
+          (id,step_execution_id,number,state,input_hash,created_at,updated_at,cancel_requested)
+          VALUES (?,?,?,'waiting','',datetime('now'),datetime('now'),?)`);
+        const createActivation=prepare(`INSERT INTO agent_activations
+          (id,project_id,agent_id,kind,priority,dispatch_policy,prompt_class,state,dedupe_key,payload_json,available_at,created_at,updated_at)
+          VALUES (?,?,?,'coordination_request',0,'next_run','coordination','consumed',?,'{}',datetime('now'),datetime('now'),datetime('now'))`);
+        const createLink=prepare("INSERT INTO activation_sources (activation_id,source_kind,source_id) VALUES (?,'request',?)");
+        for(let i=0;i<1024;i++){
+          const unrelated='unrelated-'+i;
+          const unrelatedExecution='unrelated-execution-'+Math.floor(i/64);
+          if(i%64===0) createExecution.run(unrelatedExecution,unrelatedExecution,execution.id);
+          createStep.run(unrelated,unrelated,unrelatedExecution);
+          createAttempt.run(unrelated,unrelated,1,0);
+          createActivation.run(unrelated,chat.projectId,resident.id,unrelated);
+          createLink.run(unrelated,unrelated);
+        }
+        const reader=new BranchStore(db,new CoordinationV3Store(db));
+        assert.deepEqual(reader.savedResultCandidate(execution.id,ids.stepExecutionId),saved);
+        const attemptProbe=plans.find(detail=>detail.startsWith('SEARCH attempt '));
+        const linkProbe=plans.find(detail=>detail.startsWith('SEARCH report_link '));
+        assert.match(attemptProbe??'',/step_execution_id=\? AND number=\?/,plans.join('\n'));
+        assert.match(linkProbe??'',/source_kind=\? AND source_id=\?/,plans.join('\n'));
+        const latest=prepare('SELECT MAX(number) AS number FROM branch_attempts WHERE step_execution_id=?').get(ids.stepExecutionId);
+        createAttempt.run('cancelled-latest',ids.stepExecutionId,latest.number+1,1);
+        assert.equal(reader.savedResultCandidate(execution.id,ids.stepExecutionId),undefined);
+      } finally {
+        db.exec('ROLLBACK TO saved_result_plan');
+        db.exec('RELEASE saved_result_plan');
+        instrumented.mock.restore();
+      }
+    });
     const operatorPreview=f.ok(await f.api('GET',`/api/branch-executions/${execution.id}/steps/${ids.stepExecutionId}/saved-result`));
     assert.match(operatorPreview.reason??'',/lacks an exact native final-result receipt/);
     assert.equal(operatorPreview.sourceRunId,saved.sourceRunId);

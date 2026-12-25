@@ -448,6 +448,7 @@ test('reordered affected Agents do not rewrite a notice, while real changes pers
 
 
 test('short provider cause is retained in scoped diagnostics and redacted before Copy Logs', fixtureTestOptions, t => {
+ let fixtureStore;
  return withFixture(t, async f => {
   const chat = await f.createChat('Short diagnostic'), agent = await f.createIdleAgent(chat, 'Failing worker');
   const cause = 'Controlled harmless upstream handshake refused';
@@ -463,10 +464,26 @@ test('short provider cause is retained in scoped diagnostics and redacted before
   const run = result.items.find(item => item.kind === 'run' && item.details?.some(detail => detail.label === 'Provider failure detail'));
   const details = f.ok(await f.api('GET', `/api/projects/${chat.projectId}/agent-work/items/run/${run.recordId}`));
   assert.ok(JSON.stringify(details).includes(cause)); assert.ok(!JSON.stringify(details).includes(secret));
+  const workspace = new WorkspaceStore(f.dataDir);
+  try {
+   const projection = new AgentWorkProjection(fixtureStore,new CoordinationV3Store(fixtureStore.sqlite),workspace);
+   const scope = {projectId:chat.projectId,agentId:agent.id};
+   const visible = projection.inspect(scope);
+   const originalPrepare = fixtureStore.sqlite.prepare.bind(fixtureStore.sqlite);
+   const queries = t.mock.method(fixtureStore.sqlite,'prepare',(sql,...args)=>{
+    assert.doesNotMatch(sql,/SELECT event\.payload_json FROM scheduler_runs scheduler/);
+    return originalPrepare(sql,...args);
+   });
+   try {
+    const internal = projection.inspect({...scope,omitRunFailureDetails:true});
+    assert.deepEqual(internal.traces,visible.traces);
+    assert.deepEqual(internal.items.map(({details,...item})=>item),visible.items.map(({details,...item})=>item));
+   } finally { queries.mock.restore(); }
+  } finally { workspace.close(); }
   const other = await f.createChat('Foreign Chat'), otherAgent = await f.createIdleAgent(other, 'Other worker');
   assert.ok(!JSON.stringify(await read(other.projectId, otherAgent.id)).includes(cause));
   assert.equal((await f.api('GET', `/api/projects/${other.projectId}/agent-work/items/run/${run.recordId}`)).status, 404);
- });
+ }, {storeFactory:dir=>fixtureStore=new AgentStore(dir)});
 });
 
 test('runtime event-consumer stall surfaces at 30 seconds and clears only after actual persistence',async t=>{
