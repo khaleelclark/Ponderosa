@@ -16,15 +16,18 @@ try {
     import { spawn } from 'node:child_process';
     import { once } from 'node:events';
     import { mkdir, rename, writeFile } from 'node:fs/promises';
-    import { join } from 'node:path';
+    import { dirname, join } from 'node:path';
     const { cwd, env } = process;
     const mode = cwd().split('/').at(-1);
     const profile = env.TMPDIR;
+    if (dirname(profile) !== cwd()) throw new Error('Profile escaped fixture scratch.');
     await writeFile(join(profile, 'marker'), 'owned');
-    if (mode === 'replaced') {
+    if (mode === 'rename-only' || mode === 'replaced') {
       await rename(profile, profile + '-moved');
-      await mkdir(profile);
-      await writeFile(join(profile, 'replacement'), 'preserve');
+      if (mode === 'replaced') {
+        await mkdir(profile);
+        await writeFile(join(profile, 'replacement'), 'preserve');
+      }
     } else {
       const detached = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
         detached: true, stdio: 'ignore',
@@ -43,7 +46,7 @@ try {
     }
   `);
 
-  for (const mode of ['success', 'term', 'kill', 'worker-crash', 'supervisor-lost', 'stall', 'replaced']) {
+  for (const mode of ['rename-only', 'success', 'term', 'kill', 'worker-crash', 'supervisor-lost', 'stall', 'replaced']) {
     const cwd = join(root, mode);
     await mkdir(cwd);
     const script = join(cwd, 'input.mjs');
@@ -90,11 +93,19 @@ try {
     const expected = {
       success: 0, term: baseline ? 137 : 126, kill: null,
       'worker-crash': baseline ? 137 : 126, 'supervisor-lost': baseline ? 137 : 125,
-      stall: baseline ? 137 : 124, replaced: 125,
+      stall: baseline ? 137 : 124, replaced: 125, 'rename-only': baseline ? 0 : 125,
     };
     assert.equal(code, expected[mode]);
     assert.equal(exitSignal, mode === 'kill' ? 'SIGKILL' : null);
-    if (mode === 'replaced') {
+    if (mode === 'rename-only') {
+      assert.equal(profiles.length, 1);
+      assert.match(profiles[0], /^pwp\..+-moved$/);
+      assert.deepEqual((await readdir(cwd)).sort(), ['input.mjs', profiles[0]]);
+      assert.deepEqual(await readdir(join(cwd, profiles[0])), ['marker']);
+      assert.equal(await readFile(join(cwd, profiles[0], 'marker'), 'utf8'), 'owned');
+      if (baseline) assert.equal(stderr, '');
+      else assert.match(stderr, /Temporary profile custody is unresolved/);
+    } else if (mode === 'replaced') {
       const replacement = profiles.find(file => !file.endsWith('-moved'));
       assert.equal(await readFile(join(cwd, replacement, 'replacement'), 'utf8'), 'preserve');
       assert.match(stderr, /could not remove its temporary directory/);
@@ -116,7 +127,8 @@ try {
       if (mode === 'worker-crash' && !baseline) assert.match(stderr, /137\. Process teardown was verified/);
     }
     console.log(JSON.stringify({ variant, mode, code, exitSignal, elapsedMs: Math.round(performance.now() - start),
-      watchdogFired, remainingProfiles: profiles.length, observedAlive, retainedBeforeRecovery }));
+      watchdogFired, remainingProfiles: profiles.length, observedAlive, retainedBeforeRecovery,
+      ...(mode === 'rename-only' && { stderr: stderr.trim(), ownedMarkerPreserved: true }) }));
   }
 } finally {
   await rm(root, { recursive: true });

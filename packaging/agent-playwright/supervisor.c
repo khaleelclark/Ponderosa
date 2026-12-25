@@ -46,7 +46,7 @@ static int prepare_profile(void) {
 
 static int remove_profile(void) {
     struct stat current;
-    if (fstatat(parent_fd, name, &current, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT ? 0 : -1;
+    if (fstatat(parent_fd, name, &current, AT_SYMLINK_NOFOLLOW)) return -1;
     if (!S_ISDIR(current.st_mode) || current.st_dev != identity.st_dev || current.st_ino != identity.st_ino) return -1;
     pid_t child = fork();
     if (child < 0) return -1;
@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
         fputs("Agent Playwright could not verify process teardown. Any temporary state was retained.\n", stderr);
         status = 125;
     } else if (owned && remove_profile()) {
-        fputs("Agent Playwright could not remove its temporary directory.\n", stderr);
+        fputs("Agent Playwright could not remove its temporary directory. Temporary profile custody is unresolved.\n", stderr);
         status = 125;
     }
     if (parent_fd >= 0) close(parent_fd);
