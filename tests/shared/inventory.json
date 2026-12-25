@@ -9,6 +9,13 @@
       "requirements": "Node24, built server, disposable stores and inert Codex and Claude providers"
     },
     {
+      "path": "tests/browser/packaged-agent-playwright.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, Linux x64 and disposable launcher fixtures"
+    },
+    {
       "path": "tests/browser/browser-preflight-fence.test.mjs",
       "feature": "browser",
       "lane": "server",

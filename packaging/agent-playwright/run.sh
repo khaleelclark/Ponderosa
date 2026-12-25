@@ -8,16 +8,18 @@ fi
 
 script=$(realpath -- "$1") || exit 1
 runtime=$(dirname "$(readlink -f -- "$0")")
-node=
 case "$runtime" in
   */agent-playwright/lib/ponderosa-agent-playwright)
-    candidate="$runtime/../../../runtime/node"
-    if [ -x "$candidate" ]; then node="$candidate"; fi
+    node="$runtime/../../../runtime/node"
+    if [ ! -f "$node" ] || [ ! -x "$node" ]; then
+      printf '%s\n' 'Agent Playwright needs the installed package Node executable.' >&2
+      exit 1
+    fi
+    ;;
+  *)
+    node=$(command -v node) || { printf '%s\n' 'Agent Playwright needs Node in this harness.' >&2; exit 1; }
     ;;
 esac
-if [ -z "$node" ]; then
-  node=$(command -v node) || { printf '%s\n' 'Agent Playwright needs Node in this harness.' >&2; exit 1; }
-fi
 if [ ! -x "$runtime/supervisor" ]; then
   printf '%s\n' 'Agent Playwright runtime is unavailable in this harness.' >&2
   exit 1

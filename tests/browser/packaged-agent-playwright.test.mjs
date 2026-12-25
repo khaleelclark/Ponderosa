@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'node:test';
-import {
-  exposePackagedAgentPlaywright, packagedAgentPlaywrightAvailability,
-} from '../../apps/server/dist/packaged-agent-playwright.js';
-import { communicationV3SessionPrompt } from '../../apps/server/dist/runtime-selection.js';
-
-test('off-mode harness advertises only a verified installed browser launcher', (t) => {
+test('off-mode harness advertises only a verified installed browser launcher', async (t) => {
   if (process.platform !== 'linux' || process.arch !== 'x64') return;
+  const { exposePackagedAgentPlaywright, packagedAgentPlaywrightAvailability } =
+    await import('../../apps/server/dist/packaged-agent-playwright.js');
+  const { communicationV3SessionPrompt } = await import('../../apps/server/dist/runtime-selection.js');
   const path = process.env.PATH;
   const install = '/opt/ponderosa/Ponderosa';
   const prefix = install + '/agent-playwright';
@@ -63,4 +64,41 @@ test('off-mode harness advertises only a verified installed browser launcher', (
   assert.equal(packagedAgentPlaywrightAvailability(), 'available');
   assert.match(communicationV3SessionPrompt(true).join('\n'), /use the installed ponderosa-playwright on PATH/);
   assert.doesNotMatch(communicationV3SessionPrompt(false).join('\n'), /ponderosa-playwright/);
+});
+
+test('packaged launcher requires its own Node and standalone launcher uses PATH', { skip: process.platform !== 'linux' }, (t) => {
+  const root = fs.mkdtempSync(path.join(tmpdir(), 'agent-playwright-node-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const installed = path.join(root, 'Ponderosa/agent-playwright/lib/ponderosa-agent-playwright');
+  const standalone = path.join(root, 'standalone');
+  const node = path.join(root, 'Ponderosa/runtime/node');
+  const shim = path.join(root, 'shim/node');
+  const script = path.join(root, 'task.mjs');
+  for (const directory of [installed, standalone, path.dirname(node), path.dirname(shim)]) {
+    fs.mkdirSync(directory, { recursive: true });
+  }
+  fs.writeFileSync(script, '');
+  fs.writeFileSync(shim, '#!/bin/sh\nprintf "PATH node\\n"\n', { mode: 0o755 });
+  for (const runtime of [installed, standalone]) {
+    fs.copyFileSync(new URL('../../packaging/agent-playwright/run.sh', import.meta.url), path.join(runtime, 'run.sh'));
+    fs.writeFileSync(path.join(runtime, 'supervisor'), '#!/bin/sh\nexec "$2"\n', { mode: 0o755 });
+  }
+  const launch = runtime => spawnSync('/bin/bash', [path.join(runtime, 'run.sh'), script], {
+    env: { PATH: path.dirname(shim) + ':/usr/bin:/bin' }, encoding: 'utf8',
+  });
+  for (const unavailable of ['missing', 'non-executable']) {
+    if (unavailable === 'non-executable') fs.writeFileSync(node, '', { mode: 0o644 });
+    const result = launch(installed);
+    assert.equal(result.status, 1, unavailable);
+    assert.equal(result.stdout, '', unavailable);
+    assert.match(result.stderr, /needs the installed package Node executable/, unavailable);
+  }
+  fs.writeFileSync(node, '#!/bin/sh\nprintf "installed node\\n"\n');
+  fs.chmodSync(node, 0o755);
+  const packagedResult = launch(installed);
+  assert.equal(packagedResult.status, 0);
+  assert.equal(packagedResult.stdout, 'installed node\n');
+  const standaloneResult = launch(standalone);
+  assert.equal(standaloneResult.status, 0);
+  assert.equal(standaloneResult.stdout, 'PATH node\n');
 });
