@@ -1,3 +1,4 @@
+import { useProjectBrowser } from "./ProjectBrowserContext";
 import { AttachmentStorage } from "./AttachmentStorage";
 import {createClientId} from "../clientId";
 import {productApiPath} from "../api/productScope";
@@ -243,6 +244,7 @@ export function AgentWorkingCopySettings({ agent }: { agent: AgentDto }): JSX.El
 }
 
 function AgentBrowserProfileSettings({ agent }: { agent: AgentDto }): JSX.Element {
+  const { managedBrowserOff } = useProjectBrowser();
   const queryClient = useQueryClient();
   const feedback=useAgentSettingsFeedback(agent.id);
   const [newProfileName, setNewProfileName] = useState("");
@@ -286,6 +288,17 @@ function AgentBrowserProfileSettings({ agent }: { agent: AgentDto }): JSX.Elemen
     ? preference.data.profileId
     : "disposable";
   const error = updatePreference.error ?? createProfile.error ?? (profileToDelete?undefined:deleteProfile.error);
+  if (managedBrowserOff) return (
+    <Paper variant="outlined" sx={{ p: 2 }}>
+      <Typography variant="subtitle1" fontWeight={650}>Hosted Browser</Typography>
+      <Typography variant="body2">Ponderosa Browser is disabled on this Engine.</Typography>
+      {profiles.data?.map(profile => <Typography key={profile.id} variant="body2">
+        {profile.name}{profile.id === selected ? " · Assigned profile" : ""}
+      </Typography>)}
+      <WorkspaceQueryError read={workspaceRead(`agent:${agent.id}`,"Browser Profiles",profiles)}/>
+      <WorkspaceQueryError read={workspaceRead(`agent:${agent.id}`,"Browser Preference",preference)}/>
+    </Paper>
+  );
   return (
     <Paper variant="outlined" sx={{ p: 2 }}>
       <Typography variant="subtitle1" fontWeight={650}>Hosted Browser</Typography>

@@ -146,6 +146,9 @@ test("shared Run and steering authorities disallow the held owner without changi
   const running = coordination.leaseNextRun({ workerId: "fixture-lease", excludedAgentIds: [retryOwner.id] });
   assert.ok(running);
   coordination.markRunStarted(running.runId, running.fencingToken);
+  coordination.preparePromptInjection({ ...running, prompt: "Preexisting owned Run" });
+  coordination.markPromptSubmitted(running);
+  coordination.acknowledgePromptInjection(running);
   const steer = queue("Steer only after release", { dispatchPolicy: "steer_or_run" });
   assert.throws(() => configureBranchAdmissionHold(store.sqlite, randomUUID()), /existing Branch ID/);
   configureBranchAdmissionHold(store.sqlite, branch.id);

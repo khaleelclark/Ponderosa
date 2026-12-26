@@ -43,6 +43,12 @@ const INSTANCE_KEY = "ponderosa.workspace.instance.v1";
 const INSTANCE_MISMATCH_INITIAL_DELAY_MS = 50;
 const INSTANCE_MISMATCH_MAX_DELAY_MS = 2_000;
 const STALE_NOTICE_DELAY_MS = 8_000;
+const RECOVERY_READ_ROOTS = new Set<unknown>([
+  queryKeys.conversations.detailAll[0],
+  queryKeys.conversations.activeDeliveryReceiptsAll[0],
+  queryKeys.collaborationAll[0],
+  queryKeys.agents.detailAll[0],
+]);
 const DIRECTLY_PROJECT_SCOPED_QUERY_ROOTS = new Set([
   "project",
   "conversations",
@@ -578,6 +584,20 @@ export function useWorkspaceStream(
     let disconnected = false;
     let connectedOnce = false;
     let awaitingRecovery = true;
+    let resumeReadsPending = false;
+    const recoveryReads = {
+      predicate: (query: Query) => RECOVERY_READ_ROOTS.has(query.queryKey[0])
+        && !query.meta?.skipStreamRefresh,
+    };
+    const cancelPreBoundaryReads = () => {
+      if (resumeReadsPending) return;
+      resumeReadsPending = true;
+      // Keep the latest successful data. The displaced HTTP result cannot
+      // publish into the cache or settle an existing delivery receipt.
+      void queryClient.cancelQueries({ predicate: query => query.isActive()
+        && recoveryReads.predicate(query)
+        && !(query.state.fetchFailureReason instanceof ApiRequestError && query.state.fetchFailureReason.status === 429) });
+    };
     let replayStartedAt: number | undefined;
     const diagnostics = { disconnects: 0, replayEvents: 0, replayMs: 0, refreshMs: 0 };
     const phaseQueries = () => [
@@ -661,6 +681,10 @@ export function useWorkspaceStream(
     const runPhaseRefresh = () => {
       if (stopped || disconnected || !connectedOnce || !browserPageIsVisible()) return;
       if (phaseCatchUpCursor !== undefined && cursor.current < phaseCatchUpCursor) return;
+      if (resumeReadsPending) {
+        resumeReadsPending = false;
+        void queryClient.invalidateQueries(recoveryReads, { cancelRefetch: false });
+      }
       if (replayStartedAt !== undefined) {
         diagnostics.replayMs = Date.now() - replayStartedAt;
         replayStartedAt = undefined;
@@ -709,7 +733,11 @@ export function useWorkspaceStream(
       pendingRosterProjects.add(projectId);
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.project(projectId), refetchType: "none" });
     };
+    let visible = browserPageIsVisible();
     const onVisibilityChange = () => {
+      const nextVisible = browserPageIsVisible();
+      if (visible === nextVisible) return;
+      visible = nextVisible;
       // Hidden time is suspension, not evidence of a sustained foreground
       // failure. Preserve canonical data and useful background stream work.
       delayedPhaseQueries.clear();
@@ -721,9 +749,9 @@ export function useWorkspaceStream(
       setConnection(current => ({ ...current, status: transportCaughtUp() ? current.status : connectedOnce ? "reconnecting" : "connecting",
         phaseEvidenceFresh: false, stalePhaseResources: staleResources(), prolongedDisconnect: false, refreshErrorResources: undefined,
         announcement: undefined }));
-      if (browserPageIsVisible()) {
+      if (visible) {
+        if (connectedOnce) cancelPreBoundaryReads();
         foregroundWarning.start();
-        schedulePhaseReconciliation(true);
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -1038,6 +1066,7 @@ export function useWorkspaceStream(
       }
     };
     let subscription: StreamSubscription | undefined;
+    let subscriptionGeneration = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     let instanceMismatchDelay = INSTANCE_MISMATCH_INITIAL_DELAY_MS;
     const foregroundWarning = createForegroundTimer(() => {
@@ -1063,6 +1092,7 @@ export function useWorkspaceStream(
       disconnected = true;
       diagnostics.disconnects += 1;
       beginRecovery(true);
+      if (connectedOnce) cancelPreBoundaryReads();
       setConnection(current => ({ ...current, status: current.prolongedDisconnect ? current.status
         : connectedOnce ? "reconnecting" : "connecting", phaseEvidenceFresh: false }));
     };
@@ -1078,10 +1108,12 @@ export function useWorkspaceStream(
     };
     const connect = (lastSeenId: number) => {
       if (stopped) return;
+      const owner = ++subscriptionGeneration;
+      const isCurrent = () => !stopped && owner === subscriptionGeneration;
       const nextSubscription = api.subscribeWorkspace(lastSeenId, {
-        onEvent: apply,
+        onEvent: envelope => { if (isCurrent()) apply(envelope); },
         onCursor: through => {
-          if (stopped || through <= cursor.current) return;
+          if (!isCurrent() || through <= cursor.current) return;
           const finishingReplay = phaseCatchUpCursor !== undefined
             && cursor.current < phaseCatchUpCursor && through >= phaseCatchUpCursor;
           cursor.current = through;
@@ -1089,6 +1121,7 @@ export function useWorkspaceStream(
           if (finishingReplay) schedulePhaseReconciliation(true);
         },
         onStatus: (status) => {
+          if (!isCurrent()) return;
           const changedInstance = Boolean(
             instanceId.current && instanceId.current !== status.instanceId,
           );
@@ -1101,7 +1134,9 @@ export function useWorkspaceStream(
             cursor.current = 0;
             instanceId.current = status.instanceId;
             persistWorkspaceCursor(0, status.instanceId);
-            invalidateAll();
+            cancelPreBoundaryReads();
+            subscriptionGeneration += 1;
+            subscription = undefined;
             nextSubscription.close();
             if (!reconnectTimer) {
               const delay = instanceMismatchDelay;
@@ -1121,29 +1156,27 @@ export function useWorkspaceStream(
           noteConnected();
           window.dispatchEvent(new CustomEvent("ponderosa:reply-hint"));
           instanceMismatchDelay = INSTANCE_MISMATCH_INITIAL_DELAY_MS;
-          if (status.snapshot) {
-            cursor.current = status.cursor;
-            // A pre-baseline HTTP request may still be in flight. Cancel it
-            // before refreshing, so an older response cannot win the bootstrap.
+          if (status.snapshot) cursor.current = status.cursor;
+          else if (status.reset || cursor.current > status.cursor) cursor.current = 0;
+          if (status.snapshot || status.reset) {
+            // A pre-baseline HTTP result must not overwrite the new snapshot.
+            // Include preferences and other bootstrap reads as well as Chats.
+            const generation = recoveryGeneration;
             const phaseOwned = new Set(phaseQueries());
             const bootstrapReads = { predicate: (query: Query) => !query.meta?.skipStreamRefresh && !phaseOwned.has(query) };
+            resumeReadsPending = false;
             void queryClient.cancelQueries({predicate: query => bootstrapReads.predicate(query)
               && !(query.state.fetchFailureReason instanceof ApiRequestError && query.state.fetchFailureReason.status === 429)}).then(() => {
-              if (stopped) return;
-              // Include bootstrap queries such as preferences, not just the
-              // event-specific projections covered by invalidateAll.
+              if (!isCurrent() || generation !== recoveryGeneration) return;
               void queryClient.invalidateQueries({ ...bootstrapReads, refetchType: browserPageIsVisible() ? "active" : "none" }, {cancelRefetch:false});
               schedulePhaseReconciliation(true);
             });
-          } else if (status.reset || cursor.current > status.cursor) {
-            cursor.current = 0;
-            invalidateAll();
           }
           instanceId.current = status.instanceId;
           persistWorkspaceCursor(cursor.current, status.instanceId);
           schedulePhaseReconciliation(true);
         },
-        onError: noteDisconnect,
+        onError: () => { if (isCurrent()) noteDisconnect(); },
       });
       subscription = nextSubscription;
     };

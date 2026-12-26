@@ -1431,6 +1431,7 @@ export class AgentWorkspaceCatalogAuthority {
         this.setHistoryConversationVisibility(row.projectId, id, false);
         this.client.prepare("DELETE FROM chat_archives WHERE conversation_id=?").run(id);
         this.client.prepare("DELETE FROM assistant_tasks WHERE conversation_id=?").run(id);
+        this.client.prepare("DELETE FROM moderator_followups WHERE conversation_id=? AND project_id=?").run(id, row.projectId);
         tx.delete(conversations).where(eq(conversations.id, id)).run();
         tx.update(conversationDeletionReceipts).set({
           canonicalDeletionCompleted: 1,

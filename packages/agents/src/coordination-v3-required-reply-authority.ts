@@ -8,7 +8,7 @@ import type {
 } from "@ponderosa/core";
 import { PRIORITY } from "./coordination-v3-activation.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
-import { delegationOriginsForActivation, hasOutstandingDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
+import { delegationReplyOrigins, hasOutstandingDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
 import type { CreateActivationV3Input } from "./coordination-v3-runtime-communication-authority.js";
 import { requireProviderStartsDrained } from "./provider-start-journal.js";
 import { CoordinationV3SourceEffectsAuthority } from "./coordination-v3-source-effects-authority.js";
@@ -342,6 +342,18 @@ export class CoordinationV3RequiredReplyAuthority {
     }
   }
 
+  private canonicalBlockingDecisions(origins: ReadonlySet<string>, owner: {
+    agentId: string; projectId: string; scopeKey: string;
+  }): readonly DecisionDto[] {
+    return this.canonicalTaskDecisions?.(origins).filter(decision => {
+      const scope = decision.conversationId ? `conversation:${decision.conversationId}` : `agent:${decision.agentId}`;
+      return decision.blocking && decision.coordinationRunId && origins.has(decision.coordinationRunId) &&
+        decision.agentId === owner.agentId && decision.projectId === owner.projectId && scope === owner.scopeKey &&
+        (decision.status === 'pending' || (decision.response &&
+          (decision.status === 'resolved' || (decision.status === 'cancelled' && decision.response.skipped))));
+    }) ?? [];
+  }
+
   repairCanonicalDecisionWait(runId: string, now: string): boolean {
     const run = this.sqlite.prepare('SELECT agent_id, project_id, scope_key, status FROM scheduler_runs WHERE id=?')
       .get(runId) as { agent_id: string; project_id: string; scope_key: string; status: string } | undefined;
@@ -386,12 +398,8 @@ export class CoordinationV3RequiredReplyAuthority {
     }
     try {
       const origins = new Set(taskOriginRunIds(this.sqlite, runId));
-      const decisions = this.canonicalTaskDecisions(origins).filter(decision => {
-        const scope = decision.conversationId ? `conversation:${decision.conversationId}` : `agent:${decision.agentId}`;
-        return decision.blocking && decision.coordinationRunId && origins.has(decision.coordinationRunId) &&
-          decision.agentId === run.agent_id && decision.projectId === run.project_id && scope === run.scope_key &&
-          (decision.status === 'pending' || (decision.response &&
-            (decision.status === 'resolved' || (decision.status === 'cancelled' && decision.response.skipped))));
+      const decisions = this.canonicalBlockingDecisions(origins,{
+        agentId:run.agent_id,projectId:run.project_id,scopeKey:run.scope_key,
       });
       // Keep exact, server-observed pending evidence outside the association
       // savepoint. A generic read outage is not proof that a satisfied initial
@@ -566,12 +574,17 @@ export class CoordinationV3RequiredReplyAuthority {
     const reviewedActivations = input.activations.filter(a => Boolean(this.sqlite.prepare(
       "SELECT 1 FROM activation_sources WHERE activation_id=? AND source_kind='reviewed_steering'"
     ).get(a.id)));
-    this.transferFromOrigins(input, reviewedActivations.flatMap(a =>
-      delegationOriginsForActivation(this.sqlite, a.id)), false);
-    this.transferFromOrigins(input, input.activations.flatMap(a =>
-      delegationOriginsForActivation(this.sqlite, a.id)), true);
-    const inheritedFinalRoutes = new Set(input.activations.flatMap(a => delegationOriginsForActivation(this.sqlite, a.id))
-      .flatMap(origin => this.forRun(origin)).filter(o => o.deliveryPhase === 'final')
+    const reviewedIds = new Set(reviewedActivations.map(a => a.id));
+    const origins = input.activations.flatMap(a => delegationReplyOrigins(this.sqlite, a.id)
+      .map(origin => ({...origin, reviewed: reviewedIds.has(a.id)})));
+    for (const origin of origins.filter(o => o.reviewed)) {
+      this.transferFromOrigins(input, [origin.runId], false, false, origin.sourceActivationId);
+    }
+    for (const origin of origins) {
+      this.transferFromOrigins(input, [origin.runId], true, false, origin.sourceActivationId);
+    }
+    const inheritedFinalRoutes = new Set(origins.flatMap(origin => this.forRun(origin.runId)
+      .filter(o => o.deliveryPhase === 'final' && (!origin.sourceActivationId || o.sourceActivationId === origin.sourceActivationId)))
       .map(o => stableJson(o.replyAuthority)));
     const required = requiredReplyAuthoritiesForActivations(input.activations);
     const insert = this.sqlite.prepare(`
@@ -751,11 +764,12 @@ export class CoordinationV3RequiredReplyAuthority {
   private transferFromOrigins(input: {
     runId: string; projectId: string; agentId: string; scopeKey: string; now: string;
     activations?: readonly ActivationInput[];
-  }, originRunIds: string[], finalOnly = false, paused = false): void {
+  }, originRunIds: string[], finalOnly = false, paused = false, recoverySource?: string | null): void {
     for (const originRunId of new Set(originRunIds)) {
       const roots = this.forRun(originRunId).filter(o =>
         o.projectId === input.projectId && o.agentId === input.agentId && o.scopeKey === input.scopeKey);
       for (const root of roots) {
+        if (recoverySource && root.sourceActivationId !== recoverySource) continue;
         const row = this.sqlite.prepare(`
           SELECT obligation.run_id, run.status AS run_status FROM required_reply_obligations obligation
           JOIN scheduler_runs run ON run.id = obligation.run_id
@@ -766,6 +780,7 @@ export class CoordinationV3RequiredReplyAuthority {
         const predecessor = row ? this.forRun(row.run_id).find(o => o.sourceActivationId === root.sourceActivationId) : undefined;
         if (!predecessor || predecessor.runId === input.runId) continue;
         const isRecovery = input.activations?.some(a => a.id === predecessor.recoveryActivationId && a.kind === 'required_reply_recovery');
+        if (recoverySource && !isRecovery) continue;
         const answeredDecision = predecessor.blockingDecisionId && input.activations?.some(a => Boolean(this.sqlite.prepare(`
           SELECT 1 FROM activation_sources source JOIN agent_activations wake ON wake.id=source.activation_id
           WHERE source.activation_id=? AND source.source_kind='task_decision' AND source.source_id=?
@@ -886,17 +901,9 @@ export class CoordinationV3RequiredReplyAuthority {
       .run(now, runId, injectionId);
   }
 
-  reconcileDecision(input: { decisionId: string; runId: string; projectId: string; agentId: string; scopeKey: string;
-    response?: NonNullable<DecisionDto['response']> }, now: string): void {
-    const source = this.sqlite.prepare(`SELECT 1 FROM scheduler_runs run JOIN agents owner ON owner.id = run.agent_id
-      WHERE run.id = ? AND run.agent_id = ? AND run.project_id = ? AND run.scope_key = ?
-        AND run.status <> 'cancelled' AND owner.deleted_at IS NULL`)
-      .get(input.runId, input.agentId, input.projectId, input.scopeKey);
-    if (!source) return;
-    // A canonical response can survive before its activation is enqueued.
-    // Conversely, reopening must not restore a wait for an exact response
-    // already acknowledged by the provider. An arbitrary Decision-shaped
-    // payload, consumed activation or task tag is not acknowledgement.
+  private acknowledgedDecisionAnswer(input: {
+    decisionId: string; projectId: string; agentId: string; scopeKey: string; response?: DecisionDto['response'];
+  }) {
     const answerAcknowledged = input.response && (this.sqlite.prepare(`SELECT wake.payload_json, injection.run_id,
         acknowledged_run.side_effects_fenced_at
       FROM activation_sources source JOIN agent_activations wake ON wake.id=source.activation_id
@@ -912,9 +919,25 @@ export class CoordinationV3RequiredReplyAuthority {
         AND json_extract(wake.payload_json,'$.decision.id')=? AND injection.state='acknowledged'
       LIMIT 1`).get(`decision:${input.decisionId}:response`, `message:decision:${input.decisionId}:response`,
       input.agentId, input.projectId, input.scopeKey, input.decisionId) as { payload_json: string; run_id: string; side_effects_fenced_at: string | null } | undefined);
-    const confirmedAnswer = Boolean(answerAcknowledged &&
-      stableJson(record(record(JSON.parse(answerAcknowledged.payload_json))?.decision)?.response) === stableJson(input.response));
-    for (const root of this.forRun(input.runId).filter(o => ['broadcast','direct_to_user'].includes(o.replyAuthority.intent))) {
+    return answerAcknowledged &&
+      stableJson(record(record(JSON.parse(answerAcknowledged.payload_json))?.decision)?.response) === stableJson(input.response)
+      ? answerAcknowledged : undefined;
+  }
+
+  reconcileDecision(input: { decisionId: string; runId: string; projectId: string; agentId: string; scopeKey: string;
+    response?: NonNullable<DecisionDto['response']> }, now: string, exactOwner?: RequiredReplyObligation): void {
+    const source = this.sqlite.prepare(`SELECT 1 FROM scheduler_runs run JOIN agents owner ON owner.id = run.agent_id
+      WHERE run.id = ? AND run.agent_id = ? AND run.project_id = ? AND run.scope_key = ?
+        AND run.status <> 'cancelled' AND owner.deleted_at IS NULL`)
+      .get(input.runId, input.agentId, input.projectId, input.scopeKey);
+    if (!source) return;
+    // A canonical response can survive before its activation is enqueued.
+    // Conversely, reopening must not restore a wait for an exact response
+    // already acknowledged by the provider. An arbitrary Decision-shaped
+    // payload, consumed activation or task tag is not acknowledgement.
+    const answerAcknowledged = this.acknowledgedDecisionAnswer(input);
+    const roots = exactOwner ? [exactOwner] : this.forRun(input.runId);
+    for (const root of roots.filter(o => ['broadcast','direct_to_user'].includes(o.replyAuthority.intent))) {
       const latest = this.sqlite.prepare(`SELECT obligation.run_id, run.status FROM required_reply_obligations obligation
         JOIN scheduler_runs run ON run.id = obligation.run_id
         WHERE source_activation_id = ? AND obligation.agent_id = ? AND obligation.project_id = ? AND obligation.scope_key = ?
@@ -941,15 +964,15 @@ export class CoordinationV3RequiredReplyAuthority {
             WHERE source_run_id=? AND agent_id=? AND project_id=? AND scope_key=?
               AND continuity_waiting=1 AND state='completed' AND completion_reason='no_continuation_required' LIMIT 1`)
             .get(input.runId, input.agentId, input.projectId, input.scopeKey)) continue;
-      if (confirmedAnswer) {
+      if (answerAcknowledged) {
         // An ambiguous historical answer accepted into unrelated work does
         // not grant that work authority over this root. Do not replay it or
         // manufacture a new task owner during startup repair.
-        if (!this.forRun(answerAcknowledged!.run_id).some(o => o.sourceActivationId === root.sourceActivationId &&
+        if (!this.forRun(answerAcknowledged.run_id).some(o => o.sourceActivationId === root.sourceActivationId &&
             o.agentId === input.agentId && o.projectId === input.projectId && o.scopeKey === input.scopeKey)) continue;
         // Fencing cannot erase an accepted answer or reopen its cleared wait.
         // Nor may startup clear a still-present blocker on a fenced Run.
-        if (answerAcknowledged!.side_effects_fenced_at !== null) continue;
+        if (answerAcknowledged.side_effects_fenced_at !== null) continue;
         this.sqlite.prepare(`UPDATE required_reply_obligations SET blocking_decision_id=NULL, updated_at=?
           WHERE run_id=? AND source_activation_id=? AND blocking_decision_id=?`)
           .run(now, pending.runId, pending.sourceActivationId, input.decisionId);
@@ -1093,6 +1116,91 @@ export class CoordinationV3RequiredReplyAuthority {
       ).changes;
     }
     return satisfied;
+  }
+
+  /** A verified Assistant publication can fulfill its own authored input even
+   * when the current Run was leased for a watch or a coalesced callback. */
+  settleVerifiedAssistantReply(input: {
+    runId: string; projectId: string; agentId: string; scopeKey: string;
+    sourceEventId: string; communicationId: string; now: string; currentRunOnly?: boolean;
+  }): boolean {
+    const {runId, projectId, agentId, scopeKey, sourceEventId, communicationId, now} = input;
+    const candidates = this.sqlite.prepare(`
+      WITH RECURSIVE roots(id) AS (
+        SELECT a.id FROM activation_sources source JOIN agent_activations a ON a.id=source.activation_id
+        WHERE source.source_kind='communication' AND source.source_id IN (?,?)
+          AND a.kind='human_message' AND a.agent_id=? AND a.project_id=? AND a.scope_key=?
+          AND json_extract(a.payload_json,'$.communication.eventId')=?
+          AND json_extract(a.payload_json,'$.communication.sender.kind')='user'
+          AND json_extract(a.payload_json,'$.communication.sender.userId')='local-operator'
+          AND json_extract(a.payload_json,'$.communication.intent')='user_dm'
+          AND json_extract(a.payload_json,'$.communication.audience.kind')='user_agent'
+          AND json_extract(a.payload_json,'$.communication.audience.agentId')=a.agent_id
+          AND json_extract(a.payload_json,'$.communication.audience.userId')='local-operator'
+      ), lineage(id) AS (
+        SELECT id FROM roots
+        UNION
+        SELECT o.recovery_activation_id FROM lineage JOIN required_reply_obligations o
+          ON o.source_activation_id=lineage.id AND o.project_id=? AND o.agent_id=? AND o.scope_key=?
+        WHERE o.recovery_activation_id IS NOT NULL
+      ), owners AS (
+        SELECT o.run_id runId,o.source_activation_id sourceActivationId,r.status,r.rowid runOrder,o.attempt_count
+        FROM lineage JOIN required_reply_obligations o ON o.source_activation_id=lineage.id
+          AND o.project_id=? AND o.agent_id=? AND o.scope_key=?
+        JOIN scheduler_runs r ON r.id=o.run_id
+        WHERE (SELECT count(*) FROM roots)=1
+          AND EXISTS (SELECT 1 FROM roots JOIN prompt_injection_members m ON m.activation_id=roots.id
+            JOIN scheduler_prompt_injections p ON p.id=m.injection_id
+            JOIN scheduler_runs origin ON origin.id=p.run_id
+            WHERE p.state='acknowledged' AND origin.agent_id=o.agent_id AND origin.project_id=o.project_id
+              AND origin.scope_key=o.scope_key)
+      )
+      SELECT runId,sourceActivationId,status,
+        (SELECT json_group_array(DISTINCT runId) FROM owners WHERE status<>'cancelled') originRunIds
+      FROM owners ORDER BY runOrder DESC,attempt_count DESC LIMIT 1
+    `).get(sourceEventId,`dispatch:${sourceEventId}:${agentId}`,agentId,projectId,scopeKey,sourceEventId,
+      projectId,agentId,scopeKey,projectId,agentId,scopeKey) as
+      {runId: string; sourceActivationId: string; status: string; originRunIds: string} | undefined;
+    if (!candidates || (candidates.runId !== runId && (input.currentRunOnly || candidates.status !== 'completed'))) return false;
+    const selected = this.forRun(candidates.runId).find(o => o.sourceActivationId === candidates.sourceActivationId);
+    if (!selected || selected.replyAuthority.intent !== 'direct_to_user') return false;
+    if (selected.state === 'satisfied') return selected.satisfiedCommunicationId === communicationId;
+    if (!['pending','recovery_pending'].includes(selected.state)) return false;
+    const origins = new Set<string>(JSON.parse(candidates.originRunIds));
+    try {
+      for (const decision of this.canonicalBlockingDecisions(origins,{agentId,projectId,scopeKey})) {
+        const wait = {decisionId:decision.id,runId:decision.coordinationRunId!,projectId,agentId,scopeKey,response:decision.response};
+        this.sqlite.transaction(() => this.reconcileDecision(wait,now,selected))();
+        const answer = this.acknowledgedDecisionAnswer(wait);
+        if (decision.status === 'pending' || !answer || answer.side_effects_fenced_at !== null ||
+            !origins.has(answer.run_id)) return false;
+      }
+    } catch {
+      // A journal read or association failure cannot authorize final delivery.
+      return false;
+    }
+    const obligation = this.forRun(candidates.runId).find(o => o.sourceActivationId === candidates.sourceActivationId);
+    if (!obligation || !['pending','recovery_pending'].includes(obligation.state) || obligation.blockingDecisionId ||
+        obligation.interimCommunicationId === communicationId ||
+        hasUnresolvedHumanSteering(this.sqlite,runId) ||
+        (candidates.runId !== runId && hasUnresolvedHumanSteering(this.sqlite,candidates.runId)) ||
+        hasOutstandingDelegation(this.sqlite,{...obligation,runId})) return false;
+    if (obligation.state === 'recovery_pending') {
+      const cancelled = this.sqlite.prepare(`
+        UPDATE agent_activations SET state='cancelled',updated_at=?,terminal_at=?
+        WHERE id=? AND kind='required_reply_recovery' AND state IN ('pending','retry_pending')
+          AND agent_id=? AND project_id=? AND scope_key=?
+          AND EXISTS (SELECT 1 FROM activation_sources s WHERE s.activation_id=agent_activations.id
+            AND s.source_kind='required_reply' AND s.source_id=?)
+      `).run(now,now,obligation.recoveryActivationId,agentId,projectId,scopeKey,
+        `${obligation.runId}:${obligation.sourceActivationId}`);
+      if (cancelled.changes !== 1) return false;
+    }
+    return this.sqlite.prepare(`
+      UPDATE required_reply_obligations
+      SET state='satisfied',satisfied_communication_id=?,updated_at=?,terminal_at=?
+      WHERE run_id=? AND source_activation_id=? AND state IN ('pending','recovery_pending')
+    `).run(communicationId,now,now,obligation.runId,obligation.sourceActivationId).changes === 1;
   }
 
   recoverPending(runId: string, now: string): RequiredReplyObligation[] {

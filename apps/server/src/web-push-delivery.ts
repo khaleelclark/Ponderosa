@@ -10,14 +10,14 @@ export interface WebPushSender {
   send(subscription: { endpoint: string; expirationTime?: number | null; keys: { p256dh: string; auth: string } }, payload: string, options: { TTL: number; urgency: "normal"; topic: string; timeout: number }): Promise<void>;
 }
 
-export type NotificationPushEligibility = boolean | "suppress";
+export type NotificationPushEligibility = boolean | "suppress" | "defer";
 
 export interface WebPushDeliveryOptions {
   store: WorkspaceStore;
   sender: WebPushSender;
   owners?: Pick<AgentStore,"getConversation"|"getAgent">;
   reconcileNotifications?(): void;
-  // Suppression stops delivery while the source's own lifecycle settles the notice.
+  // Deferral leaves the queue entry unchanged until the source is available again.
   notificationPushEligibility?(notification: WorkspaceNotificationDto): NotificationPushEligibility;
   onReconciliationError?(error: unknown): void;
   onWorkspaceEvents(cursor: number): void;
@@ -81,6 +81,8 @@ export class WebPushDeliveryManager {
       return;
     }
     const due = this.options.store.duePushDeliveries(new Date());
+    let deferred = false;
+    const defer = () => { deferred = true; };
     await Promise.allSettled(due.map(async ({ delivery }) => {
       const key = `${delivery.notificationId}\u0000${delivery.deviceId}`;
       if (this.inFlight.has(key)) return;
@@ -90,7 +92,7 @@ export class WebPushDeliveryManager {
         const current = this.options.store.eligiblePushDelivery(delivery.notificationId, delivery.deviceId, new Date());
         if (!current) return;
         const { notification, subscription } = current;
-        if (!this.actionCurrent(notification, delivery.deviceId)) return;
+        if (!this.actionCurrent(notification, delivery.deviceId, defer)) return;
         const verified = this.options.store.getNotification(notification.id);
         if (!verified) return;
         await this.options.sender.send(subscription, JSON.stringify(pushPayload(verified,this.options.owners)), {
@@ -107,20 +109,24 @@ export class WebPushDeliveryManager {
           deliveredAt: new Date().toISOString(),
         });
         this.options.onWorkspaceEvents(cursor);
-        this.actionCurrent(notification, delivery.deviceId);
+        this.actionCurrent(notification, delivery.deviceId, defer);
       } catch (error) {
         const notification = this.options.store.getNotification(delivery.notificationId);
-        if (notification && this.actionCurrent(notification, delivery.deviceId)) this.recordFailure(delivery, error as PushSendError);
+        if (notification && this.actionCurrent(notification, delivery.deviceId, defer)) this.recordFailure(delivery, error as PushSendError);
       } finally {
         this.inFlight.delete(key);
       }
     }));
-    this.scheduleNext();
+    this.scheduleNext(deferred ? DEFAULT_RETRY_DELAYS_MS[0] : undefined);
   }
 
-  private actionCurrent(sent: WorkspaceNotificationDto, deviceId: string): boolean {
+  private actionCurrent(sent: WorkspaceNotificationDto, deviceId: string, defer: () => void): boolean {
     const current = this.options.store.getNotification(sent.id);
     const eligibility = current && this.options.notificationPushEligibility?.(current);
+    if (eligibility === "defer") {
+      defer();
+      return false;
+    }
     if (current && eligibility !== false && eligibility !== "suppress") return true;
     const cursor = this.options.store.cursor();
     if (current?.kind === "operational" && eligibility !== "suppress") this.options.store.classifyNotificationAsUpdate(current.id);

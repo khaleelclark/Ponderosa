@@ -100,7 +100,8 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
  useLayoutEffect(()=>()=>{const saved=canvasViews.get(branchId);if(saved)saved.outlineScroll=outlineScroll.current},[branchId,canvasViews]);
  const dismissedInsertion=useRef<ReturnType<typeof workflowInsertionAnchor>|null>(null);
  const addButton=useRef<HTMLButtonElement>(null),triggerButton=useRef<HTMLButtonElement>(null),canvas=useRef<HTMLDivElement>(null);
- const expandedPane=useRef<typeof inspectorPane>(),stepPanel=useRef<HTMLDivElement>(null),stepScroll=useRef(0);
+ const expandedPane=useRef<typeof inspectorPane>(),stepPanel=useRef<HTMLDivElement>(null);
+ const stepScroll=useRef<{branchId:string;nodeId:string;top:number}>();
  const setupButton=useRef<HTMLElement>(),setupReturnFocus=useRef(false);
  const restoreSetupFocus=()=>{setupReturnFocus.current=true};
  useLayoutEffect(()=>{
@@ -126,6 +127,14 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
  const [insertionTarget,setInsertionTarget]=useState<GuidedInsertionTarget>({kind:'entry'}),[insertError,setInsertError]=useState('');
  const editorVisible=active&&inspectorActive&&inspectorPane==='step'&&!setup&&Boolean(selectedNode);
  useLayoutEffect(()=>{
+  const saved=stepScroll.current;
+  if(!editorVisible||expanded||!saved)return;
+  stepScroll.current=undefined;
+  if(saved.branchId!==branchId||saved.nodeId!==selectedNode?.id)return;
+  const scroll=stepPanel.current?.querySelector('[data-inspector-scroll]');
+  if(scroll)scroll.scrollTop=saved.top;
+ },[branchId,editorVisible,expanded,selectedNode?.id]);
+ useLayoutEffect(()=>{
   const origin=providerOrigin.current;
   if(!editorVisible||!origin)return;
   const frame=requestAnimationFrame(()=>{
@@ -143,18 +152,13 @@ export function WorkflowEditor({definition,bindings,contexts,agents,engines,onDe
   const next=!expanded;setExpanded(next);
   if(next){
    expandedPane.current=inspectorPane;
-   stepScroll.current=stepPanel.current?.querySelector('[data-inspector-scroll]')?.scrollTop??0;
+   const scroll=stepPanel.current?.querySelector('[data-inspector-scroll]');
+   stepScroll.current=inspectorPane==='step'&&selectedNode&&scroll?{branchId,nodeId:selectedNode.id,top:scroll.scrollTop}:undefined;
    onInspectorPane();
   }else if(expandedPane.current)onInspectorPane(expandedPane.current);
   requestAnimationFrame(()=>{
    if(!mounted.current||owner.current.branchId!==branchId)return;
-   if(!next&&expandedPane.current){
-    if(expandedPane.current==='step'){
-     const scroll=stepPanel.current?.querySelector('[data-inspector-scroll]');
-     if(scroll)scroll.scrollTop=stepScroll.current;
-    }
-    return;
-   }
+   if(!next&&expandedPane.current)return;
    canvas.current?.querySelector<HTMLElement>(`[aria-label="${next?'Collapse Workflow':'Expand Workflow'}"]:not([hidden] *)`)?.focus({preventScroll:true})
   })
  };

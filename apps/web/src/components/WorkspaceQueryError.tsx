@@ -1,5 +1,5 @@
 import {Alert, Box, Button, Stack, Typography} from '@mui/material';
-import {availabilityFailure, errorDetail, errorSummary, readDismissalKey, readIssueKey, type WorkspaceReadIssue} from '../workspaceAvailability';
+import {availabilityFailure, errorDetail, errorSummary, retryableWorkspaceReadFailure, readDismissalKey, readIssueKey, type WorkspaceReadIssue} from '../workspaceAvailability';
 import {useReportWorkspaceRead} from './WorkspaceRefreshContext';
 
 /** Query feedback only. Retry never dispatches an action or clears cached data. */
@@ -8,8 +8,8 @@ export function WorkspaceQueryError({read, initial=false, reportOnly=false, acti
 }): JSX.Element | null {
   const owner = useReportWorkspaceRead({...read,active:active&&read.active!==false});
   const key = readDismissalKey(read), error = read.error;
-  if (!active || read.active===false || !error || reportOnly || availabilityFailure(error) && owner.shared && !initial) return null;
-  const retry = () => { if (availabilityFailure(error) && owner.shared) owner.retry(); else void read.retry(); };
+  if (!active || read.active===false || !error || reportOnly || retryableWorkspaceReadFailure(error) && !initial) return null;
+  const retry = () => void read.retry();
   if (initial) return <Box sx={{p:2, minWidth:0}} role="status">
     <Typography>{read.resource} Could Not Be Loaded</Typography>
     <Typography variant="body2" color="text.secondary">{availabilityFailure(error) ? 'Check the connection and retry.' : errorDetail(error)}</Typography>

@@ -137,7 +137,7 @@ test('HTTP unsigned Branch webhook intake preserves canonical deduplication, Ori
   assert.equal((await f.api('POST',url,raw,{...headers,'x-ponderosa-timestamp':'0','x-ponderosa-signature':'invalid'})).status,200,'Obsolete network authentication headers do not gate intake');
   assert.equal((await f.api('POST',url,raw,{...headers,authorization:''})).status,200,'Webhook replay needs no operator authentication');
   assert.equal((await f.api('POST',url,raw,{...headers,origin:'https://untrusted.invalid'})).status,403);
-  assert.equal((await f.api('POST',url,raw,{...headers,host:'untrusted.invalid'})).status,200);
+  assert.equal((await f.api('POST',url,raw,{...headers,host:'untrusted.invalid'})).status,403);
   for(const eventId of ['second-event','third-event']){
    assert.equal((await f.api('POST',url,raw,{...headers,'x-ponderosa-event-id':eventId})).status,202);
   }
@@ -1148,13 +1148,16 @@ test('a scheduled Branch exposes the exact pending tool approval and future turn
 });
 
 for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart', 'submission_uncertain',
- 'progress_only', 'unwitnessed_final', 'required_communication', 'long_10001', 'long_14999', 'over_inline_limit', 'native_codex_final', 'native_codex_commentary_then_final', 'native_codex_wrong_turn']) {
- const temporaryResult = fault==='long_10001'?'x'.repeat(10001):fault==='long_14999'?'x'.repeat(14999):
+ 'progress_only', 'unwitnessed_final', 'required_communication', 'state_not_json', 'state_wrong_schema', 'state_valid', 'long_10001', 'long_14999', 'over_inline_limit', 'native_codex_final', 'native_codex_commentary_then_final', 'native_codex_wrong_turn']) {
+ const stateReview=fault.startsWith('state_');
+ const invalidState=stateReview&&fault!=='state_valid';
+ const temporaryResult = fault==='state_wrong_schema'?'{"board":100}':fault==='state_valid'?'{"board":["reviewed"]}':
+  fault==='long_10001'?'x'.repeat(10001):fault==='long_14999'?'x'.repeat(14999):
   fault==='over_inline_limit'?'x'.repeat(15000):'Lifecycle test complete.';
  const nativeCodex=fault.startsWith('native_codex');
  const wrongNativeTurn=fault==='native_codex_wrong_turn';
  const checkNativeCustody=fault==='native_codex_final';
- const needsReview=['submission_uncertain','progress_only','unwitnessed_final','required_communication','over_inline_limit'].includes(fault)||wrongNativeTurn;
+ const needsReview=stateReview||['submission_uncertain','progress_only','unwitnessed_final','required_communication','over_inline_limit'].includes(fault)||wrongNativeTurn;
  test(`temporary Branch result-only recovery (${fault})`, {timeout:40000}, async t => {
   let store, native, prior, allowRecovery = !checkNativeCustody && !['before_packet','after_packet_restart','submission_uncertain'].includes(fault);
   const turns = [];
@@ -1208,7 +1211,9 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
      managementPermissions:{allowAutomaticDescendantDeletion:false,allowAutomaticDescendantReorganization:false}}]};
    await post('/api/branches/deploy',{branchId:owner.id,chatId:'',expectedVersionId:'',idempotencyKey:randomUUID(),
     definition:{schema:'ponderosa.branch.v1',name:owner.name,trigger:{kind:'manual'},entry:'work',
+     ...(stateReview?{state:{board:{initial:[],reducer:'append'}}}:{}),
      templates:{worker},steps:[{id:'work',kind:'agent',target:{kind:'ephemeral_agent',templateRef:'worker'},
+      ...(stateReview?{stateWrites:['board']}:{}),
       ...(fault==='required_communication'?{requireUserCommunication:true}:{}),
       instructions:'Return the exact fixture response.'}],controls:[],edges:[],
      policy:{maxConcurrentExecutions:1,maxEphemeralAgents:1,failure:fault==='required_communication'
@@ -1222,12 +1227,22 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
      await until(()=>store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND instr(json_extract(payload_json,'$.delta'),?)>0")
       .get('Checking the original work.'),'native commentary arrives before the final snapshot');
     }
-    await native.sendAnswer(temporaryResult,turn.params.threadId);
-    const {payload_json}=await until(()=>store.sqlite.prepare("SELECT payload_json FROM events WHERE type='agent_output'").get(),'rendered Work log receipt');
-    const raw=store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND json_extract(payload_json,'$.delta')=?")
-      .get(temporaryResult+'\n\n');
-    assert.ok(raw,'native adapter added Work log separators');
-    assert.equal(JSON.parse(payload_json).text.includes('Checking the original work.'),fault==='native_codex_commentary_then_final');
+    if(wrongNativeTurn){
+     const foreignText='Unrelated native final must not be saved.';
+     await native.sendAnswer(foreignText,turn.params.threadId,{commentary:temporaryResult});
+     const injection=await until(()=>store.sqlite.prepare("SELECT run_id FROM scheduler_prompt_injections WHERE provider_turn_id='foreign-accepted-turn' AND state='acknowledged'").get(),'acknowledged native turn');
+     await until(()=>store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND instr(json_extract(payload_json,'$.delta'),?)>0").get(temporaryResult),'accepted native commentary after the unrelated terminal');
+     assert.equal(store.sqlite.prepare('SELECT terminal_at FROM scheduler_runs WHERE id=?').get(injection.run_id).terminal_at,null);
+     assert.equal(store.sqlite.prepare("SELECT 1 FROM events WHERE type IN ('text','agent_output') AND instr(payload_json,?)>0").get(foreignText),undefined);
+     await native.finishAcceptedTurn(turn.params.threadId);
+    }else{
+     await native.sendAnswer(temporaryResult,turn.params.threadId);
+     const {payload_json}=await until(()=>store.sqlite.prepare("SELECT payload_json FROM events WHERE type='agent_output'").get(),'rendered Work log receipt');
+     const raw=store.sqlite.prepare("SELECT 1 FROM events WHERE type='text' AND json_extract(payload_json,'$.delta')=?")
+       .get(temporaryResult+'\n\n');
+     assert.ok(raw,'native adapter added Work log separators');
+     assert.equal(JSON.parse(payload_json).text.includes('Checking the original work.'),fault==='native_codex_commentary_then_final');
+    }
    }
    const url = `/api/branch-executions/${execution.id}`;
    const read = async () => f.ok(await f.api('GET',url));
@@ -1351,17 +1366,39 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
      assert.equal(refusal.status,409);
      review={...review,disposition:'blocked'};
     }
-    await post(savedUrl,review);
-    await post(savedUrl,review);
+    if(invalidState){
+     const db=store.sqlite;
+     const requestId=db.prepare('SELECT request_id FROM branch_attempts WHERE step_execution_id=?').pluck().get(detail.steps[0].id);
+     const request=()=>db.prepare('SELECT state,version FROM coordination_requests WHERE id=?').get(requestId);
+     const before=request();
+     assert.equal(before.state,'open');
+     const refused=await f.api('POST',savedUrl,review);
+     assert.equal(refused.status,409);
+     assert.match(refused.body.error,/declared state writes/);
+     assert.equal(candidate.canComplete,false);
+     assert.match(candidate.reason,/declared state writes/);
+     assert.deepEqual(request(),before);
+     const unchanged=await read();
+     assert.equal(unchanged.execution.revision,detail.execution.revision);
+     assert.equal(unchanged.sealedResults.length,0);
+     assert.deepEqual(f.ok(await f.api('GET',savedUrl)),candidate);
+     assert.equal(db.prepare('SELECT 1 FROM branch_commands WHERE execution_id=? AND command_key=?').get(execution.id,review.commandKey),undefined);
+     review={...review,disposition:'blocked'};
+    }
+    if(fault==='state_valid')assert.notEqual(candidate.canComplete,false);
+    const recorded=await post(savedUrl,review);
+    if(stateReview)await f.reopen();
+    assert.deepEqual(await post(savedUrl,review),recorded);
    }
    const done = await until(async () => {
     const detail = await read();
-    return detail.execution.state === (fault==='required_communication'?'failed':'completed') && detail;
+    return detail.execution.state === (review?.disposition==='blocked'?'failed':'completed') && detail;
    }, 'temporary Branch completed');
    const preview=done.steps[0].result.output;
    if(fault.startsWith('long_'))assert.ok(preview.endsWith('…')&&temporaryResult.startsWith(preview.slice(0,-1)));
    else assert.equal(preview,temporaryResult);
    assert.equal(done.sealedResults.length,1);
+   if(stateReview)assert.deepEqual(done.sealedResults[0].result.stateUpdate?.updates,invalidState?undefined:{board:['reviewed']});
    const retired = await until(() => {
     const resource = store.sqlite.prepare('SELECT * FROM branch_resources WHERE execution_id=?').get(execution.id);
     return resource?.state === 'retired' && resource;
@@ -1409,7 +1446,7 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
    providerRunPlan:({input}) => {
    turns.push(input.prompt);
    assert.equal(turns.length,1,'an unscoped provider turn must never be used as repair');
-   return {output:false,...(['healthy','progress_only','unwitnessed_final'].includes(fault)?{}:{nativeFinalResult:temporaryResult}),run:async (s,_input,turn) => {
+   return {output:false,...(stateReview||['healthy','progress_only','unwitnessed_final'].includes(fault)?{}:{nativeFinalResult:temporaryResult}),run:async (s,_input,turn) => {
     if(fault==='healthy'){
      assert.equal((await s.tool('ponderosa_update_request',{text:temporaryResult})).success,true);
      return;
@@ -1422,3 +1459,146 @@ for (const fault of ['healthy', 'none', 'before_packet', 'after_packet_restart',
   }});
  });
 }
+
+test('persistent Branch native final settles five residents twice across startup', {timeout:90000}, async t=>{
+ let store,native,held,hold=true;
+ const recover=BranchStore.prototype.recoverExactResult;
+ t.mock.method(BranchStore.prototype,'recoverExactResult',function(...args){
+  if(hold){held={branchStore:this,args};return;}
+  return recover.apply(this,args);
+ });
+ const {requireExactRunStartsDrained}=await import('../../packages/agents/dist/provider-start-journal.js');
+ await withFixture(t,async f=>{
+  const post=async(url,body)=>f.ok(await f.api('POST',url,body));
+  const branchOwner=await branch(f,'Resident board');
+  const conversation=await chat(f,branchOwner);
+  const residents=[];
+  for(let i=0;i<5;i++){
+   const agent=await post(`/api/branches/engine/projects/${conversation.projectId}/agents`,{
+    conversationId:conversation.id,title:`Resident ${i}`,engine:'codex',idempotencyKey:randomUUID(),
+   });
+   residents.push(agent);
+  }
+  const steps=residents.map((_,i)=>({id:`r${i}`,kind:'agent',target:{kind:'persistent_agent',ref:`r${i}`},
+   instructions:`Update board slot ${i} using only native final text.`,stateWrites:['board']}));
+  await post('/api/branches/deploy',{branchId:branchOwner.id,chatId:'',expectedVersionId:'',idempotencyKey:randomUUID(),
+   definition:{schema:'ponderosa.branch.v1',name:branchOwner.name,trigger:{kind:'manual'},entry:steps[0].id,controls:[],steps,
+    edges:steps.slice(1).map((step,i)=>({id:`next${i}`,from:steps[i].id,to:step.id,on:'success'})),
+    state:{board:{initial:[],reducer:'append'}},policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}},
+   bindings:{agents:Object.fromEntries(residents.map((agent,i)=>[steps[i].id,agent.id])),directories:{}}});
+  const turns=async()=>(await native.requests()).filter(row=>row.method==='turn/start');
+  const threads=[];
+  for(let repeat=0;repeat<2;repeat++){
+   const execution=await post(`/api/branches/${branchOwner.id}/executions`,{input:'Update board',occurrenceKey:randomUUID()});
+   const read=async()=>f.ok(await f.api('GET',`/api/branch-executions/${execution.id}`));
+   const board=[];
+   for(let i=0;i<residents.length;i++){
+    const index=repeat*residents.length+i;
+    const turn=await until(async()=>(await turns())[index],`resident turn ${index+1}`,4000);
+    const thread=turn.params.threadId;
+    if(repeat===0)threads.push(thread);
+    else assert.equal(thread,threads[i],'resident resumes its own native session on repeat');
+    for(const prior of board)assert.ok(JSON.stringify(turn).includes(prior),'later resident sees the sealed board');
+    const marker=`board-marker-${repeat}-${i}`;
+    board.push(marker);
+    const output=JSON.stringify({board:[marker]});
+    await native.sendAnswer(output,thread);
+    if(index===0){
+     const detail=await until(async()=>{const value=await read();return value.execution.effectiveStatus==='needs_attention'&&value;},'held exact resident output');
+     const db=store.sqlite;
+     const candidate=()=>new BranchStore(db,new CoordinationV3Store(db)).savedResultCandidate(execution.id,detail.steps[0].id);
+     const saved=candidate();
+     assert.equal(saved?.finalResult,true);
+     assert.equal(saved.text,output);
+     const run=db.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(saved.sourceRunId);
+     assert.equal(run.status,'completed');
+     const claim=db.prepare("SELECT json_extract(receipt_json,'$.generation') generation FROM host_lifecycle_commits WHERE kind='provider-start-admission' AND json_extract(receipt_json,'$.runId')=?").get(run.id);
+     assert.deepEqual(claim,{generation:null});
+     assert.equal(db.prepare('SELECT count(*) n FROM branch_resources WHERE execution_id=?').get(execution.id).n,0);
+     const scope={runId:run.id,runFence:run.fencing_token,workerId:run.lease_owner,agentId:residents[0].id,
+      projectId:conversation.projectId,conversationId:conversation.id};
+     assert.throws(()=>requireExactRunStartsDrained(db,scope,true),/Provider start generation differs/);
+     let startError;
+     try{requireExactRunStartsDrained(db,{...scope,persistentRequestId:saved.requestId},true);}catch(error){startError=error.message;}
+     t.diagnostic(`Resident has native result and null start generation; scoped start proof: ${startError??'accepted'}`);
+     assert.ok(held);
+     if(!startError){
+      const {holdProviderStart}=await import('../../packages/agents/dist/provider-start-journal.js');
+      const {payloadHash,stableJson}=await import('../../packages/agents/dist/coordination-v3-canonical-json.js');
+      const state=()=>db.prepare('SELECT state FROM coordination_requests WHERE id=?').get(saved.requestId).state;
+      const updateEvent=(field,value)=>db.prepare("UPDATE events SET payload_json=json_set(payload_json,?,?) WHERE agent_id=? AND seq=?")
+       .run('$.'+field,value,scope.agentId,saved.outputSeq);
+      const mutatePin=(table,column,id,edit)=>{
+       const pin=JSON.parse(db.prepare(`SELECT ${column} bytes FROM ${table} WHERE id=?`).get(id).bytes);
+       edit(pin);
+       db.prepare(`UPDATE ${table} SET ${column}=?,content_hash=? WHERE id=?`).run(stableJson(pin),payloadHash(pin),id);
+      };
+      const attempt=detail.attempts[0],rollback=Symbol('restore exact fixture');
+      const check=(label,mutation,expected)=>assert.throws(()=>db.transaction(()=>{
+       mutation();
+       recover.apply(held.branchStore,held.args);
+       assert.equal(state(),expected,label);
+       throw rollback;
+      })(),error=>error===rollback,label);
+      const receipt=db.prepare(`SELECT identity FROM host_lifecycle_commits
+       WHERE kind='provider-start-admission' AND json_extract(receipt_json,'$.runId')=?`).get(run.id);
+      check('valid evidence reaches the canonical Request update',()=>{},'completed');
+      const refusals=[
+       ['different pinned Agent',()=>mutatePin('branch_bindings','bindings_json',execution.bindingRevisionId,pin=>{pin.agents.r0=residents[1].id;})],
+       ['moved resident',()=>db.prepare('UPDATE agents SET conversation_id=NULL WHERE id=?').run(scope.agentId)],
+       ['archived Chat',()=>db.prepare('INSERT INTO chat_archives VALUES(?,?)').run(scope.conversationId,run.terminal_at)],
+       ['cancelled execution',()=>db.prepare('UPDATE branch_executions SET cancel_requested=1 WHERE id=?').run(execution.id)],
+       ['cancelling path',()=>db.prepare("UPDATE branch_paths SET state='canceling' WHERE step_execution_id=?").run(attempt.stepExecutionId)],
+       ['newer attempt',()=>db.prepare(`INSERT INTO branch_attempts(id,step_execution_id,number,state,input_hash,created_at,updated_at)
+        SELECT ?,step_execution_id,number+1,'prepared',input_hash,created_at,updated_at FROM branch_attempts WHERE id=?`).run(randomUUID(),attempt.id)],
+       ['required user Communication',()=>mutatePin('branch_versions','definition_json',execution.versionId,pin=>{pin.steps[0].requireUserCommunication=true;})],
+       ['lost native receipt',()=>db.prepare("DELETE FROM events WHERE agent_id=? AND seq=?").run(scope.agentId,saved.outputSeq)],
+       ['wrong native output hash',()=>updateEvent('outputHash','foreign')],
+       ['wrong native turn',()=>updateEvent('providerTurnId','foreign')],
+       ['wrong native fence',()=>updateEvent('fencingToken',scope.runFence+1)],
+       ['invalid board update',()=>{
+        const invalid=JSON.stringify({board:100});
+        updateEvent('text',invalid);
+        updateEvent('outputHash',createHash('sha256').update(invalid).digest('hex'));
+       }],
+       ['unsettled provider start',()=>{
+        // Inject missing custody evidence in this rolled-back local fixture only.
+        db.exec('DROP TRIGGER host_lifecycle_commit_immutable_delete');
+        db.prepare("DELETE FROM host_lifecycle_commits WHERE kind='provider-start-settlement' AND identity=?").run(receipt.identity);
+       }],
+       ['unknown provider start',()=>holdProviderStart(db,receipt.identity)],
+      ];
+      for(const [label,mutation] of refusals)check(label,mutation,'open');
+      t.diagnostic(`Refused ${refusals.length} conflicting saved-result cases; restored the original open Request`);
+      assert.equal(state(),'open');
+     }
+     // Restart with the original exact result and no synthetic success writes.
+     hold=false;
+     await f.reopen();
+     const original=await until(()=>store.sqlite.prepare("SELECT state FROM coordination_requests WHERE id=? AND state='completed'").get(saved.requestId),'resident Request settles on startup',4000);
+     assert.equal(original.state,'completed');
+     assert.equal(startError,undefined);
+    }
+   }
+   const detail=await until(async()=>{const value=await read();return value.execution.state==='completed'&&value;},'five sealed results',5000);
+   assert.equal(detail.sealedResults.length,5);
+   assert.deepEqual(detail.sealedResults.map(seal=>seal.result.stateUpdate.revision),[1,2,3,4,5]);
+   assert.deepEqual(detail.sealedResults.flatMap(seal=>seal.result.stateUpdate.updates.board),board);
+   const db=store.sqlite;
+   const requests=db.prepare(`SELECT r.id,r.recipient_agent_id,r.state,(SELECT count(*) FROM coordination_request_updates u
+    WHERE u.request_id=r.id AND u.actor_id='branch-result-recovery' AND u.resulting_state='completed') AS recovered
+    FROM branch_attempts a JOIN branch_step_executions s ON s.id=a.step_execution_id
+    JOIN coordination_requests r ON r.id=a.request_id WHERE s.execution_id=? ORDER BY s.rowid`).all(execution.id);
+   assert.deepEqual(requests.map(x=>x.recipient_agent_id),residents.map(x=>x.id));
+   assert.equal(requests.every(x=>x.state==='completed'&&x.recovered===1),true);
+   assert.equal(db.prepare("SELECT count(*) n FROM branch_checkpoints WHERE execution_id=? AND kind='exact_agent_result_recovered'").get(execution.id).n,5);
+   assert.equal((await turns()).length,(repeat+1)*5,'only the original provider work ran');
+  }
+  await f.reopen();
+  assert.equal((await turns()).length,10,'repeated startup never leases repair work');
+  for(const agent of residents)assert.equal(store.getAgent(agent.id).conversationId,conversation.id);
+ },{storeFactory:dataDir=>(store=new AgentStore(dataDir)),nativeAdapterForEngine:async root=>{
+  native??=await inertCodex(root,{advertiseModels:true,uniqueThreads:true});
+  return native.adapter;
+ }});
+});

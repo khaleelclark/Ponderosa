@@ -8,7 +8,7 @@ import type {
   WorkspaceConversationDirectoryItemDto,
   WorkspacePreferencesDto,
 } from "@ponderosa/core";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { requestCollectionPage } from "../api/real";
 import { uniqueBy, normalizeResetPages } from "../collections";
 import { useEffect, useState } from "react";
@@ -27,6 +27,8 @@ import type { Route } from "../routing";
 import { TokenUsageDetails } from "./TokenUsageButton";
 import { AgentsTab } from "./AgentsTab";
 import { mergeAgentStatuses } from "../agents";
+import { agentHealthRead } from "../hooks/queries";
+import { agentDirectoryHealth } from "../agentHealthEvidence";
 import {
   CollectionDirectoryControls,
   CollectionStateFeedback,
@@ -87,9 +89,17 @@ export function AllAgentsWorkspace({ projects, engines, filterProjectId, prefere
   ]);
   const agents = rows.map(row => row.agent);
   const conversations = conversationRows.map(row => row.conversation);
-  const healthByAgentId = new Map(
-    rows.map(row => [row.agent.id, row.health] as const),
-  );
+  const healthProjects = [...new Set(rows.map(row => row.project.id))];
+  // Observe existing project health reads without starting a request per project.
+  const client = useQueryClient();
+  const projectHealth = useQueries({
+    queries: healthProjects.map(id => ({ ...agentHealthRead(id, client), enabled: false })),
+  });
+  const projections = new Map(healthProjects.map((id, index) =>
+    [id, projectHealth[index]?.data]));
+  const evidence = rows.map(row => [row.agent.id, agentDirectoryHealth(row, projections.get(row.project.id))] as const);
+  const healthByAgentId = new Map(evidence.map(([id, entry]) => [id, entry.health]));
+  const healthConfirmedByAgentId = new Map(evidence.map(([id, entry]) => [id, entry.confirmedAt]));
   const statusByAgentId = mergeAgentStatuses(
     agents,
     [...healthByAgentId.values()],
@@ -173,6 +183,7 @@ export function AllAgentsWorkspace({ projects, engines, filterProjectId, prefere
       conversationFilterRequest={conversationDirectoryQuery.requestState}
       statusByAgentId={statusByAgentId}
       healthByAgentId={healthByAgentId}
+      healthConfirmedByAgentId={healthConfirmedByAgentId}
       projectByAgentId={projectByAgentId}
       ownerConversationByAgentId={ownerConversationByAgentId}
       displayOrder={rows.map(row => row.agent.id)}

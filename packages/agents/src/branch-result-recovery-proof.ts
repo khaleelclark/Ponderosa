@@ -51,10 +51,15 @@ function exactTurn(db:Database.Database,run:Run,conversationId:string,submitted:
     !(manifest.schemaVersion===3&&manifest.nativeAction);
 }
 
-export function hasExactBranchRecoveryProof(db:Database.Database,input:{
+type ExactBranchRecoveryInput = {
   sourceRunId:string; reportId:string; requestId:string; agentId:string; projectId:string; conversationId:string;
-}):{sourceFence:number}|undefined {
- const {sourceRunId,reportId,requestId,agentId,projectId,conversationId}=input;
+  persistentRequestId?:string;
+};
+
+export function inspectExactBranchRecoveryProof(db:Database.Database,input:ExactBranchRecoveryInput):
+  {sourceFence:number}|{reason:string} {
+ const {sourceRunId,reportId,requestId,agentId,projectId,conversationId,persistentRequestId}=input;
+ if(persistentRequestId!==undefined&&persistentRequestId!==requestId)return {reason:'The pinned resident does not own this Request.'};
  try{
   const originals=db.prepare(`SELECT run.*,member.*,run.id FROM scheduler_runs run
     JOIN scheduler_run_activations member ON member.run_id=run.id
@@ -72,7 +77,7 @@ export function hasExactBranchRecoveryProof(db:Database.Database,input:{
       }>;
   if(reportLineage.length>4096||!reportLineage.some(row=>row.id===reportId)||
     reportLineage.some(row=>row.agent_id!==agentId||row.project_id!==projectId||
-      row.scope_key!=='conversation:'+conversationId||row.sourceRunId!==sourceRunId||row.requestId!==requestId))return;
+      row.scope_key!=='conversation:'+conversationId||row.sourceRunId!==sourceRunId||row.requestId!==requestId))return {reason:'The saved result repair lineage does not match the original Request and Run.'};
   const reportIds=stableJson(reportLineage.map(row=>row.id));
   if(db.prepare(`SELECT 1 FROM scheduler_prompt_injections injection
     JOIN scheduler_runs run ON run.id=injection.run_id
@@ -84,13 +89,13 @@ export function hasExactBranchRecoveryProof(db:Database.Database,input:{
     WHERE packet.agent_id=? AND member.value IN (SELECT value FROM json_each(?))
       AND NOT EXISTS (SELECT 1 FROM scheduler_run_activations attached
         WHERE attached.run_id=packet.scheduler_run_id AND attached.activation_id=member.value)
-    LIMIT 1`).get(agentId,reportIds,agentId,reportIds))return;
+    LIMIT 1`).get(agentId,reportIds,agentId,reportIds))return {reason:'A result repair has a provider receipt without matching Run custody.'};
   const repairs=db.prepare(`SELECT run.*,member.*,run.id FROM scheduler_run_activations member
     JOIN scheduler_runs run ON run.id=member.run_id
     WHERE member.activation_id IN (SELECT value FROM json_each(?)) LIMIT 4097`)
    .all(reportIds) as Run[];
   if(originals.length!==1||!source||source.status!=='completed'||!source.consumed_at||
-    source.prompt_injection_state!=='injected'||repairs.length>4096)return;
+    source.prompt_injection_state!=='injected'||repairs.length>4096)return {reason:'The original completed Run or bounded result repair inventory could not be verified.'};
   // A failed Run retains its lease fence. Its cancellation and the sole turn
   // row share the exact terminal commit, and any actual start must match that fence.
   for(const run of [source,...repairs]){
@@ -101,13 +106,22 @@ export function hasExactBranchRecoveryProof(db:Database.Database,input:{
        run.fencing_token<=source.fencing_token))||
      db.prepare('SELECT 1 FROM scheduler_run_activations WHERE run_id=? AND activation_id<>?').get(run.id,run.activation_id)||
      db.prepare("SELECT 1 FROM provider_operation_outbox WHERE run_id=? AND state<>'completed'").get(run.id)||
-     !exactTurn(db,run,conversationId,original))return;
-   requireExactRunStartsDrained(db,{runId:run.id,runFence:run.fencing_token,workerId:run.lease_owner,
-     agentId,projectId,conversationId},original);
+     !exactTurn(db,run,conversationId,original))return {reason:'The original turn or a result repair has inconsistent or unsettled delivery evidence.'};
+   try {
+    requireExactRunStartsDrained(db,{runId:run.id,runFence:run.fencing_token,workerId:run.lease_owner,
+      agentId,projectId,conversationId,persistentRequestId},original);
+   } catch {
+    return {reason:original?'The original Run provider start or process custody is unproven.':
+      'A result repair provider start or process outcome is unresolved.'};
+   }
   }
   return {sourceFence:source.fencing_token};
  }catch{
-  // Missing, malformed or inconsistent receipts require operator review.
-  return undefined;
+  return {reason:'The original Run or result repair contains unreadable custody evidence.'};
  }
+}
+
+export function hasExactBranchRecoveryProof(db:Database.Database,input:ExactBranchRecoveryInput):{sourceFence:number}|undefined {
+ const proof=inspectExactBranchRecoveryProof(db,input);
+ return 'sourceFence' in proof?proof:undefined;
 }

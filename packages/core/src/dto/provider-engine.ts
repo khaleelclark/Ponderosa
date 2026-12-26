@@ -64,7 +64,18 @@ export interface RetainedNormalRuntimeContract {
   capabilityRestrictions?: import("../capability-policy.js").RuntimeCapabilityRestrictions;
 }
 
+/** Host-derived fingerprints for the exact system instructions of a provider input. */
+export interface ProviderInstructionRevision {
+  version: 1;
+  agentId: string;
+  projectId: string;
+  conversationId: string;
+  components: Record<"global" | "chat" | "role" | "host", string>;
+}
+
 export interface ProviderInputSourceManifestV3 {
+  /** Challenge IDs rendered for each moderator reminder in this exact packet. */
+  moderatorChallengeScope?: Record<string, string[]>;
   /** Speaker identity observed by the host when authorizing this packet. */
   assistantSpeakerAgentId?: string | null;
   /** Exact additional structured input submitted alongside this accepted packet. */
@@ -72,6 +83,7 @@ export interface ProviderInputSourceManifestV3 {
   /** Exact original/representation digests; bytes stay in managed storage, not logs. */
   inputFiles?: RuntimeInputFile[];
   normalRuntimeContract?: RetainedNormalRuntimeContract;
+  instructionRevision?: ProviderInstructionRevision;
   /** Frozen authorization and selection evidence for this exact accepted packet. */
   historyContext?: {
     boundary?: { canonicalOrdinal: number; communicationEventId?: string };
@@ -342,6 +354,7 @@ export interface EngineDto {
   /** Scheduler intake may start real provider work. This is admission state,
    * not a claim that a provider request has already succeeded. */
   intakeReady: boolean;
+  admissionBlocker?: import("./common.js").QueuedAdmissionBlockerDto;
   /** Last real provider observation. Authentication alone remains unverified. */
   reachability: "unverified" | "checking" | "reachable" | "degraded";
   /** Positive/negative provider evidence behind reachability and intake. */

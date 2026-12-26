@@ -6,6 +6,7 @@ import {branchInstallationHoldSql,branchInstallationTables} from './branch-insta
 import { branchScheduleTarget, branchScheduleActivationEligible, type BranchScheduleUpdateTarget } from "./coordination-v3-branch-schedule.js";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
+import { pendingPromptUnsubmittedSql, returnPendingSteering, refusedSteeringMemberSql, unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
 import { PRIORITY } from "./coordination-v3-activation.js";
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { interruptedProviderSwitchSourceIds, wakesInterruptedProviderWork } from "./coordination-v3-task-lineage.js";
@@ -17,6 +18,7 @@ import type { CoordinationV3RuntimeScopeAuthority } from "./coordination-v3-runt
 import type { CoordinationV3StoreSupport } from "./coordination-v3-store-support.js";
 import type {
   SteeringLease,
+  SteeringOpening,
   CoordinationV3StoreOptions,
   RunAuthorizationV3,
   SteeringRecoveryDecisionResult,
@@ -25,6 +27,11 @@ import {
   providerActivation,
   type ProviderActivationRow as ActivationRow,
 } from "./coordination-v3-provider-failure-projection.js";
+
+const acknowledgedOpening = (opening: string, run: string): string =>
+  `${opening}.run_id=${run}.id AND ${opening}.sequence=0 AND ${opening}.kind='turn'
+    AND ${opening}.state='acknowledged' AND ${opening}.submitted_at IS NOT NULL
+    AND ${opening}.acknowledged_at IS NOT NULL`;
 
 // Revalidate at claim time, not when the Decision answer was enqueued: its
 // owning Run can finish before another same-Chat task starts. Every coalesced
@@ -98,10 +105,12 @@ export class CoordinationV3SteeringAuthority {
     if(!activation)return {state:'not_delivered'};
     const boundRunId=JSON.parse(activation.payload_json).steering?.runId;
     if(typeof boundRunId!=='string')return {state:'outcome_unknown',activationId:activation.id};
-    const injections=this.sqlite.prepare(`SELECT injection.id,injection.run_id,injection.state FROM scheduler_prompt_injections injection,json_each(injection.activation_ids_json) member
-      WHERE injection.run_id=? AND member.value=? ORDER BY injection.sequence DESC`).all(boundRunId,activation.id) as {id:string;run_id:string;state:string}[];
+    const injections=this.sqlite.prepare(`SELECT injection.id,injection.run_id,injection.state,
+      ${refusedSteeringMemberSql('injection','member.value')} AS refusal_proven
+      FROM scheduler_prompt_injections injection,json_each(injection.activation_ids_json) member
+      WHERE injection.run_id=? AND member.value=? ORDER BY injection.sequence DESC`).all(boundRunId,activation.id) as {id:string;run_id:string;state:string;refusal_proven:number}[];
     const result=(state:'queued'|'acknowledged'|'not_delivered'|'outcome_unknown',injectionId?:string)=>({state,activationId:activation.id,...(injectionId?{injectionId}:{})});
-    const unknown=injections.find(injection=>injection.state==='outcome_unknown');
+    const unknown=injections.find(injection=>injection.state==='outcome_unknown' || injection.state==='cancelled' && !injection.refusal_proven);
     if(activation.state==='outcome_unknown'||unknown)return result('outcome_unknown',unknown?.id);
     const acknowledged=injections.find(injection=>injection.state==='acknowledged');
     if(acknowledged)return result('acknowledged',acknowledged.id);
@@ -154,6 +163,7 @@ export class CoordinationV3SteeringAuthority {
     workerId: string;
     now?: string;
     coalesceLimit?: number;
+    openings?: readonly SteeringOpening[];
   }): SteeringLease | undefined {
     const now = input.now ?? new Date().toISOString();
     const limit = Math.max(1, Math.min(input.coalesceLimit ?? 4, 16));
@@ -165,12 +175,21 @@ export class CoordinationV3SteeringAuthority {
         : branchTables==='partial'?'AND 0':'';
       const candidates = this.sqlite.prepare(`
         SELECT a.id AS activation_id,EXISTS(SELECT 1 FROM activation_sources source WHERE source.activation_id=a.id AND source.source_kind='branch_schedule_update') AS scheduled,a.agent_id, a.project_id, a.scope_key, r.id AS run_id,
-          r.fencing_token, r.provider_session_id
+          r.fencing_token, r.provider_session_id, opening.provider_turn_id
         FROM agent_activations a
         JOIN scheduler_runs r
           ON r.agent_id = a.agent_id AND r.scope_key = a.scope_key
-          AND r.status = 'running'
+          AND r.project_id=a.project_id AND r.status = 'running'
+        JOIN scheduler_prompt_injections opening ON ${acknowledgedOpening('opening', 'r')}
         WHERE a.state IN ('pending', 'retry_pending')
+          AND r.lease_owner=? AND r.lease_expires_at>? AND r.side_effects_fenced_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM agent_run_pauses p WHERE p.agent_id=r.agent_id
+            AND p.state IN ('paused','resume_requested'))
+          ${input.openings === undefined ? '' : `AND EXISTS (SELECT 1 FROM json_each(?) evidence
+            WHERE json_extract(evidence.value,'$.runId')=r.id
+              AND json_extract(evidence.value,'$.fencingToken')=r.fencing_token
+              AND json_extract(evidence.value,'$.providerSessionId')=r.provider_session_id
+              AND json_extract(evidence.value,'$.providerTurnId')=opening.provider_turn_id)`}
           AND NOT ${chatArchiveActivationSql('a')}
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${canonicalRefreshLeaseSql('a')}
@@ -179,6 +198,7 @@ export class CoordinationV3SteeringAuthority {
           AND a.dispatch_policy = 'steer_or_run'
           AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id=a.id AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','settings_transition_retry_pending'))
           AND NOT ${settingsTransitionActivationHoldSql('a')}
+          AND NOT ${unresolvedSteeringForActivationSql('a.id', true)}
           AND NOT ${this.settingsConfirmationRun('r.id')}
           AND NOT ${this.verifiedTransitionTask('a')}
           AND ${decisionSteeringAuthority('a', 'r.id')}
@@ -201,7 +221,7 @@ export class CoordinationV3SteeringAuthority {
           )
         ORDER BY a.priority DESC, a.created_at, a.id
         LIMIT 64
-      `).all(now) as Array<{
+      `).all(input.workerId, now, ...(input.openings === undefined ? [] : [JSON.stringify(input.openings)]), now) as Array<{
         activation_id:string;
         scheduled:number;
         agent_id: string;
@@ -210,6 +230,7 @@ export class CoordinationV3SteeringAuthority {
         run_id: string;
         fencing_token: number;
         provider_session_id: string | null;
+        provider_turn_id: string | null;
       }>;
       const sourceIdsByRun = new Map<string, Set<string>>();
       const historicalSources = (row: typeof candidates[number]) => {
@@ -238,6 +259,7 @@ export class CoordinationV3SteeringAuthority {
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "agent_activations")}
           AND NOT EXISTS (SELECT 1 FROM activation_sources held WHERE held.activation_id=agent_activations.id AND held.source_kind IN ('task_decision_repair_wait','task_reply_repair_wait','settings_transition_retry_pending'))
           AND NOT ${settingsTransitionActivationHoldSql('agent_activations')}
+          AND NOT ${unresolvedSteeringForActivationSql('agent_activations.id', true)}
           AND NOT ${this.settingsConfirmationRun('?')}
           AND NOT ${this.verifiedTransitionTask('agent_activations')}
           AND ${decisionSteeringAuthority('agent_activations', '?')}
@@ -344,10 +366,34 @@ export class CoordinationV3SteeringAuthority {
         ...(candidate.provider_session_id
           ? { providerSessionId: candidate.provider_session_id }
           : {}),
+        openingTurnId: candidate.provider_turn_id ?? undefined,
         activationIds: activations.map((activation) => activation.id),
         activations: activations.map((activation) => providerActivation(this.sqlite, activation)),
       };
     })();
+  }
+
+  ownsSteeringOpening(lease: SteeringLease, workerId: string, now: string): boolean {
+    return Boolean(this.sqlite.prepare(`
+      SELECT 1 FROM scheduler_runs r
+      JOIN scheduler_prompt_injections opening ON ${acknowledgedOpening('opening', 'r')}
+      JOIN scheduler_prompt_injections claim ON claim.run_id=r.id AND claim.kind='steer'
+      WHERE r.id=? AND r.fencing_token=? AND r.lease_owner=? AND r.lease_expires_at>?
+        AND r.agent_id=? AND r.project_id=? AND r.scope_key=? AND r.status='running'
+        AND r.side_effects_fenced_at IS NULL AND r.provider_session_id=?
+        AND opening.provider_turn_id=? AND claim.id=? AND claim.state IN ('pending','submitted')
+        AND claim.activation_ids_json=? AND json_array_length(claim.activation_ids_json)>0
+        AND NOT EXISTS (SELECT 1 FROM json_each(claim.activation_ids_json) member
+          LEFT JOIN agent_activations a ON a.id=member.value AND a.state='attached'
+            AND a.agent_id=r.agent_id AND a.project_id=r.project_id AND a.scope_key=r.scope_key
+          LEFT JOIN scheduler_run_activations attached ON attached.run_id=r.id AND attached.activation_id=a.id
+            AND attached.consumed_at IS NULL
+          WHERE attached.activation_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM agent_run_pauses p WHERE p.agent_id=r.agent_id
+          AND p.state IN ('paused','resume_requested'))
+    `).get(lease.runId, lease.fencingToken, workerId, now, lease.agentId, lease.projectId,
+      lease.scopeKey, lease.providerSessionId ?? null, lease.openingTurnId ?? null, lease.injectionId, stableJson(lease.activationIds))) &&
+      this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(lease.projectId, lease.agentId, lease.scopeKey);
   }
 
   failSteeringForActivationCompilation(input: {
@@ -418,26 +464,40 @@ export class CoordinationV3SteeringAuthority {
     preserveSteering?: boolean;
     activeTurnRefusedSteering?: boolean;
     providerTurnEnded?: boolean;
+    deliveryEvidence?: "not_written" | "rejected";
     waitReason?: "provider_not_ready" | "provider_unsupported" | "preparation_retry";
     now?: string;
   }): void {
     const now = input.now ?? new Date().toISOString();
     this.sqlite.transaction(() => {
-      this.support.getFencedRun(input.runId, input.fencingToken);
+      const run = this.support.getFencedRun(input.runId, input.fencingToken);
       const injection = this.sqlite.prepare(`
-        SELECT activation_ids_json,
-          state='pending' AND submitted_at IS NULL AND acknowledged_at IS NULL AND provider_turn_id IS NULL AS unsubmitted
-        FROM scheduler_prompt_injections
-        WHERE id = ? AND run_id = ?
-          AND state IN ('pending', 'submitted')
+        SELECT activation_ids_json, ${pendingPromptUnsubmittedSql('attempt')} AS unsubmitted,
+          state='submitted' AND submitted_at IS NOT NULL AND acknowledged_at IS NULL AND provider_turn_id IS NULL AS submitted
+        FROM scheduler_prompt_injections attempt
+        WHERE id=? AND run_id=? AND kind='steer' AND state IN ('pending','submitted')
       `).get(input.injectionId, input.runId) as {
-        activation_ids_json: string;
-        unsubmitted: number;
+        activation_ids_json: string; unsubmitted: number; submitted: number;
       } | undefined;
       if (!injection) throw new Error("pending steering injection not found");
-      const activationIds = JSON.parse(
-        injection.activation_ids_json,
-      ) as string[];
+      if (!injection.unsubmitted && !(injection.submitted && input.deliveryEvidence === 'rejected')) {
+        this.markSteeringOutcomeUnknown({ ...input, now, error: "Steering transport did not prove non-delivery" });
+        return;
+      }
+      if (run.status !== 'running' || run.side_effects_fenced_at || String(run.lease_expires_at) <= now ||
+          !this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(String(run.project_id), String(run.agent_id), String(run.scope_key)))
+        throw new Error("Steering return lost the current scoped Run");
+      const activationIds = JSON.parse(injection.activation_ids_json) as string[];
+      const member = this.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations attached
+        JOIN agent_activations activation ON activation.id=attached.activation_id
+        WHERE attached.run_id=? AND activation.id=? AND attached.consumed_at IS NULL AND activation.state='attached'
+          AND activation.agent_id=? AND activation.project_id=? AND activation.scope_key=?`);
+      if (!activationIds.length || new Set(activationIds).size !== activationIds.length ||
+          activationIds.some(id => !member.get(input.runId,id,run.agent_id,run.project_id,run.scope_key)))
+        throw new Error("Steering return lost exact membership");
+      const recordProof = this.sqlite.prepare("INSERT INTO activation_sources(activation_id,source_kind,source_id) VALUES(?,?,?)");
+      for (const id of activationIds)
+        recordProof.run(id, injection.unsubmitted ? 'steering_not_written' : 'steering_definitively_refused', input.injectionId);
       if (activationIds.length) {
         const placeholders = activationIds.map(() => "?").join(", ");
         const update = this.sqlite.prepare(`
@@ -471,8 +531,7 @@ export class CoordinationV3SteeringAuthority {
               DELETE FROM scheduler_run_activations WHERE run_id = ? AND activation_id = ? AND consumed_at IS NULL
                 AND NOT EXISTS (SELECT 1 FROM scheduler_prompt_injections prior,
                   json_each(prior.activation_ids_json) member WHERE member.value = scheduler_run_activations.activation_id
-                  AND prior.id <> ? AND (prior.state <> 'cancelled' OR prior.submitted_at IS NOT NULL
-                    OR prior.acknowledged_at IS NOT NULL OR prior.provider_turn_id IS NOT NULL))
+                  AND prior.id <> ? AND NOT ${refusedSteeringMemberSql('prior', 'member.value')})
             `).run(input.runId, activation.id, input.injectionId);
             if (detached.changes) this.sqlite.prepare(`
               UPDATE agent_activations SET state='pending' WHERE id=? AND state='retry_pending'
@@ -487,7 +546,7 @@ export class CoordinationV3SteeringAuthority {
                 json_each(prior.activation_ids_json) member
                 WHERE prior.run_id = scheduler_run_activations.run_id
                   AND prior.id <> ? AND member.value = scheduler_run_activations.activation_id
-                  AND prior.state IN ('pending', 'submitted', 'acknowledged', 'outcome_unknown'))
+                  AND NOT ${refusedSteeringMemberSql('prior', 'member.value')})
           `).run(input.runId, activation.id, input.injectionId);
         }
       }
@@ -508,6 +567,18 @@ export class CoordinationV3SteeringAuthority {
     })();
   }
 
+  settleAtRunCompletion(runId: string, fencingToken: number, now: string): void {
+    returnPendingSteering(this.sqlite, runId, now);
+    const unsettled = this.sqlite.prepare(`
+      SELECT id FROM scheduler_prompt_injections
+      WHERE run_id=? AND kind='steer' AND state IN ('pending','submitted')
+    `).pluck().all(runId) as string[];
+    for (const injectionId of unsettled) {
+      this.markSteeringOutcomeUnknown({ injectionId, runId, fencingToken, now,
+        error: "Provider turn ended before steering delivery was confirmed" });
+    }
+  }
+
   markSteeringOutcomeUnknown(input: {
     injectionId: string;
     runId: string;
@@ -520,12 +591,16 @@ export class CoordinationV3SteeringAuthority {
       this.support.getFencedRun(input.runId, input.fencingToken);
       const injection = this.sqlite.prepare(`
         SELECT activation_ids_json FROM scheduler_prompt_injections
-        WHERE id = ? AND run_id = ?
+        WHERE id = ? AND run_id = ? AND kind='steer'
           AND state IN ('pending', 'submitted')
       `).get(input.injectionId, input.runId) as {
         activation_ids_json: string;
       } | undefined;
-      if (!injection) throw new Error("unsettled steering injection not found");
+      if (!injection) {
+        if (this.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections
+          WHERE id=? AND run_id=? AND kind='steer' AND state='outcome_unknown'`).get(input.injectionId, input.runId)) return;
+        throw new Error("unsettled steering injection not found");
+      }
       const activationIds = JSON.parse(
         injection.activation_ids_json,
       ) as string[];

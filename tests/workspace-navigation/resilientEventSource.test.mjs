@@ -75,3 +75,34 @@ test('warning grace counts a continuous foreground interval and disposes all cal
   life.hide(); life.show(); timer.clear(); t.mock.timers.tick(8_000); assert.equal(warnings, 1);
   timer.start(); timer.dispose(); life.hide(); life.show(); t.mock.timers.tick(8_000); assert.equal(warnings, 1);
 });
+
+test('foreground notifications coalesce, reconnect honors cooldown, and teardown aborts the rate probe', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const life = lifecycle(t), sources = [], probes = [];
+  let cooldownUntil = 0;
+  const subscription = createResilientEventSource({
+    createSource: () => { const source = new Source(); sources.push(source); return source; },
+    configure() {},
+    probeRateLimit(signal) {
+      probes.push(signal);
+      cooldownUntil = Date.now() + 4_000;
+      return Promise.resolve();
+    },
+    reconnectCooldownMs: () => Math.max(0, cooldownUntil - Date.now()),
+  });
+  t.after(() => subscription.close());
+  life.show(); life.online(true);
+  assert.equal(sources[0].closed, false, 'duplicate visible notification keeps the healthy source');
+  life.hide(); t.mock.timers.tick(90_000);
+  life.show(); life.show(); life.online(true); await microtasks();
+  assert.equal(probes.length, 1);
+  t.mock.timers.tick(3_999);
+  assert.equal(sources.length, 1, 'respect Retry-After before reconnect');
+  t.mock.timers.tick(1);
+  assert.equal(sources.length, 2);
+  sources[1].onerror(new Event('error'));
+  subscription.close();
+  assert.equal(probes[1].aborted, true);
+  await microtasks(); t.mock.timers.tick(90_000);
+  assert.equal(sources.length, 2);
+});

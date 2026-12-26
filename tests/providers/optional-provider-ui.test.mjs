@@ -134,8 +134,9 @@ test('native multi-select renders each choice explanation in the shared human fo
     return {default:'Icon'};
   }});
   const tree=exports.RuntimeElicitationActions({decision:{id:'decision',options:[]},pending:false,onRespond:async()=>{}});
-  const rendered=[];
+  const rendered=[],buttons=[];
   const visit=node=>{
+    if(node?.type==='Button')buttons.push(node);
     if(typeof node==='string')rendered.push(node);
     else if(Array.isArray(node))node.forEach(visit);
     else if(node&&typeof node==='object')visit(node.props?.children);
@@ -144,4 +145,19 @@ test('native multi-select renders each choice explanation in the shared human fo
   assert.ok(rendered.includes('Explain the context before the findings'));
   assert.ok(rendered.includes('Summarize the resulting decision'));
   assert.ok(rendered.includes('Send Answers'));
+  assert.equal(rendered.includes('Always allow browsing in this Chat'),false);
+  action.nativeApproval=undefined;
+  action.requestedSchema={type:'object',properties:{}};
+  const renderConfirmation=options=>{
+    rendered.length=buttons.length=0;
+    let choice;
+    visit(exports.RuntimeElicitationActions({decision:{id:'navigation',options},pending:false,
+      onRespond:async response=>{choice=response.optionId}}));
+    const remember=buttons.find(button=>button.props.children==='Always allow browsing in this Chat');
+    remember?.props.onClick();
+    return choice;
+  };
+  const once=[{id:'allow_run'}];
+  assert.equal(renderConfirmation(once),undefined);
+  assert.equal(renderConfirmation([...once,{id:'allow_chat_browsing'}]),'allow_chat_browsing');
 });

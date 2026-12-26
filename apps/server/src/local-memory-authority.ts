@@ -97,6 +97,7 @@ export class AuthorityStorage implements MemoryStorage{
  assertSourceSettled(){const boundary=mutationBoundaries.get(this.raw);if(!boundary)throw Error('Checkpoint memory source boundary unavailable');boundary.assertSettled();}
  private mutationBoundary(){const boundary=mutationBoundaries.get(this.raw);if(!boundary)throw Error('Memory reconciliation unavailable');return boundary;}
  setCollectionProof(proof:CollectionProof){collectionProofs.set(this.raw,proof);}
+ hasActiveMutation(){return this.mutationBoundary().hasActiveMutation();}
  listMutationHolds(){return this.mutationBoundary().list();}
  hasUnidentifiedMutationHold(){return this.mutationBoundary().hasUnidentifiedHold();}
  scopeHasUnsettledMutation(scope:string){return this.mutationBoundary().hasScopeHold(scope);}

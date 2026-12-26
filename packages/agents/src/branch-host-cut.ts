@@ -31,18 +31,29 @@ export function captureBranchHostCut(db:Database.Database,id:string,selected:Sel
  if(!pin||payloadHash(JSON.parse(pin.bindings_json))!==pin.content_hash)throw Error('Host cut owner pins unavailable');
  // A dependency edge cannot grant access to another participant's private Requests.
  const participants=new Set<string>(),scopes=new Set<string>();
- for(const root of roots)for(const ref of [root.requestId,root.recoveryOfRequestId])if(ref){
+ const chats=new Map<string,Row|undefined>(),retiredScopes=new Map<string,boolean>();
+ const references=new Set(roots.flatMap(root=>[root.requestId,root.recoveryOfRequestId]));
+ for(const ref of references)if(ref){
   const row=db.prepare('SELECT requester_agent_id,recipient_agent_id,project_id,conversation_id,state FROM coordination_requests WHERE id=?').get(ref) as Row|undefined;
-  if(row){const chat=db.prepare('SELECT project_id,branch_id FROM conversations WHERE id=?').get(row.conversation_id) as Row|undefined;
+  if(row){
+   if(!chats.has(row.conversation_id))chats.set(row.conversation_id,db.prepare('SELECT project_id,branch_id FROM conversations WHERE id=?').get(row.conversation_id) as Row|undefined);
+   const chat=chats.get(row.conversation_id);
+   let retired=false;
    // Completed cleanup removes the Chat; exact owner context and its deletion receipt retain audit scope.
-   const retiredContext=!chat&&['completed','failed','blocked','cancelled','expired','recipient_unavailable','superseded','outcome_unknown'].includes(row.state)&&db.prepare(`SELECT context.*,resource.state AS resource_state,resource.generation AS current_generation FROM branch_ephemeral_contexts context
+   if(!chat&&['completed','failed','blocked','cancelled','expired','recipient_unavailable','superseded','outcome_unknown'].includes(row.state)){
+    const key=stableJson([row.project_id,row.conversation_id,row.recipient_agent_id]);
+    if(!retiredScopes.has(key)){
+     const retiredContext=db.prepare(`SELECT context.*,resource.state AS resource_state,resource.generation AS current_generation FROM branch_ephemeral_contexts context
     JOIN branch_resources resource ON resource.step_execution_id=context.step_execution_id
     JOIN branch_executions execution ON execution.id=resource.execution_id
     JOIN conversation_deletion_receipts receipt ON receipt.conversation_id=context.chat_id
     WHERE execution.id=? AND execution.branch_id=?
     AND context.chat_id=? AND receipt.project_id=? AND receipt.canonical_deletion_completed=1
     AND EXISTS(SELECT 1 FROM json_each(context.agent_ids_json) member WHERE member.value=?)`).get(id,pin.branch_id,row.conversation_id,row.project_id,row.recipient_agent_id) as Row|undefined;
-   const retired=retiredContext&&(retiredContext.generation===retiredContext.current_generation?retiredContext.resource_state==='retired':retiredContext.generation<retiredContext.current_generation&&retainedGenerationScope(db,id,retiredContext));
+     retiredScopes.set(key,Boolean(retiredContext&&(retiredContext.generation===retiredContext.current_generation?retiredContext.resource_state==='retired':retiredContext.generation<retiredContext.current_generation&&retainedGenerationScope(db,id,retiredContext))));
+    }
+    retired=retiredScopes.get(key)===true;
+   }
    if(!retired&&(!chat||chat.project_id!==row.project_id||chat.branch_id!==pin.branch_id&&row.conversation_id!==pin.chat_id))throw Error('Host root lacks its owned Chat scope');
    scopes.add(stableJson([row.project_id,row.conversation_id]));for(const agent of [row.requester_agent_id,row.recipient_agent_id])if(agent)participants.add(agent);
   }

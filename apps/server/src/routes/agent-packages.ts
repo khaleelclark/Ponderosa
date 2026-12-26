@@ -62,14 +62,14 @@ import type {
   ModelOption,
 } from "@ponderosa/core";
 import {
-  beginSourceCapture,commitSourceCapture,releaseSourceCapture,
+  beginSourceCapture,beginProjectSourceCapture,assertSourceCapture,commitSourceCapture,releaseSourceCapture,SourceCaptureChangedError,
   publishManagedArtifactContentsAsync,
   readManagedArtifactContentsAsync,
   readManagedArtifactContent,
   removeManagedArtifactContent,
   makeWorkingFileTransportPart,
   stableJson,
-  importedAgentHistoryPath,
+  importedAgentHistoryPath,managedArtifactContentPath,
   type AgentStore,
   type CoordinationV3Store,
 } from "@ponderosa/agents";
@@ -130,6 +130,7 @@ export interface BranchPackageEngine {
   prepareWorkingDataChild(input:PrepareBranchWorkingDataChildInput,onReceipt:(receipt:BranchWorkingDataPreparation)=>void):Promise<NonNullable<BranchWorkingDataPreparation['reservation']>>;
   applyWorkingData(input:ApplyBranchWorkingDataInput,onReceipt:(receipt:BranchWorkingDataApplication)=>void,signal?:AbortSignal):Promise<BranchWorkingDataApplication>;
   inspectCheckpoint(source:CheckpointPackageSource):Promise<CheckpointPackageStatus>;
+  reconcileExpertFinal(source:CheckpointPackageSource,expected:"capturing"|"retained",replace:()=>void):void;
   captureCheckpoint(source:CheckpointPackageSource,seal?:(receipt:CheckpointPackageReceipt)=>void,options?:{wholeWorkingFolder?:boolean;expertFinal?:()=>void;omitMemory?:boolean}):Promise<CheckpointPackageReceipt>;
   captureExpertSnapshot(source:CheckpointPackageSource,sourceProjectId:string,seal:(receipt:CheckpointPackageReceipt)=>void,attemptId:string,beforeCapture:()=>void):Promise<CheckpointPackageReceipt>;
   expertSourceHoldWitness():string|undefined;
@@ -180,6 +181,7 @@ interface AgentPackageRoutesContext {
   assertLifecycleEffectsSettled:()=>void;
   custodyOwner:()=>import('@ponderosa/agents').BranchCustodyLifecycle;
   dataDir: string;
+  isClosed?(): boolean;
   workspace?:Pick<import("@ponderosa/agents").WorkspaceStore,"exportChatTitleHistory">;
   workingCopies?: AgentWorkingCopyService;
   portableBrowserSettings?:(agent:AgentDto)=>{savedBrowserAllowed:boolean;browserMode:'disposable'|'trusted';sourceProfileName?:string};
@@ -212,10 +214,31 @@ interface AgentPackageRoutesContext {
   >["createOperationalNotification"];
 }
 
+/** Descriptor/path signatures bind the retained bytes to the final publication cut. */
+function expertSourceBytes() {
+  const observations = new Map<string, string>();
+  const signature = (stat?: import('node:fs').BigIntStats) => stat
+    ? [stat.dev, stat.ino, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
+    : 'missing';
+  const current = (pathname: string) => signature(syncFs.lstatSync(pathname, { bigint: true, throwIfNoEntry: false }));
+  const record = (pathname: string, sample: string) => {
+    const before = observations.get(pathname);
+    if (before !== undefined && before !== sample) throw new SourceCaptureChangedError();
+    observations.set(pathname, sample);
+  };
+  return {
+    observe: (pathname: string, stat: import('node:fs').BigIntStats) => record(pathname, signature(stat)),
+    read: (pathname: string) => record(pathname, current(pathname)),
+    verify: () => {
+      for (const [pathname, before] of observations) if (current(pathname) !== before) throw new SourceCaptureChangedError();
+    },
+  };
+}
+
 export function registerAgentPackageRoutes(
   app: FastifyInstance,
   context: AgentPackageRoutesContext,
-): {packageEngine:BranchPackageEngine} {
+): {packageEngine:BranchPackageEngine; drainBackgroundImports(): Promise<void>} {
   const groupAudit=groupJournalAudit(context.store.sqlite,context.coordination);
   app.get<{Querystring:import('@ponderosa/core').GroupJournalAuditSelection}>('/api/lifecycle/destination-groups/journal',(request,reply)=>{
     try{exactObjectFields(validatedObject(request.query,'Group journal audit'),['kind','branchId','executionId','journalKey','journalSha256','custodySha256','commandKey','admissionId','reservationHash'],'Group journal audit');return groupAudit.read(request.query);}
@@ -749,10 +772,24 @@ export function registerAgentPackageRoutes(
         stagedImportBytes+=stat.size;stagedReservations.set(`orphan:${name}`,stat.size);
       }
     });
+  const backgroundImports = new Set<Promise<unknown>>();
+  let backgroundImportsClosing = false;
+  const importsClosing = () => backgroundImportsClosing || context.isClosed?.();
+  const importShutdownMessage = 'Agent import admission is closed for server shutdown';
+  const assertImportAdmissionOpen = () => {
+    if (importsClosing()) throw Object.assign(new Error(importShutdownMessage), { statusCode: 503 });
+  };
+  const trackImport = <T>(work: () => Promise<T>): Promise<T> => {
+    const pending = Promise.resolve().then(work);
+    backgroundImports.add(pending);
+    return pending.finally(() => { backgroundImports.delete(pending); });
+  };
+
   const stagedImportParser = (jsonEnvelope = false): FastifyContentTypeParser => (request, payload, done) => {
       void (async () => {
         const allowedRoutes = jsonEnvelope ? ['/api/projects/:id/import-agents'] : ['/api/projects/:id/agent-import-operations','/api/projects/:id/import-agent-package','/api/projects/:id/agent-role-preview','/api/projects/:id/agent-access-preview'];
         if(request.method!=='POST'||!allowedRoutes.includes(request.routeOptions.url??''))throw Object.assign(new Error('Agent package media is only accepted by upload routes'),{statusCode:415});
+        assertImportAdmissionOpen();
         // Only the asynchronous import endpoint accepts this optional exact
         // request fingerprint. Older clients may omit it.
         const rawFingerprint=request.routeOptions.url==='/api/projects/:id/agent-import-operations'
@@ -761,6 +798,7 @@ export function registerAgentPackageRoutes(
         if(rawFingerprint!==undefined&&!expectedFingerprint)
           throw Object.assign(new Error('Agent import request fingerprint is invalid'),{statusCode:400});
         await operationHydration;
+        assertImportAdmissionOpen();
         await fs.mkdir(importOperationDirectory, { recursive: true });
         const pathname = path.join(importOperationDirectory, `.incoming-${randomUUID()}`);
         const reservationId = `upload:${randomUUID()}`;
@@ -802,6 +840,7 @@ export function registerAgentPackageRoutes(
                 const value=validatedObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(headerParts))),'Agent upload metadata');
                 exactObjectFields(value,['conversationId','engineMapping','acknowledgeElevatedManagementPermissions','chatInstructionsResolution','outputRoleReviewId','accessSettingsResolution','workingCopyMode','workingFilesDestination','workingRootDestinations','workingFilesActivation','reviewedUserDataActivation','reviewedMetadataActivation','omitMemory'],'Agent upload metadata');
                 if (value.omitMemory !== undefined && typeof value.omitMemory !== 'boolean') throw Object.assign(new Error('Memory omission must be an explicit boolean'), { statusCode: 400 });
+                assertImportAdmissionOpen();
                 const projectId=(request.params as {id:string}).id,destination=typeof value.conversationId==='string'?store.getConversation(value.conversationId):undefined;
                 if(!destination||destination.projectId!==projectId||!resourceInProduct(store,'conversation',destination.id,requestProduct(request)))throw Object.assign(new Error('The destination Chat is unavailable in this product'),{statusCode:404});
                 metadata=value as unknown as StagedImportUpload['metadata'];
@@ -866,6 +905,7 @@ export function registerAgentPackageRoutes(
     expertFinal?:()=>void,
     omitMemory=false,
     operatorExport=false,
+    captureBytes?: ReturnType<typeof expertSourceBytes>,
   ): Promise<AgentPortablePackageDto> => {
     if(!Array.isArray(selectedWorkingFiles)||selectedWorkingFiles.some(item=>typeof item!=='string'))throw new AssetError(400,'Select working files as an array of relative paths');
     if(selectedWorkingFiles.length&&requestedMode==='template')throw new AssetError(400,'Selected working files require a full export');
@@ -959,7 +999,7 @@ export function registerAgentPackageRoutes(
     }
     if(!organizationWorkingFolders&&wholeWorkingFolder){
       const sourceRoot=path.resolve(root.workingCopy.rootPath);
-      folderInventories.set(sourceRoot,await inventoryWorkingFolder(sourceRoot,await reviewedSelectionForRoot(sourceRoot),gitCapture,new Map([[sourceRoot,root.id]]),hardlinkCapture,[],operatorExport));
+      folderInventories.set(sourceRoot,await inventoryWorkingFolder(sourceRoot,await reviewedSelectionForRoot(sourceRoot),gitCapture,new Map([[sourceRoot,root.id]]),hardlinkCapture,[],operatorExport,captureBytes?.observe));
     }
     if(hardlinkCapture)await verifyWorkingHardlinkCapture(hardlinkCapture);
     const included = new Set(nodes.map((agent) => agent.id));
@@ -992,6 +1032,7 @@ export function registerAgentPackageRoutes(
     let retainedImportedBytes = 0;
     for (const agent of workingSet?[]:nodes) {
       const pathname = importedAgentHistoryPath(context.dataDir, agent.projectId, agent.id);
+      captureBytes?.read(pathname);
       try {
         await fs.access(pathname);
       } catch (error) {
@@ -1092,6 +1133,7 @@ export function registerAgentPackageRoutes(
       const flushArtifacts = async (): Promise<void> => {
         if (pendingArtifacts.length === 0) return;
         const batch = pendingArtifacts.splice(0);
+        for (const {artifact} of batch) captureBytes?.read(managedArtifactContentPath(context.dataDir, agent.projectId, artifact.id));
         const bodies = await readManagedArtifactContentsAsync(
           context.dataDir,
           agent.projectId,
@@ -1180,7 +1222,7 @@ export function registerAgentPackageRoutes(
             const key=`${attachment.agentId}:${attachment.id}`;
             let ref=originals.get(key);
             if(!ref) {
-              const content=await assets.content(agent.projectId,attachment.conversationId??attachment.agentId,attachment.id,false);
+              const content=await assets.content(agent.projectId,attachment.conversationId??attachment.agentId,attachment.id,false,captureBytes?.read);
               if(!content||content.body.length!==attachment.size||(attachment.sha256&&createHash('sha256').update(content.body).digest('hex')!==attachment.sha256))throw new AssetError(409,`Attachment ${attachment.id} original is unavailable or changed`);
               reservedArtifactBytes+=content.body.length;
               if(reservedArtifactBytes>AGENT_PACKAGE_ARTIFACT_MAX_BYTES)throw new AssetError(413,'Portable attachment originals exceed the artifact byte limit');
@@ -1223,7 +1265,7 @@ export function registerAgentPackageRoutes(
         retainedOriginal={data,mode:binding.mode,mtime:binding.mtime,...(canonicalGeneratedHooksProof?{canonicalGeneratedHooksProof}:{})};
       }
       const workingFiles=capturesWorkingFiles
-        ? await exportWorkingFiles(agent.workingCopy.rootPath,selectedPaths,AGENT_PACKAGE_ARTIFACT_MAX_BYTES-reservedArtifactBytes,folderInventory?.links,folderInventory?rootReviewedSelection:undefined,retainedOriginal,gitCapture,workingRoots,folderInventory):undefined;
+        ? await exportWorkingFiles(agent.workingCopy.rootPath,selectedPaths,AGENT_PACKAGE_ARTIFACT_MAX_BYTES-reservedArtifactBytes,folderInventory?.links,folderInventory?rootReviewedSelection:undefined,retainedOriginal,gitCapture,workingRoots,folderInventory,captureBytes?.observe):undefined;
       if(workingFiles?.verify)retainedWorkingVerifiers.push(workingFiles.verify);
       if(workingFiles){if(mode!=='full')throw new AssetError(400,'Selected working files require a full export');for(const artifact of workingFiles.artifacts)artifacts.push(admitArtifact(artifact));reservedArtifactBytes+=workingFiles.bytes;}
       portableArtifactBytes = reservedArtifactBytes;
@@ -2671,10 +2713,9 @@ export function registerAgentPackageRoutes(
     );
   });
 
-  const runBackgroundImport = async (operationId: string): Promise<void> =>
-    withAgentImportAdmission(async () => {
+  const runBackgroundImport = async (operationId: string): Promise<void> => {
     await operationHydration;
-    if(importAdmissionHeld(operationId))return;
+    if(importsClosing() || importAdmissionHeld(operationId))return;
     const intent=importIntentForOperation(operationId);
     if(intent&&!importOwnerAvailable(intent))return;
     if(syncFs.existsSync(importLifecyclePath(operationId)))return;
@@ -2836,7 +2877,27 @@ export function registerAgentPackageRoutes(
         else agentCreationConversationLeases.delete(intent.conversation_id);
       }
     }
-  });
+  };
+
+  const scheduleBackgroundImport = (operationId: string) => {
+    if (importsClosing()) return;
+    setImmediate(() => {
+      if (importsClosing()) return;
+      void withAgentImportAdmission(async () => {
+        // A process-wide queue position has no authority over this instance.
+        if (importsClosing()) return;
+        await trackImport(() => runBackgroundImport(operationId));
+      }).catch(error => {
+        app.log.error({ err: error, operationId }, 'Background Agent import did not settle');
+      });
+    });
+  };
+
+  const drainBackgroundImports = async () => {
+    backgroundImportsClosing = true;
+    // Hydration may fail, but it must settle before the store closes.
+    await Promise.allSettled([operationHydration, ...backgroundImports]);
+  };
 
   app.post<{Params:{id:string;operationId:string};Body?:{reviewId?:string}}>('/api/projects/:id/agent-role-finalizations/:operationId',async(request,reply)=>{
     try{
@@ -2844,18 +2905,18 @@ export function registerAgentPackageRoutes(
       if(!op||op.projectId!==request.params.id||!op.conversationId||!resourceInProduct(store,'conversation',op.conversationId,requestProduct(request))||op.status!=='completed'||!intent)return reply.code(404).send({error:'Committed role import unavailable'});
       const body=request.body??{};exactObjectFields(validatedObject(body,'Role confirmation'),['reviewId'],'Role confirmation');
       if(body.reviewId!==undefined&&typeof body.reviewId!=='string')throw new Error('Invalid role review');
-      if(intent.done){for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)setImmediate(()=>void runBackgroundImport(background.id));return result;}
+      if(intent.done){for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)scheduleBackgroundImport(background.id);return result;}
       if(!outputApps)throw new Error('Output role service unavailable');
 
       if(body.reviewId===undefined){
-        try{const result=finishRoles(op.id);for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)setImmediate(()=>void runBackgroundImport(background.id));return result;}catch{/* A changed state needs an explicit new review. */}
+        try{const result=finishRoles(op.id);for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)scheduleBackgroundImport(background.id);return result;}catch{/* A changed state needs an explicit new review. */}
         return outputApps.reReviewImport(intent.reviewId,intent.binding,op.id,intent.mapping);
       }
       if(typeof body.reviewId!=='string')throw new Error('Invalid role review');
       outputApps.claimImport(body.reviewId,intent.binding,op.id);
       const old=intent.reviewId;intent.reviewId=body.reviewId;store.updateAgentCreationOperation(op.id,{result});outputApps.abandonReview(old);
       const finalized=finishRoles(op.id);
-      for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)setImmediate(()=>void runBackgroundImport(background.id));
+      for(const background of operationCache.values())if(background.projectId===op.projectId&&background.requestId===op.idempotencyKey)scheduleBackgroundImport(background.id);
       return finalized;
     }catch(error){return reply.code(409).send({error:(error as Error).message});}
   });
@@ -2890,8 +2951,13 @@ export function registerAgentPackageRoutes(
   }>(
     "/api/projects/:id/agent-import-operations",
     { bodyLimit: maximumImportBytes,preHandler:claimUpload,onRequest:packageOperation,config:{agentPackageOperation:true} },
-    async (request, reply) => withProjectImportLock(request.params.id, async () => {
+    async (request, reply) => {
       const staged = request.body;
+      if (importsClosing()) {
+        await cleanupUpload(staged);
+        return reply.code(503).send({ error: importShutdownMessage });
+      }
+      return trackImport(() => withProjectImportLock(request.params.id, async () => {
       let transferredReservation = false;
       try {
         await operationHydration;
@@ -2999,7 +3065,7 @@ export function registerAgentPackageRoutes(
         // Journal installation or rollback may have reached disk. Preserve evidence.
         return reply.code(409).send({error:heldImportMessage});
       }
-      setImmediate(() => void runBackgroundImport(id));
+      scheduleBackgroundImport(id);
       try {
         createOperationalNotification({
           dedupeKey: `agent-import:${id}`,
@@ -3017,7 +3083,8 @@ export function registerAgentPackageRoutes(
         if(!transferredReservation)await cleanupUpload(staged);
         else ownedUploads.delete(staged);
       }
-    }),
+      }));
+    },
   );
 
   // Read-only lookup after a lost enqueue response. A missing key does not
@@ -3131,7 +3198,9 @@ export function registerAgentPackageRoutes(
   void operationHydration.then(() => {
     for (const operation of operationCache.values()) {
       if (operation.status === "pending") {
-        setImmediate(() => void app.ready().then(() => runBackgroundImport(operation.id)));
+        void Promise.resolve(app.ready()).then(() => scheduleBackgroundImport(operation.id)).catch(error => {
+          app.log.error({ err: error, operationId: operation.id }, 'Background Agent import recovery could not start');
+        });
       }
     }
   }).catch(() => undefined);
@@ -3377,7 +3446,7 @@ export function registerAgentPackageRoutes(
       store.agentCreationPending(agent.id)||deletingAgentIds.has(agent.id)||deletingConversationIds.has(chat.id)||deletingProjectIds.has(sourceProjectId))
       throw new Error('Expert source identity or ownership changed');
   };
-  return {packageEngine:{
+  return {drainBackgroundImports,packageEngine:{
     verifyImportedArtifactBytes:(projectId,artifacts)=>{
       for(const artifact of artifacts)if(!readManagedArtifactContent(context.dataDir,projectId,artifact.destinationId,artifact.byteLength,artifact.sha256))
         throw Error('Final imported artifact bytes changed; preserve current data and review');
@@ -3385,6 +3454,9 @@ export function registerAgentPackageRoutes(
     prepareWorkingDataChild:(input,onReceipt)=>prepareBranchWorkingDataChild(store,context.workingCopies!,input,onReceipt),
     applyWorkingData:(input,onReceipt,signal)=>withAgentImportAdmission(()=>applyBranchWorkingData(context.dataDir,store,context.workingCopies!,input,onReceipt,signal)),
     inspectCheckpoint:source=>checkpointCustody.inspect(source),
+    reconcileExpertFinal:(source,expected,replace)=>store.sqlite.transaction(
+      ()=>{context.assertLifecycleEffectsSettled();checkpointCustody.reconcileExpertFinal(source,expected,replace);},
+    ).immediate(),
     captureCheckpoint:(source,seal,options)=>withAgentImportAdmission(async()=>{
       const frozen={...source,agentIds:[...source.agentIds],intent:{...source.intent}};
       const status=await checkpointCustody.inspect(frozen);
@@ -3392,15 +3464,27 @@ export function registerAgentPackageRoutes(
       if(status.state!=='missing')throw new Error(`Checkpoint custody ${status.state}; cannot recapture this intent`);
       const memory=options?.omitMemory?undefined:localMemoryFor(app);
       const memoryDatabases=memory?await memory.checkpointSourceDatabases():[];
-      const token=beginSourceCapture(store.sqlite,...memoryDatabases);
+      const expertSource=options?.expertFinal?store.getConversation(frozen.sourceChatId):undefined;
+      const sourceBytes=expertSource?expertSourceBytes():undefined;
+      const token=expertSource
+        ? beginProjectSourceCapture(expertSource.projectId,store.sqlite,...memoryDatabases)
+        : beginSourceCapture(store.sqlite,...memoryDatabases);
       const admit=()=>{
         options?.expertFinal?.();
         const chat=store.getConversation(frozen.sourceChatId);
         if(!chat||!activeChatResourceOwner(store,'chat',chat.id))throw new Error('Checkpoint source Chat unavailable');
         assertCheckpointMembership(frozen.sourceChatId,frozen.agentIds,store.listAgents(chat.projectId,{includePendingCreation:true}));
         for(const id of frozen.agentIds){const agent=store.getAgent(id);if(!agent||!activeChatResourceOwner(store,'agent',id)||store.agentCreationPending(id)||deletingAgentIds.has(id)||deletingConversationIds.has(agent.conversationId)||deletingProjectIds.has(agent.projectId))throw new Error('Checkpoint source membership unavailable');}
-        memory?.assertCheckpointSourceSettled();
+        try{memory?.assertCheckpointSourceSettled();}
+        catch(error){if(expertSource&&error instanceof MemorySourceMutationHold)throw new SourceCaptureChangedError();throw error;}
       };
+      let nextProbe=0;
+      const checkStaging=expertSource?()=>{
+        const now=performance.now();
+        if(now<nextProbe)return;
+        nextProbe=now+50;
+        assertSourceCapture(token);
+      }:undefined;
       try{return await checkpointCustody.capture(frozen,token.boundaryId,async()=>{
         admit();
         const inputs:AgentPackageCompositionInput[]=[];
@@ -3408,13 +3492,19 @@ export function registerAgentPackageRoutes(
         for(const id of frozen.agentIds){
           const agent=store.getAgent(id);
           if(!agent||agent.conversationId!==frozen.sourceChatId||store.agentCreationPending(id)||deletingAgentIds.has(id)||deletingConversationIds.has(agent.conversationId)||deletingProjectIds.has(agent.projectId))throw new Error('Checkpoint source membership unavailable');
-          const portable=await buildPortablePackage(id,'full',false,[],options?.wholeWorkingFolder===true,false,undefined,undefined,undefined,false,options?.expertFinal,options?.omitMemory===true);
+          const portable=await buildPortablePackage(id,'full',false,[],options?.wholeWorkingFolder===true,false,undefined,undefined,undefined,false,options?.expertFinal,options?.omitMemory===true,false,sourceBytes).catch((error:unknown)=>{
+            if(expertSource&&error instanceof MemorySourceMutationHold)throw new SourceCaptureChangedError();
+            sourceBytes?.verify();
+            if(expertSource)assertSourceCapture(token);
+            throw error;
+          });
+          if(expertSource)assertSourceCapture(token);
           capturedBytes+=agentPackageJsonUtf8Bytes(portable);
           if(capturedBytes>AGENT_PACKAGE_MAX_BYTES)throw new Error('Checkpoint source packages exceed package byte limit');
           inputs.push({ref:id,...(agent.managerAgentId&&frozen.agentIds.includes(agent.managerAgentId)?{managerRef:agent.managerAgentId}:{}),package:portable});
         }
         return (await composeAgentPackages(inputs)).package;
-      },(publish,receipt)=>commitSourceCapture(token,()=>{admit();const result:unknown=seal?.(receipt);if(result&&typeof result==='object'&&'then' in result)throw new Error('Checkpoint sealing must be synchronous');publish();}));}finally{releaseSourceCapture(token);}
+      },(publish,receipt)=>commitSourceCapture(token,()=>{admit();sourceBytes?.verify();const result:unknown=seal?.(receipt);if(result&&typeof result==='object'&&'then' in result)throw new Error('Checkpoint sealing must be synchronous');publish();}),checkStaging);}finally{releaseSourceCapture(token);}
     }),
     captureExpertSnapshot:(source,sourceProjectId,seal,attemptId,beforeCapture)=>withAgentImportAdmission(async()=>{
       const frozen={...source,agentIds:[...source.agentIds],intent:{...source.intent}};

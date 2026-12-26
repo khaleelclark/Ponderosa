@@ -105,18 +105,28 @@ test('receipt injection batches preserve latest rows, recovery, missing IDs and 
   // A recovery-only activation has no source communication, so it must be
   // fetched by the second batch rather than confused with its source receipt.
   const original = db.prepare('SELECT * FROM agent_activations WHERE id=?').get(activations[0]);
-  original.id = randomUUID(); original.dedupe_key = randomUUID(); original.state = 'attached';
+  const sourceInjection = latest.get(activations[0]);
+  const provenance = { sourceRunId: run, sourceInjectionId: sourceInjection, sourceActivationId: activations[0] };
+  const recoverySource = `${sourceInjection}:${activations[0]}`;
+  original.id = randomUUID(); original.dedupe_key = `steering-recovery:${recoverySource}`; original.state = 'attached';
+  original.kind = 'steering_recovery';
+  original.payload_json = JSON.stringify({ ...JSON.parse(original.payload_json), steeringRecovery: provenance });
   db.prepare(`INSERT INTO agent_activations(${Object.keys(original).join(',')}) VALUES(${Object.keys(original).map(() => '?').join(',')})`).run(...Object.values(original));
   db.prepare("UPDATE agent_activations SET state='outcome_unknown' WHERE id=?").run(activations[0]);
   db.prepare("INSERT INTO scheduler_steering_recoveries(injection_id,run_id,agent_id,state,recover_at,created_at,updated_at) VALUES(?,?,?,'recovery_queued',?,?,?)").run(latest.get(activations[0]), run, agent, stamp, stamp, stamp);
   db.prepare('INSERT INTO scheduler_steering_recovery_activations VALUES(?,?,?)').run(latest.get(activations[0]), activations[0], original.id);
+  db.prepare("INSERT INTO activation_sources VALUES(?,'steering_recovery',?)").run(original.id, recoverySource);
   inject([original.id]);
   const prepare = db.prepare, selected = new Map(); let scans = 0;
   db.prepare = function(sql) {
     const statement = prepare.call(this, sql);
-    if (!/FROM scheduler_prompt_injections injection,\s*json_each\(injection.activation_ids_json\) member/u.test(sql)) return statement;
+    if (!sql.includes('WITH matches AS MATERIALIZED')) return statement;
     scans++; const all = statement.all.bind(statement);
-    statement.all = (...args) => all(...args).map(row => { const { activation_id, ...value } = row; selected.set(activation_id, value); return row; });
+    statement.all = (...args) => all(...args).map(row => {
+      const { activation_id, unresolved_steering, unknown_opening, ...value } = row;
+      selected.set(activation_id, value);
+      return row;
+    });
     return statement;
   };
   let receipts;
@@ -433,6 +443,8 @@ test('uncertain retry-pending hold survives database reopen without blocking ano
  assert.equal(v3.recoverOrphanedRuns('new-owner',now).retried,1);
  assert.equal(v3.canRetryUninjectedRun(old.runId),true);
  db.prepare("UPDATE scheduler_prompt_injections SET state='outcome_unknown' WHERE id=?").run(old.injectionId);
+ assert.equal(v3.leaseNextRun({workerId:'no-replay-before-settings-hold',now}),undefined,
+   'an older possible opening cannot be replayed even before a settings hold exists');
  const input={projectId:project.id,agentId:worker.id,activationId:held.activationId,scopeKey:'conversation:'+chat.id,fingerprint:'a'.repeat(64)};
  assert.equal(v3.settingsTransitionUnsubmittedActivation(input),false);
  assert.equal(v3.holdSettingsTransitionReservation(input),false);
@@ -447,6 +459,8 @@ test('uncertain retry-pending hold survives database reopen without blocking ano
  const prior=db.prepare('SELECT run_id,activation_id,attached_at,consumed_at FROM scheduler_run_activations WHERE activation_id=?').all(held.activationId);
  store.close();store=new AgentStore(root);db=store.sqlite;v3=new CoordinationV3Store(db);
  assert.equal(v3.settingsTransitionReservationHeld({...input,fingerprint:'b'.repeat(64)}),true,'a settings change cannot clear uncertain evidence');
+ store.close();store=new AgentStore(root);db=store.sqlite;v3=new CoordinationV3Store(db);
+ assert.equal(v3.settingsTransitionReservationHeld({...input,fingerprint:'c'.repeat(64)}),true,'the uncertainty survives a second reopen');
  const receipt=v3.deliveryReceiptsForCommunication(project.id,held.id)[0];
  assert.equal(receipt.settingsTransitionHold,'review_required');assert.equal(receipt.canRetry,undefined);
  assert.equal(v3.retryMessageDelivery({projectId:project.id,activationId:held.activationId,idempotencyKey:'do-not-replay'}).accepted,false);
@@ -580,31 +594,71 @@ test('uncertain settings handoff holds its source reply recovery across reopen w
 test('ordinary receipt reads skip steering proof and retry rows use the fixture truth table',async t=>{
  const {transitionUnsubmittedActivationSql}=await import('../../packages/agents/dist/coordination-v3-transition-unsubmitted.js');
  const db=openCurrentMemoryDatabase();t.after(()=>db.close());
- const now=new Date().toISOString(),project=randomUUID(),agent=randomUUID();
+ const now=new Date().toISOString(),project=randomUUID(),agent=randomUUID(),scope='agent:'+agent;
  db.prepare('INSERT INTO projects(id,label,host_path,created_at) VALUES(?,?,?,?)').run(project,'Lazy receipts','/unused',now);
  db.prepare('INSERT INTO agents(id,project_id,title,handle,active_engine,created_at,updated_at,working_copy_json) VALUES(?,?,?,?,?,?,?,?)').run(agent,project,'Receipt','receipt','codex',now,now,'{}');
- const v3=new CoordinationV3Store(db), messages=[];
- for(let i=0;i<35;i++){
+ const v3=new CoordinationV3Store(db);
+ const send=text=>{
   const id=randomUUID();
-  v3.recordRuntimeCommunication({id,projectId:project,scopeKey:'agent:'+agent,sender:{kind:'user',userId:'local-operator'},intent:'user_dm',audience:{kind:'user_agent',userId:'local-operator',agentId:agent},payload:{text:'receipt '+i},activation:{agentId:agent,kind:'human_message',priority:100,promptClass:'human'},now});
-  messages.push(id);
- }
- // Shadow the coverage read that selects the steering history branch. Use the
- // same production SQL and receipt path for both the ordinary and retry rows.
- let probes=0;
- db.function('observed_membership_coverage',complete=>{probes++;return complete;});
- db.exec(`CREATE TEMP VIEW prompt_injection_backfill AS
-   SELECT singleton,observed_membership_coverage(complete) AS complete
-   FROM main.prompt_injection_backfill`);
- const eligibility=()=>db.prepare(`SELECT ${transitionUnsubmittedActivationSql('a')}
-   FROM agent_activations a ORDER BY a.id`).pluck().all();
- assert.equal(v3.deliveryReceiptsForCommunications(project,messages).size,messages.length);
- assert.deepEqual(eligibility(),Array(messages.length).fill(1),'pending, unattached ordinary work is eligible');
- assert.equal(probes,0,'ordinary receipts do not enter the steering history branch');
- db.exec("UPDATE agent_activations SET state='retry_pending' WHERE id=(SELECT max(id) FROM agent_activations)");
- const expected=[...Array(messages.length-1).fill(1),0];
- assert.deepEqual(eligibility(),expected,'a retry without refusal evidence stays held under the legacy proof');
- assert.ok(probes>0,'the retry row reaches the same coverage lookup skipped by ordinary receipts');
- db.exec('UPDATE main.prompt_injection_backfill SET complete=1');
- assert.deepEqual(eligibility(),expected,'the indexed proof agrees with the same truth table');
+  const {activationId}=v3.recordRuntimeCommunication({id,projectId:project,scopeKey:scope,sender:{kind:'user',userId:'local-operator'},intent:'user_dm',audience:{kind:'user_agent',userId:'local-operator',agentId:agent},payload:{text},activation:{agentId:agent,kind:'human_message',priority:100,promptClass:'human'},now});
+  return {id,activationId};
+ };
+ const ordinary=Array.from({length:35},(_,i)=>send('receipt '+i)),messageIds=ordinary.map(message=>message.id);
+ const eligibility=()=>db.prepare(`SELECT id, ${transitionUnsubmittedActivationSql('a')} eligible FROM agent_activations a`).all();
+ const reads=t.mock.method(db,'prepare');
+ const inspectOrdinaryReceipts=()=>{
+  reads.mock.resetCalls();
+  assert.equal(v3.deliveryReceiptsForCommunications(project,messageIds).size,ordinary.length);
+  const sql=reads.mock.calls.map(call=>String(call.arguments[0]));
+  const batches=sql.filter(query=>query.includes('WITH matches AS MATERIALIZED'));
+  assert.equal(batches.length,1);
+  assert.ok(!sql.some(query=>query.includes('member.activation_id=selected.value') || query.includes('attempt.activation_ids_json) member')),
+    'ordinary receipts issue no separate steering history walk');
+  const plan=db.prepare('EXPLAIN QUERY PLAN '+batches[0]).all(JSON.stringify(ordinary.map(row=>row.activationId)));
+  assert.ok(plan.some(row=>/SEARCH member USING PRIMARY KEY \(activation_id=\?\)/.test(row.detail)),
+    'complete backfill serves ordinary receipts through an exact membership seek');
+  assert.ok(!plan.some(row=>/SCAN injection\b/.test(row.detail)));
+  return {prepares:sql.length,membershipBatches:batches.length,search:plan.find(row=>row.detail.includes('SEARCH member')).detail};
+ };
+ db.exec('UPDATE prompt_injection_backfill SET complete=1');
+ const empty=inspectOrdinaryReceipts();
+ assert.ok(eligibility().every(row=>row.eligible===1),'pending, unattached ordinary work is eligible');
+
+ const known=send('definitively refused'),mixed=send('older uncertain steer'),unproved=send('no refusal evidence'),noise=send('unrelated history');
+ const run=randomUUID();
+ db.prepare(`INSERT INTO scheduler_runs(id,project_id,agent_id,status,lease_owner,lease_expires_at,fencing_token,
+   prompt_injection_state,heartbeat_at,created_at,updated_at,terminal_at,scope_key)
+   VALUES(?,?,?,'completed','test',?,1,'injected',?,?,?,?,?)`).run(run,project,agent,now,now,now,now,now,scope);
+ const add=db.prepare(`INSERT INTO scheduler_prompt_injections(id,run_id,kind,sequence,state,prompt_hash,
+   activation_ids_json,created_at,updated_at,terminal_at) VALUES(?,?,'steer',?,?,'hash',?,?,?,?)`);
+ let sequence=0;
+ const attempt=(row,state,proof=false)=>{
+  const id=randomUUID();
+  add.run(id,run,++sequence,state,JSON.stringify([row.activationId]),now,now,now);
+  if(proof)db.prepare("INSERT INTO activation_sources VALUES(?,'steering_not_written',?)").run(row.activationId,id);
+ };
+ attempt(known,'cancelled',true);
+ attempt(mixed,'outcome_unknown');
+ attempt(mixed,'cancelled',true);
+ for(let i=0;i<500;i++)attempt(noise,'outcome_unknown');
+ for(const row of [known,mixed,unproved])db.prepare("UPDATE agent_activations SET state='retry_pending' WHERE id=?").run(row.activationId);
+ const mixedScope=inspectOrdinaryReceipts();
+ assert.deepEqual(mixedScope,empty,'ordinary receipt query cost does not change with unrelated steering volume');
+ t.diagnostic(JSON.stringify({pendingOnly:empty,mixedHistory:mixedScope,unrelatedAttempts:500}));
+
+ const verify=()=>{
+  const eligible=new Map(eligibility().map(row=>[row.id,row.eligible]));
+  assert.equal(eligible.get(known.activationId),1);
+  assert.equal(eligible.get(mixed.activationId),0);
+  assert.equal(eligible.get(unproved.activationId),0);
+  const receipts=v3.deliveryReceiptsForCommunications(project,[known.id,mixed.id,unproved.id]);
+  assert.equal(receipts.get(known.id)[0].state,'retrying');
+  assert.equal(receipts.get(mixed.id)[0].state,'unconfirmed');
+  assert.equal(receipts.get(mixed.id)[0].canRetry,undefined);
+  assert.equal(receipts.get(unproved.id)[0].state,'retrying');
+  return receipts;
+ };
+ const indexed=verify();
+ db.exec('UPDATE prompt_injection_backfill SET complete=0');
+ assert.deepEqual(verify(),indexed,'legacy and indexed membership agree on both proof and receipts');
 });

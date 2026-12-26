@@ -179,3 +179,70 @@ test('Queue promotion starts one priority follow-up and leaves ordinary Queue or
     assert.equal(f.steers.filter(call => call.input.prompt.includes(correction)).length, 1);
     assert.equal(new Set(messages.map(message => message.communicationEventId)).size, 3);
   }, {steeringResponse: async () => ({status:'turn_ended'})}));
+
+for (const boundary of ['pending', 'submitted with late acknowledgment', 'submitted with lost acknowledgment']) {
+  const submitted = boundary !== 'pending';
+  test(`terminal provider event settles ${boundary} steering with the opening intact`, { timeout: 15000 }, t => {
+    let store, injectionId;
+    const late = Promise.withResolvers();
+    let returned = false;
+    const correction = 'Correct the original plan in the next eligible turn';
+    return withFixture(t, async f => {
+      try {
+        const chat = await f.createChat('Completion with steering in flight');
+        const agent = await f.createIdleAgent(chat, 'Worker');
+        const opening = await f.hold(agent.id);
+        assert.equal((await f.tool(opening, 'ponderosa_message', { text: 'Original response' })).status, 200);
+        const runId = (await f.detail(agent.id)).runs[0].id;
+        const message = await f.send(agent.id, correction, { activeRunDelivery: 'steer' });
+        await until(() => injectionId, 'fixture enters steering transport');
+        const readAttempt = id => store.sqlite.prepare(
+          'SELECT state FROM scheduler_prompt_injections WHERE id=?'
+        ).pluck().get(id);
+        assert.equal(readAttempt(injectionId), submitted ? 'submitted' : 'pending');
+
+        opening.finish();
+        await until(() => store.sqlite.prepare(
+          'SELECT status FROM scheduler_runs WHERE id=?'
+        ).pluck().get(runId) === 'completed', 'the executor settles the original Run');
+        assert.equal(store.sqlite.prepare(`SELECT state FROM scheduler_prompt_injections
+          WHERE run_id=? AND kind='turn'`).pluck().get(runId), 'acknowledged');
+        assert.equal(readAttempt(injectionId), submitted ? 'outcome_unknown' : 'cancelled');
+
+        late.resolve();
+        await until(() => returned, 'late provider callback releases');
+        if (!submitted) {
+          await until(() => f.turns.some(turn => turn.input.prompt.includes(correction)), 'proven-unsent correction starts a new turn');
+          assert.equal(f.turns.filter(turn => turn.input.prompt.includes(correction)).length, 1);
+        } else {
+          const receipt = await until(async () => {
+            const row = (await f.detail(agent.id)).messages.find(m =>
+              m.communicationEventId === message.communicationEventId)?.deliveryReceipts?.[0];
+            return row?.state === 'unconfirmed' && row;
+          }, 'possible write keeps its original receipt held');
+          assert.notEqual(receipt.canRetry, true);
+          assert.equal(f.turns.filter(turn => turn.input.prompt.includes(correction)).length, 0);
+        }
+        assert.equal(readAttempt(injectionId), submitted ? 'outcome_unknown' : 'cancelled');
+      } finally { late.resolve(); }
+    }, {
+      storeFactory: dataDir => (store = new AgentStore(dataDir)),
+      onProviderSession(session) {
+        session.steer = async input => {
+          const turnId = session.activeSteeringTurn();
+          if (submitted) input.beforeSubmit();
+          injectionId = input.clientMessageId;
+          await late.promise;
+          try {
+            if (!submitted) {
+              assert.equal(steeringPreflight(input), false);
+              return { status: 'not_active', deliveryEvidence: 'not_written' };
+            }
+            if (boundary === 'submitted with lost acknowledgment') throw new Error('controlled transport loss');
+            return { status: 'accepted', turnId };
+          } finally { returned = true; }
+        };
+      },
+    });
+  });
+}

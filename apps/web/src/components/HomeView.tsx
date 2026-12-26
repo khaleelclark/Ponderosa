@@ -1,4 +1,5 @@
-import {WorkspaceQueryError,WorkspaceQueryErrors} from "./WorkspaceQueryError";
+import { useAgentLeaseClock } from "./useAgentLeaseClock";
+import {WorkspaceQueryError} from "./WorkspaceQueryError";
 import {workspaceRead} from "../workspaceAvailability";
 import { HomeLayout, HomeFirstItem, HomeSection as Section, HomeSummaryCard as SummaryCard, HomeItemCard as ItemCard, homeItemsGridSx, homeSummaryGridSx } from "./HomeView.parts";
 import CheckCircleOutlineIcon from "@mui/icons-material/CheckCircleOutline";
@@ -28,7 +29,7 @@ import {
   useWorkspaceDirectory,
 } from "../hooks/useWorkspaceDirectory";
 import type { Route } from "../routing";
-import { useWorkspaceConnection } from "./WorkspaceConnectionContext";
+import { phaseResourceFresh, useWorkspaceConnection } from "./WorkspaceConnectionContext";
 import {
   semanticAgentStatus,
 } from "./SemanticStatus";
@@ -67,6 +68,7 @@ export function HomeView({
   const activeAgentQuery = useWorkspaceDirectory<WorkspaceAgentDirectoryItemDto>("agent", {
     active: true,
   });
+  const healthNow = useAgentLeaseClock(activeAgentQuery.data?.pages.flatMap(page => page.items.map(item => item.health)) ?? []);
   const outcomeItems = outcomeQuery.data?.pages.flatMap(page => page.items) ?? [];
   const activeItems = activeAgentQuery.data?.pages.flatMap(page => page.items) ?? [];
   const agentNamesById = new Map(
@@ -86,15 +88,20 @@ export function HomeView({
   const homeLoading = !projectsLoaded || !enginesLoaded ||
     activeAgentQuery.requestState.isInitialLoading ||
     outcomeQuery.requestState.isInitialLoading;
-  const homeInitialError = activeAgentQuery.requestState.isInitialError || outcomeQuery.requestState.isInitialError;
+  const homeRefreshError = activeAgentQuery.requestState.isRefreshError || outcomeQuery.requestState.isRefreshError;
   const homeRefreshing = activeAgentQuery.requestState.isRefreshing || outcomeQuery.requestState.isRefreshing;
 
-  const homeReads=[workspaceRead("workspace","Active Agents",activeAgentQuery),workspaceRead("workspace","Recent Outcomes",outcomeQuery)];
+  const activeRead = workspaceRead("workspace", "Active Agents", {
+    ...activeAgentQuery, error: activeAgentQuery.requestState.isPaginationError ? undefined : activeAgentQuery.error,
+  });
+  const outcomeRead = workspaceRead("workspace", "Recent Outcomes", {
+    ...outcomeQuery, error: outcomeQuery.requestState.isPaginationError ? undefined : outcomeQuery.error,
+  });
+  const initialFailure = [activeRead, outcomeRead].find(read => !read.hasData && read.error);
   return (
-    <HomeLayout context="Across your chats" loading={homeLoading} status={homeLoading ? "Loading Home summary" : homeInitialError ? "Home summary could not be fully loaded" :
+    <HomeLayout context="Across your chats" loading={homeLoading} status={initialFailure ? "Home summary could not be fully loaded" :
+      homeRefreshError ? "Home refresh failed" : homeLoading ? "Loading Home summary" :
       homeRefreshing ? "Refreshing Home summary" : "Home summary loaded"}>
-      {homeInitialError&&<WorkspaceQueryError initial read={homeReads.find(read=>read.error)!}/>}
-      <WorkspaceQueryErrors reportOnly reads={homeReads}/>
           <Box sx={homeSummaryGridSx}>
             <SummaryCard label="Active Agents" value={activeCount} />
             <SummaryCard label="Needs Attention" value={attentionLoading ? notificationsLoadFailed ? "Unavailable" : "Loading" : attentionCount} onClick={onOpenInbox} />
@@ -159,12 +166,15 @@ export function HomeView({
             title="Working Now"
             description="Active and waiting Agent work across the organization."
           >
+            <WorkspaceQueryError read={activeRead} initial={initialFailure === activeRead} reportOnly={Boolean(activeRead.error && !activeRead.hasData && initialFailure !== activeRead)}/>
             {working.length ? (
               <Box sx={homeItemsGridSx}>
                 {working.slice(0, 8).map(item => {
                   const presentation = agentStatusPresentation(item.health, {
                     connectionStatus: workspaceConnection.status,
-                    phaseEvidenceFresh: workspaceConnection.phaseEvidenceFresh,
+                    phaseEvidenceFresh: phaseResourceFresh(workspaceConnection, "Agent Statuses"),
+                    confirmedAt: item.healthConfirmedAt,
+                    now: healthNow,
                     agentNameForId: agentId => agentNamesById.get(agentId),
                   });
                   return (
@@ -193,6 +203,7 @@ export function HomeView({
           </Section>
 
           <Section title="Recent Outcomes" description="Recently finished assigned work across chats.">
+            <WorkspaceQueryError read={outcomeRead} initial={initialFailure === outcomeRead} reportOnly={Boolean(outcomeRead.error && !outcomeRead.hasData && initialFailure !== outcomeRead)}/>
             {recentOutcomes.length ? (
               <Box sx={homeItemsGridSx}>
                 {recentOutcomes.map(item => (

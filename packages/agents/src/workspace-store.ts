@@ -1009,7 +1009,14 @@ export class WorkspaceStore {
       event,
       ...(mutation ? { mutation } : {}),
     };
-    appendFsyncedJsonl(this.file, [record]);
+    // These notifications carry no source data. Canonical metadata and text
+    // are written and fenced separately by the owning stores.
+    const observation = !mutation && (
+      event.type === "provider_status_changed" && !event.usageCreditsInvalidated && !event.creditRevokedThrough ||
+      event.type === "conversation_changed" && event.action === "message" && !event.importedTitleHistory ||
+      event.type === "project_changed" && event.action === "updated"
+    );
+    appendFsyncedJsonl(this.file, [record], observation ? { observationOnly: true } : undefined);
     this.rememberEvent(record);
     this.project(record);
     return record;
@@ -1099,6 +1106,14 @@ export class WorkspaceStore {
   }
 
   instanceId(): string { return this.instance; }
+
+  setPlaywrightBrowsing(chatId: string, allow: boolean): void {
+    const chats = new Set(this.preferences.playwrightBrowsingChats);
+    if (chats.has(chatId) === allow) return;
+    if (allow) chats.add(chatId);
+    else chats.delete(chatId);
+    this.updatePreferences({ playwrightBrowsingChats: [...chats] });
+  }
 
   getPreferences(): WorkspacePreferencesDto { return this.preferences; }
 

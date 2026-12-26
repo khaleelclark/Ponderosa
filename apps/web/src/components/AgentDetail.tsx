@@ -134,6 +134,7 @@ export function AgentDetail({
   projectedStatus,
   statusLoading,
   projectedHealth,
+  healthConfirmedAt,
   statusByAgentId,
   healthByAgentId,
   agents,
@@ -162,7 +163,7 @@ export function AgentDetail({
   const activeBrowsersQuery = useQuery({
     queryKey: queryKeys.agentBrowsers.agent(browserChatId ? chatBrowserOwnerId(browserChatId) : projectId, agentId),
     queryFn: () => api.listActiveBrowserSessions(projectId, browserChatId),
-    enabled: Boolean(browserChatId),
+    enabled: Boolean(onOpenBrowser && browserChatId),
     retry: false,
     refetchInterval: 15_000,
   });
@@ -931,7 +932,7 @@ export function AgentDetail({
     else if (file.artifactId) onOpenArtifact(file.artifactId);
     else onOpenReview(file.path, file.executionId);
   };
-  const activeBrowser = activeBrowsersQuery.data?.find(session => session.agentId === agentId);
+  const activeBrowser = onOpenBrowser && activeBrowsersQuery.data?.find(session => session.agentId === agentId);
   const browserLabel = activeBrowser && browserPageLabel(activeBrowser);
   const settingsPane = (<>
     <AgentDetailSettingsController
@@ -1006,6 +1007,7 @@ export function AgentDetail({
         lineageLabel={lineageLabel}
         status={status}
         health={projectedHealth}
+        healthConfirmedAt={healthConfirmedAt}
         statusLoading={statusLoading}
         connectionStatus={agentConnectionStatus}
         phaseEvidenceFresh={phaseResourceFresh(workspaceConnection,'Agent Statuses')}
@@ -1039,7 +1041,7 @@ export function AgentDetail({
 
       <Box><WorkspaceQueryError read={workspaceRead(`agent:${agentId}`,"Agent",agentQuery,detail.agent.id===agentId)}/></Box>
       {assistantMessages && activeBrowser && chrome?.browserActionHost && createPortal(
-        <Tooltip title="Open Browser"><IconButton aria-label="Open Browser" onClick={() => onOpenBrowser(activeBrowser.runId)}
+        <Tooltip title="Open Browser"><IconButton aria-label="Open Browser" onClick={() => onOpenBrowser?.(activeBrowser.runId)}
           sx={{width:44,height:44}}><LanguageOutlinedIcon sx={{fontSize:20}}/></IconButton></Tooltip>,
         chrome.browserActionHost,
       )}
@@ -1058,7 +1060,7 @@ export function AgentDetail({
             "& .MuiAlert-action": { flexShrink: 0, alignSelf: "center", pt: 0 },
           }}
           action={
-            <Button color="inherit" size="small" sx={{ minHeight: 44 }} onClick={() => onOpenBrowser(activeBrowser.runId)}>
+            <Button color="inherit" size="small" sx={{ minHeight: 44 }} onClick={() => onOpenBrowser?.(activeBrowser.runId)}>
               View Browser
             </Button>
           }
@@ -1097,6 +1099,7 @@ export function AgentDetail({
         engines={engines}
         statusByAgentId={statusByAgentId}
         healthByAgentId={healthByAgentId}
+        healthConfirmedAt={healthConfirmedAt}
         decisionReviewAction={decisionReviewAction}
         operatorProfile={preferencesQuery.data?.profile}
         agentNameForId={agentNameForId}

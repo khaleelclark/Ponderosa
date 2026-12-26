@@ -238,6 +238,6 @@ test('Assistant personal continuity uses native scoped memory and exact task cor
       modelDir:process.env.PONDEROSA_TEST_MEMORY_MODEL_DIR,stateDirectory:path.join(root,'memory-policy'),provision:true,
     }),
     providerRunPlan:({agentId})=>agentId===speakerId?{output:false,run:async()=>{}}:{hold:true},
-    steeringResponse:async()=>({status:'accepted',turnId:'fixture-itinerary-correction'}),
+    steeringResponse:async({input})=>({status:'accepted',turnId:input.expectedOpeningTurnId}),
   });
 });

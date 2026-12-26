@@ -70,13 +70,14 @@ export function selectAssistantSpecialist(
     ORDER BY worker.created_at,worker.id
   `).all({owner:owner.agentId,project:owner.projectId,chat:owner.conversationId,scope,
     engine:runtime.engine,model:runtime.model??null,effort:runtime.effort??null,speed:runtime.speed??null}) as {id:string}[];
+  // Worker availability already fences owned rollovers. Unbound handoff notes
+  // are historical and do not own another assignment.
   for (const {id} of eligible) {
     const worker = store.getAgent(id);
     if (!worker || worker.role || worker.presetSnapshot || worker.importedFrom || worker.importedHistoryCount ||
         worker.managementPermissions.allowAutomaticDescendantDeletion ||
         worker.managementPermissions.allowAutomaticDescendantReorganization ||
-        assistantAssignmentWorkerHold(store,owner,runtime,worker,hasPendingDecision) ||
-        store.pendingContinuationHandoff(id,`conversation:${owner.conversationId}`)) continue;
+        assistantAssignmentWorkerHold(store,owner,runtime,worker,hasPendingDecision)) continue;
     if (JSON.stringify([...policies.resolveForAgent(id).restrictedCapabilityIds].sort()) !== JSON.stringify([...restricted].sort())) continue;
     return worker;
   }

@@ -114,6 +114,7 @@ export function workspaceEventInProduct(
 }
 
 interface StreamRoutesContext {
+  managedBrowserEnabled: boolean;
   shareWorkspaceActivity?: boolean;
   store: Pick<AgentStore, "sqlite"|"getConversation"|"getConversationDeletionReceipt"|"getProjectDeletionReceipt"|"getAgent" | "lastSeqOf" | "readEventsSince">;
   workspace: Pick<WorkspaceStore, "cursor" | "instanceId" | "readSince"|"getNotification"|"getDecision">;
@@ -260,7 +261,16 @@ export function registerStreamRoutes(
           return;
         }
         if (!flushFilteredCursor()) return;
-        const scoped=event.event.type==='preferences_updated'?{...event,event:{...event.event,preferences:productPreferences(store,event.event.preferences,product)}}:event;
+        const scoped = event.event.type === "preferences_updated" ? {
+          ...event,
+          event: {
+            ...event.event,
+            preferences: {
+              ...productPreferences(store, event.event.preferences, product),
+              managedBrowserEnabled: context.managedBrowserEnabled,
+            },
+          },
+        } : event;
         const accepted = writer.write(
           "message",
           event.id,

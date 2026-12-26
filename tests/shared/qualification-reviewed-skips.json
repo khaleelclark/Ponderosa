@@ -1,0 +1,116 @@
+{
+  "tests/agents/real-claude.test.mjs": [
+    ["real Claude sends one private READY message and drains its owned runtimes", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CLAUDE", "Set PONDEROSA_REGRESSION_REAL_CLAUDE=1 with existing permitted Claude access"]
+  ],
+  "tests/agents/real-codex.test.mjs": [
+    ["checks 3, 17: real Codex reply and blind continued-session attachment consumption", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 40, 46, 56: real Codex managed worker creation replay and correlated opening result", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 46, 47, 48, 50, 56: real Codex delegation blocked and failed outcomes", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 46, 47, 48, 50, 56: real Codex delegation successful fan-out", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 49, 51, 54, 56: real Codex worker question escalates to a blocking Decision and resumes its exact Request", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 54, 55, 56: real Codex Decision choice response is scoped and replay-safe", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 54, 55, 56: real Codex Decision decline response is scoped and replay-safe", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 54, 55, 56: real Codex Decision something_else response is scoped and replay-safe", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 7, 10, 56: real Codex collaboration round trip with private payloads", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 92, 94: real Codex fresh rollover preserves a fact supplied only before refresh", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"]
+  ],
+  "tests/agents/real-joins.test.mjs": [
+    ["checks 47, 51, 56: real Codex any threshold integrates actual results while remaining workers stay unfinished", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 47, 51, 56: real Codex quorum threshold integrates actual results while remaining workers stay unfinished", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"],
+    ["checks 48, 51, 56: real Codex each-result wake reports progress before one final integrated outcome", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"]
+  ],
+  "tests/agents/windows-job-process.test.mjs": [
+    ["native Windows Job termination drains an inert root and descendant without reviving liveness", 0, 1, "other-platform:win32", true]
+  ],
+  "tests/branches/capability-history.test.mjs": [
+    ["canonical pre-history AgentStore corrupt bytes", 0, 1, "unset:PONDEROSA_UPGRADE_BASE_AGENTS", true],
+    ["canonical pre-history AgentStore false receipt", 0, 1, "unset:PONDEROSA_UPGRADE_BASE_AGENTS", true],
+    ["canonical pre-history AgentStore generation mismatch", 0, 1, "unset:PONDEROSA_UPGRADE_BASE_AGENTS", true],
+    ["canonical pre-history AgentStore incomplete schema", 0, 1, "unset:PONDEROSA_UPGRADE_BASE_AGENTS", true],
+    ["canonical pre-history AgentStore missing receipt", 0, 1, "unset:PONDEROSA_UPGRADE_BASE_AGENTS", true],
+    ["canonical pre-history AgentStore rollback", 0, 1, "unset:PONDEROSA_UPGRADE_BASE_AGENTS", true],
+    ["canonical pre-history AgentStore unknown schema", 0, 1, "unset:PONDEROSA_UPGRADE_BASE_AGENTS", true],
+    ["canonical pre-history AgentStore upgrade", 0, 1, "unset:PONDEROSA_UPGRADE_BASE_AGENTS", true]
+  ],
+  "tests/browser/guarded-fixture.test.mjs": [
+    ["guarded host fixture fences employer dispatch", 0, 1, "flag:PONDEROSA_TEST_BROWSER_CGROUP", true],
+    ["guarded native fixture fences employer dispatch", 0, 1, "flag:PONDEROSA_TEST_BROWSER_CGROUP", true],
+    ["guarded preparation fixture fences employer dispatch", 0, 1, "flag:PONDEROSA_TEST_BROWSER_CGROUP", true]
+  ],
+  "tests/browser/guarded-hosted-submit.test.mjs": [
+    ["ordinary hosted form verifies custom choices and committed autocomplete with the durable click", 0, 1, "flag:PONDEROSA_TEST_BROWSER_CGROUP", true],
+    ["ordinary hosted form verifies native fields with the durable click", 0, 1, "flag:PONDEROSA_TEST_BROWSER_CGROUP", true],
+    ["ordinary hosted form verifies read-only response observation with the durable click", 0, 1, "flag:PONDEROSA_TEST_BROWSER_CGROUP", true]
+  ],
+  "tests/browser/guarded-runtime-form.test.mjs": [
+    ["guarded runtime forms mediate multipart and raw uploads and fence release across restart", 0, 1, "flag:PONDEROSA_TEST_RUNTIME_FORM", true]
+  ],
+  "tests/browser/native-browser.test.mjs": [
+    ["checks 103, 104 (4 on Linux): host Chrome acts, reads the selected upload and shuts down safely", 0, 1, "chrome-desktop", "Set PONDEROSA_REGRESSION_NATIVE_BROWSER=1 with an existing host browser"],
+    ["unattended hosted navigation waits for the destination form and fills its unique control", 0, 1, "chrome", "Set PONDEROSA_REGRESSION_NATIVE_BROWSER=1 with an existing host browser"]
+  ],
+  "tests/browser/retained-custody.test.mjs": [
+    ["sealed Linux containment kills descendants outside the original process group", 0, 1, "flag:PONDEROSA_TEST_BROWSER_CGROUP", true],
+    ["the shipped Linux Chrome launcher retires its exact contained checkpoint", 0, 1, "flag:PONDEROSA_TEST_BROWSER_CGROUP", true]
+  ],
+  "tests/chats/mentionPresentation.test.mjs": [
+    ["native browser: rendered href, Open-link actions and whole-message/code copy retain exact URLs", 0, 1, "chrome", true]
+  ],
+  "tests/computer-use/engine.test.mjs": [
+    ["the real host desktop is opt-in and images reach only the admitted tool route", 0, 1, "flag:PONDEROSA_REGRESSION_COMPUTER_USE", true]
+  ],
+  "tests/computer-use/mac-browser-driver.test.mjs": [
+    ["Mac Browser keeps the exact viewer tab through synthetic MFA and reopens its leased profile", 0, 1, "other-platform:darwin", "requires authorized disposable Chrome on macOS"],
+    ["a detached target invalidates the seat and never retargets pending input", 0, 1, "other-platform:darwin", "requires macOS launcher"]
+  ],
+  "tests/files-results/real-artifact.test.mjs": [
+    ["checks 69, 70, 74, 56: real Codex reads a blind captured text artifact after its working file changes", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_CODEX", "Set PONDEROSA_REGRESSION_REAL_CODEX=1 with existing permitted Codex access"]
+  ],
+  "tests/installation-release/bundle-privacy.test.mjs": [
+    ["only the pinned upstream libvips image may retain its public build paths", 0, 1, "other-platform:darwin-arm64", true]
+  ],
+  "tests/installation-release/installed-pwa.test.mjs": [
+    ["check 109: a persistent Chromium worker replaces legacy cached assets and retains its current trusted-network build after restart", 0, 1, "flag:PONDEROSA_REGRESSION_INSTALLED_PWA", "Set PONDEROSA_REGRESSION_INSTALLED_PWA=1 and PONDEROSA_REGRESSION_BUNDLE to a disposable native bundle"]
+  ],
+  "tests/installation-release/macos-code-signing.test.mjs": [
+    ["finished macOS beta bundle gets a valid resource seal and rejects later changes", 0, 1, "other-platform:darwin", "requires macOS codesign and clang"]
+  ],
+  "tests/installation-release/retained-root-startup.test.mjs": [
+    ["Windows launcher admits existing current state through its retained parent without changing configuration or canonical content", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: absent", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: absent-boot-entry", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: absent-live", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: current", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: current-live", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: invalid", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: invalid-overflow", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: previous", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: previous-drained", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: recovery-previous", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows lost Job receipt recovery requires an exact different kernel boot: wrong-generation", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows production engine IPC starts and reopens existing disposable state with exact child transfer and graceful cleanup", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows retained-root listings have independent cursors and never follow a replacement or reparse point", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows supervisor owner distinguishes a live owner from PID reuse: current", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows supervisor owner distinguishes a live owner from PID reuse: invalid", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows supervisor owner distinguishes a live owner from PID reuse: legacy-live", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows supervisor owner distinguishes a live owner from PID reuse: previous", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows supervisor owner distinguishes a live owner from PID reuse: previous-bookmark", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"],
+    ["Windows supervisor owner distinguishes a live owner from PID reuse: reused-pid", 0, 1, "other-platform:win32", "Windows retained directory reopen regression"]
+  ],
+  "tests/memory/real-provider-recall.test.mjs": [
+    ["real Branches Codex and Claude each recall their own Chat and global facts in one managed search", 0, 1, "flag:PONDEROSA_REGRESSION_BRANCHES_REAL_MEMORY", "Set PONDEROSA_REGRESSION_BRANCHES_REAL_MEMORY=1 with permitted native Codex/Claude and qualified Chroma/models"],
+    ["real Codex and Claude each recall fresh Chat and global facts in one managed search", 0, 1, "flag:PONDEROSA_REGRESSION_REAL_MEMORY", "Set PONDEROSA_REGRESSION_REAL_MEMORY=1 with permitted native Codex/Claude and qualified Chroma/models"]
+  ],
+  "tests/organizations/portable-git-recreation.test.mjs": [
+    ["native sharing retains kernel default-ACL creation modes rather than reconstructing them from umask", 0, 1, "acl", "setfacl/default ACL capability is absent"]
+  ],
+  "tests/organizations/portable-symlink-metadata.test.mjs": [
+    ["other platforms explicitly refuse exact held symlink timestamp mutation", 0, 1, "platform:linux,darwin", true]
+  ],
+  "tests/organizations/portability.test.mjs": [
+    ["nested recovery metadata finalizes child before restrictive parent permissions", 0, 1, "root", true]
+  ],
+  "tests/providers/provider-access.test.mjs": [
+    ["Pine systemd fixture observes quick sign-in and tears down a timed-out descendant", 0, 1, "flag:PONDEROSA_TEST_SYSTEMD", true]
+  ]
+}

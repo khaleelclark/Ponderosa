@@ -2,6 +2,20 @@
   "baseline": "d12fcb42d5e92ac4b01668293669ab7bf4650f9c",
   "tests": [
     {
+      "path": "tests/browser/playwright-chat-approval.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, disposable Chats and inert Codex"
+    },
+    {
+      "path": "tests/browser/managed-browser-provider-contract.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, disposable stores and inert Codex and Claude providers"
+    },
+    {
       "path": "tests/browser/browser-preflight-fence.test.mjs",
       "feature": "browser",
       "lane": "server",
@@ -71,6 +85,14 @@
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24 and built server workspaces; controlled state and providers",
       "origin": "Settings transition scheduler reservations and exact activation lookups"
+    },
+    {
+      "path": "tests/context-recovery/live-instruction-revision.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24 and built server workspaces; isolated state and inert native Codex",
+      "origin": "Scoped operator instruction provenance and exact settings handoff"
     },
     {
       "path": "tests/chats/cold-cache-admission.test.mjs",
@@ -355,6 +377,13 @@
       "lane": "server",
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24, built server, Unix socket, owned inert process group"
+    },
+    {
+      "path": "tests/browser/install-managed-browser-policy.test.mjs",
+      "feature": "browser",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server, Unix socket, disposable store and inert providers"
     },
     {
       "oldPath": "apps/server/test/browser-control.test.mjs",
@@ -1145,6 +1174,14 @@
       "lane": "web"
     },
     {
+      "path": "tests/files-results/asset-maintenance-delivery.test.mjs",
+      "feature": "files-results",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server workspaces; disposable SQLite and controlled provider; no provider account",
+      "origin": "Section 19C exact pre-dispatch attachment-maintenance return, owner release, lost wake and uncertainty controls"
+    },
+    {
       "path": "tests/files-results/asset-resource-cleanup.test.mjs",
       "lane": "server"
     },
@@ -1189,12 +1226,28 @@
       "origin": "Production audit: bounded historical artifact metadata without losing canonical text, primary documents or authorization"
     },
     {
+      "path": "tests/context-recovery/retired-history-artifact.test.mjs",
+      "feature": "context-recovery",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built server/agents, disposable real Chroma and inert native Codex; no provider account",
+      "origin": "Assistant memory withdrawal fences automatic, passive and historical file resolution while preserving explicit current file input"
+    },
+    {
       "path": "tests/chats/receipt-batching.test.mjs",
       "feature": "chats",
       "lane": "server",
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24; admitted in-memory SQLite and built agents; no provider account",
       "origin": "UI004/UI008 bounded injection membership and exact receipt equivalence"
+    },
+    {
+      "path": "tests/chats/required-reply-lineage.test.mjs",
+      "feature": "chats",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, built agents, disposable SQLite; no provider account",
+      "origin": "PR #128 exact initial and final reply recovery preserves sibling custody"
     },
     {
       "path": "tests/chats/message-formatting.test.mjs",
@@ -2173,6 +2226,14 @@
       "moduleBase": "apps/server/package.json",
       "requirements": "Node24, current built native workspaces, inert provider fixture; no provider account",
       "origin": "Assistant workspace and editorial result coverage through native replay and restart"
+    },
+    {
+      "path": "tests/branches/moderator-followup.test.mjs",
+      "feature": "branches",
+      "lane": "server",
+      "moduleBase": "apps/server/package.json",
+      "requirements": "Node24, current built native workspaces, inert provider fixture; no provider account",
+      "origin": "Scoped operator-authorized moderator follow-up through ordinary Send"
     },
     {
       "path": "tests/chats/chat-input-evidence.test.mjs",

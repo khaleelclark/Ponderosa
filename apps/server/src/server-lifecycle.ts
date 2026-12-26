@@ -204,7 +204,7 @@ export function recoverFailedAgentCreations(input: {
 }
 
 type ServerLifecycleContext =
-  { drainEngineDiagnostics(): Promise<void> } &
+  { drainEngineDiagnostics(): Promise<void>; awaitBrowserStartupRecovery(): Promise<void> | undefined } &
   Pick<ArtifactAuthority, "projectCommunicationArtifact" | "requestArtifactAccess"> &
   Pick<EngineControlPlane,
     "drainEngineCapabilityDiscoveries" | "drainEngineModelCatalogDiscoveries" |
@@ -234,6 +234,7 @@ type ServerLifecycleContext =
     reconcileAssistantChatDeletions(): Promise<void>;
     appendWorkspace(event: { type: "project_changed"; projectId: string; action: "updated" }): unknown;
     drainAttachmentUploads(): Promise<void>;
+    drainBackgroundImports(): Promise<void>;
     applyResolvedSavedBrowserApproval(decision: DecisionDto): boolean;
     reconcileCommittedProjectDeletions(): void;
     artifactFilesystem: ReadinessCheckDto;
@@ -249,6 +250,7 @@ type ServerLifecycleContext =
     initialAgentCreations: Array<{id:string; projectId:string; agentIds:string[]}>;
     attachmentDeletionInProgress(agentId: string): boolean;
     reconcilingAssetAgentIds: Set<string>;
+    onAssetMaintenanceRelease(ownerId: string): void;
     projectBrowserGrants: Map<string, unknown>;
     browserProfiles: BrowserProfileAuthority;
     browserSessions: BrowserSessionManager;
@@ -266,6 +268,7 @@ type ServerLifecycleContext =
       allowQuarantinedAgentIds?: ReadonlySet<string>;
     }, options?: {
       yieldEvery?: number;
+      deferUnavailableProjects?: boolean;
       onProgress?(phase: "passive_requests" | "runtime_delivery", scanned: number, repaired: number): void;
       shouldContinue?(): boolean;
     }): Promise<number>;
@@ -317,6 +320,7 @@ export function registerServerLifecycle(
     initialAgentCreations,
     attachmentDeletionInProgress,
     reconcilingAssetAgentIds,
+    onAssetMaintenanceRelease,
     projectBrowserGrants,
     browserSessions,
     projectBrowserSessions,
@@ -383,17 +387,18 @@ export function registerServerLifecycle(
         if (isClosed()) return;
         const startedAt = performance.now();
         let nextLog = startedAt, lastPhase: string | undefined;
-        let scanned = 0, verifiedProjects = 0;
+        let scanned = 0, verifiedProjects = 0, pendingVerificationProjects = 0;
         const progress = (phase: string, repaired: number, totalProjects?: number) => {
           const now = performance.now();
           if (phase === lastPhase && now < nextLog) return;
           lastPhase = phase;
           nextLog = now + 5_000;
-          app.log.info({phase, scanned, repaired, verifiedProjects, totalProjects,
+          app.log.info({phase, scanned, repaired, verifiedProjects, pendingVerificationProjects, totalProjects,
             elapsedMs: Math.round(now - startedAt)}, "runtime communication projection startup progress");
         };
         const repaired = await reconcileRuntimeCommunicationProjections(undefined, {
           yieldEvery: 1,
+          deferUnavailableProjects: true,
           shouldContinue: () => !isClosed(),
           onProgress: (phase, count, repaired) => { scanned = count; progress(phase, repaired); },
         });
@@ -401,14 +406,16 @@ export function registerServerLifecycle(
         progress("verify_projects", repaired, projects.length);
         for (const project of projects) {
           if (isClosed()) break;
-          refreshCommunicationReconciliation(project.id);
-          verifiedProjects += 1;
+          const result = await refreshCommunicationReconciliation(project.id);
+          if (result === "verified") verifiedProjects += 1;
+          if (result === "pending") pendingVerificationProjects += 1;
           progress("verify_projects", repaired, projects.length);
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
         if (!isClosed()) {
           app.log.info(
-            { repaired, scanned, verifiedProjects, elapsedMs: Math.round(performance.now() - startedAt) },
+            { repaired, scanned, verifiedProjects, pendingVerificationProjects,
+              elapsedMs: Math.round(performance.now() - startedAt) },
             "runtime communication projection startup recovery completed",
           );
         }
@@ -938,11 +945,21 @@ export function registerServerLifecycle(
       }
       return uploadsByOwner.get(ownerId) ?? empty;
     };
-    const acquireAssetLease = (ownerId: string, chat: boolean) => leaseAgentAssetReconciliation(
-      chat ? conversationDeliveryLeases : agentDeliveryLeases,
-      chat ? deletingConversationIds : deletingAgentIds,
-      attachmentDeletionInProgress, reconcilingAssetAgentIds, ownerId,
-    );
+    const acquireAssetLease = (ownerId: string, chat: boolean) => {
+      const release = leaseAgentAssetReconciliation(
+        chat ? conversationDeliveryLeases : agentDeliveryLeases,
+        chat ? deletingConversationIds : deletingAgentIds,
+        attachmentDeletionInProgress, reconcilingAssetAgentIds, ownerId,
+      );
+      if (!release || chat) return release;
+      return () => {
+        release();
+        try { onAssetMaintenanceRelease(ownerId); }
+        catch (error) {
+          app.log.warn({ err:error, agentId:ownerId }, "Asset maintenance wake deferred to scheduler reconciliation");
+        }
+      };
+    };
     const associatedIds = (ownerId: string, chat: boolean) => chat
       ? store.getConversationAttachmentIds(ownerId)
       : store.getMessageAttachmentIds(ownerId);
@@ -1144,10 +1161,11 @@ export function registerServerLifecycle(
   let providerRuntimeShutdownFinalized = false;
   let shutdownBackgroundCleanupSucceeded = false;
   let attachmentUploadsDrained = false;
+  let backgroundImportsDrained = false;
   let shutdownStorageClosed = false;
   const closeShutdownStorageIfReady = (): void => {
     if (!providerRuntimeShutdownFinalized || !shutdownBackgroundCleanupSucceeded ||
-        !attachmentUploadsDrained || shutdownStorageClosed) return;
+        !attachmentUploadsDrained || !backgroundImportsDrained || shutdownStorageClosed) return;
     const startedAt = performance.now();
     app.log.info("Ponderosa shutdown storage cleanup started");
     assets.close();
@@ -1267,6 +1285,7 @@ export function registerServerLifecycle(
         app.log.info({ scope: "run" }, "Ponderosa shutdown browser cleanup completed");
       }),
       Promise.resolve().then(async () => {
+        await boundedBackgroundShutdown("managed browser startup recovery", context.awaitBrowserStartupRecovery);
         app.log.info({ scope: "project" }, "Ponderosa shutdown browser cleanup started");
         await projectBrowserSessions.closeAll("server_shutdown");
         app.log.info({ scope: "project" }, "Ponderosa shutdown browser cleanup completed");
@@ -1283,7 +1302,7 @@ export function registerServerLifecycle(
     prepareStrictShutdown();
     // Provider authority revocation is an independent barrier. No earlier
     // watcher, scheduler, push, or browser failure can skip it.
-    const [backgroundResults, providerResult, uploadResult] = await Promise.all([
+    const [backgroundResults, providerResult, importResult, uploadResult] = await Promise.all([
       finalizeBackgroundShutdown().then(
         () => ({ status: "fulfilled" as const }),
         (reason: unknown) => ({ status: "rejected" as const, reason }),
@@ -1293,7 +1312,14 @@ export function registerServerLifecycle(
         (reason: unknown) => ({ status: "rejected" as const, reason }),
       ),
       // Outside Fastify's timed preClose runner: a framework timeout cannot
-      // authorize storage closure or a clean shutdown while uploads still run.
+      // authorize storage closure while an upload or import still owns work.
+      boundedBackgroundShutdown("Agent import", context.drainBackgroundImports).then(
+        () => {
+          backgroundImportsDrained = true;
+          return { status: "fulfilled" as const };
+        },
+        (reason: unknown) => ({ status: "rejected" as const, reason }),
+      ),
       context.drainAttachmentUploads().then(
         () => {
           attachmentUploadsDrained = true;
@@ -1307,6 +1333,7 @@ export function registerServerLifecycle(
       ...backgroundFailures,
       ...(providerResult.status === "rejected" ? [providerResult.reason] : []),
       ...(uploadResult.status === "rejected" ? [uploadResult.reason] : []),
+      ...(importResult.status === "rejected" ? [importResult.reason] : []),
     ];
     if (!failures.length) {
       try { closeShutdownStorageIfReady(); }
@@ -1317,7 +1344,7 @@ export function registerServerLifecycle(
         providerRuntimeOnly?: boolean;
       };
       error.providerRuntimeOnly = backgroundFailures.length === 0 &&
-        uploadResult.status === "fulfilled" &&
+        uploadResult.status === "fulfilled" && importResult.status === "fulfilled" &&
         providerResult.status === "rejected";
       throw error;
     }

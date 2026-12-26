@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
-import {AgentStore,CoordinationV3Store} from '@ponderosa/agents';
+import {AgentStore,AssistantTaskStore,CapabilityPolicyStore,CoordinationV3Store,WorkspaceStore} from '@ponderosa/agents';
 import {CAPABILITY_IDS} from '@ponderosa/core';
 import {withFixture,until} from '../shared/fixture.mjs';
 import {inertCodex} from '../shared/inert-codex.mjs';
@@ -1787,4 +1787,970 @@ test('busy Assistant routes exact next-Run settings Send to foreground with no a
     providerRunPlan: () => ({hold: true, output: false}),
     assistantIntakeOracle: async () => { proposals++; return '{"kind":"assignment"}'; },
   });
+});
+
+for(const ordinaryCorrection of [false,true])
+test(`Assistant binds ordinary AMBER and INDIGO Requests and applies the correction to the exact builder (${ordinaryCorrection?'ordinary clarification':'explicit feedback'})`,options,t=>{
+ const amberAmount=ordinaryCorrection?'6924.40':'48008';
+ const indigoBefore=ordinaryCorrection?'11100.40':'19292';
+ const indigoAmount=ordinaryCorrection?'11110.40':'19303';
+ const addition=ordinaryCorrection?10:11;
+ const clarification='Which worksheet should change?';
+ let store, assistantId, confirmationPlan, creationPlan, reportPlan;
+ const webDist=process.env.PONDEROSA_TEST_AMBER_INDIGO_WEB_DIST;
+ return withFixture(t,async f=>{
+  const app=await assistant(f), route='/api/branches/assistant/tasks';
+  assistantId=app.agentId;
+  const headers={'x-ponderosa-assistant':app.agentId};
+  const request=id=>new CoordinationV3Store(store.sqlite).getRequest(id);
+  const complete=(agent,text)=>f.plans.set(agent,[{output:false,run:async session=>
+   f.ok(await f.tool(session,'ponderosa_update_request',{text}))}]);
+  const rows=[];
+  const queuedText='Task queued for the worksheet.';
+  const queueMessage=(taskId,instructionRevision,text=queuedText)=>({
+   intent:'direct_to_user',messagePurpose:'progress',text,taskProgress:{taskId,instructionRevision,milestone:'queued'},
+  });
+  for(const name of ['AMBER','INDIGO']){
+   const chat=await f.createChat(name);
+   let worker=name==='AMBER'?undefined:await f.createIdleAgent(chat,name+' builder');
+   const reviewer=await f.createIdleAgent(chat,name+' reviewer');
+   if (worker) f.plans.set(worker.id,[{hold:true}]);
+   const text='Build '+name+' ('+randomUUID()+')';
+   let input, created=false, createError;
+   creationPlan={text,plan:{output:false,run:async session=>{
+    try {
+     await until(()=>input,'saved origin for '+name);
+     const call=body=>f.tool(session,'ponderosa_assistant_task',body);
+     const {task}=f.ok(await call({operation:'create',assignment:{
+      communicationEventId:input.communicationEventId,outcome:'Build '+name,acceptanceCriteria:['Check the exact total'],
+     }}));
+     const start=(agent,taskAssignment)=>f.tool(session,'ponderosa_workspace_start_work',{chatId:chat.id,
+      ...(agent ? {agentId:agent.id} : {title:name+' builder',engine:'codex'}),
+      ...(taskAssignment?{taskAssignment}:{}),
+      text:(agent?.id===reviewer.id?'Review ':'Build ')+name,idempotencyKey:randomUUID()});
+     const premature=await f.tool(session,'ponderosa_message',queueMessage(task.id,1));
+     assert.equal(premature.status,409,'A saved Task alone is not proof of dispatch');
+     assert.match(premature.body.error,/committed Task admission/);
+     const primary=f.ok(await start(worker,name==='AMBER'?{taskId:task.id,revision:task.revision,role:'builder'}:undefined));
+     const review=f.ok(await start(reviewer,name==='INDIGO'?{taskId:task.id,revision:task.revision,role:'reviewer'}:undefined));
+     if(name==='AMBER')assert.equal(primary.taskAssignment.instructionRevision,1);
+     else assert.equal(review.taskAssignment.role,'reviewer');
+     worker ??= store.getAgent(primary.agentId);
+     assert.notEqual(primary.projectId,app.projectId);
+     assert.equal(request(primary.requestId).requesterAgentId,undefined);
+     for(const req of [primary,review])f.ok(await call({operation:'watch',taskId:task.id,watch:{
+      target:{kind:'request',id:req.requestId},event:'terminal',commitment:'follow_through',
+     }}));
+     const get=()=>call({operation:'get',taskId:task.id}).then(f.ok).then(x=>x.task);
+     const bind=async (req,assignmentRole)=>call({operation:'bindAssignment',taskId:task.id,
+      revision:(await get()).revision,workspaceActionId:req.actionId,assignmentRole,
+      ...(name==='AMBER' && req===primary && assignmentRole==='builder'?{temporary:true}:{})});
+     assert.equal((await bind({actionId:randomUUID()},'builder')).status,409);
+     const bound=f.ok(await bind(primary,'builder')).task;
+     const builder=bound.assignments.find(item=>item.role==='builder');
+     assert.equal(builder.requestId,primary.requestId);
+     assert.equal(builder.destinationProjectId,chat.projectId);
+     assert.equal((await bind(review,'builder')).status,409);
+     if(name==='INDIGO')f.ok(await bind(review,'reviewer'));
+     assert.equal((await bind(primary,'reviewer')).status,409);
+     const queued=f.ok(await f.tool(session,'ponderosa_message',queueMessage(task.id,1)));
+     rows.push({taskId:task.id,worker,reviewer,chat,primary,review,queued:queued.eventId});
+     f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Work assigned.'}));
+    } catch(error){createError=error;}
+    finally{created=true;}
+   }}};
+   input=f.ok(await f.api('POST','/api/branches/engine/agents/'+app.agentId+'/messages',{text,idempotencyKey:randomUUID()}));
+   await until(()=>created,'ordinary human assignment Run for '+name);
+   if(createError)throw createError;
+  }
+  const load=()=>f.api('GET',route,undefined,headers).then(f.ok).then(result=>result.tasks);
+  const [amber,indigo]=rows;
+  for(const row of rows) {
+   await until(()=>request(row.review.requestId)?.state==='completed','original cross-chat reviewer completion');
+   await f.settled(row.reviewer.id);
+  }
+  await f.settled(amber.worker.id);
+  await until(()=>f.turns.some(turn=>turn.agentId===indigo.worker.id),'active INDIGO builder');
+  const indigoSession=f.sessions.get(indigo.worker.id);
+  const before=await load();
+  complete(indigo.worker.id,`INDIGO revised total ${indigoAmount}, addition applied once.`);
+  const input={text:'For INDIGO only, add 11 once',idempotencyKey:'indigo-add-11-once',revision:before.find(item=>item.id===indigo.taskId).revision};
+  const endpoint=route+'/'+indigo.taskId+'/feedback';
+  const capabilityPath='/api/conversations/'+amber.chat.id+'/capabilities';
+  const amberRevision=before.find(item=>item.id===amber.taskId).revision;
+  await restrict(f,capabilityPath,[CAPABILITY_IDS.workspaceStartWork]);
+  assert.equal((await f.api('POST',route+'/'+amber.taskId+'/feedback',{
+   text:'Apply an unauthorized AMBER correction',idempotencyKey:'restricted-amber',revision:amberRevision,
+  },headers)).status,403,'revoked workspace work capability');
+  assert.equal((await load()).find(item=>item.id===amber.taskId).revision,amberRevision);
+  await restrict(f,capabilityPath,[]);
+  const updated=ordinaryCorrection?await (async()=>{
+   let sourceId;
+   await humanReply('Add ten to that one.',async(session,input)=>{
+    sourceId=input.communicationEventId;
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:clarification,
+     assistantCorrectionSourceEventId:sourceId,
+     assistantCorrectionChoices:rows.map((row,index)=>({taskId:row.taskId,
+      revision:before.find(item=>item.id===row.taskId).revision,label:index?'INDIGO':'AMBER'}))}));
+   });
+   return humanReply('INDIGO',async(session,input)=>{
+    const command={operation:'correct',taskId:indigo.taskId,
+     revision:before.find(item=>item.id===indigo.taskId).revision,sourceEventId:sourceId};
+    const applied=f.ok(await f.tool(session,'ponderosa_assistant_task',command));
+    assert.equal(applied.correction.resolution.answerId,input.communicationEventId);
+    const replay=f.ok(await f.tool(session,'ponderosa_assistant_task',command));
+    assert.equal(replay.replayed,true);
+    assert.equal(replay.correction.requestId,applied.correction.requestId);
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'INDIGO correction recorded.'}));
+    return applied.task;
+   });
+  })():f.ok(await f.api('POST',endpoint,input,headers)).task;
+  const receipt=updated.corrections.at(-1);
+  assert.ok(receipt.requestId,receipt.reason);
+  assert.equal(request(receipt.requestId).recipientAgentId,indigo.worker.id);
+  assert.equal(request(receipt.requestId).conversationId,indigo.chat.id);
+  assert.equal(request(receipt.requestId).payload.assistantTaskRevision,receipt.revision);
+  if(!ordinaryCorrection)assert.equal(f.ok(await f.api('POST',endpoint,input,headers)).task.corrections.length,1);
+  assert.equal((await load()).find(item=>item.id===amber.taskId).revision,before.find(item=>item.id===amber.taskId).revision);
+  assert.match(receipt.status,/queued_for_handoff/);
+  assert.equal(f.steers.some(event=>event.agentId===indigo.worker.id),false);
+  f.ok(await f.tool(indigoSession,'ponderosa_update_request',{requestId:indigo.primary.requestId,text:`INDIGO original total ${indigoBefore}.`}));
+  indigoSession.finish();
+  const builderVersion=await until(()=>{
+   const current=request(receipt.requestId);
+   return current?.state==='completed'&&current.version;
+  },'exact INDIGO corrected result');
+  const call=(session,body)=>f.tool(session,'ponderosa_assistant_task',body);
+  const get=(session,row)=>call(session,{operation:'get',taskId:row.taskId}).then(f.ok);
+  const patch=async(session,row,data)=>{
+   const {task}=await get(session,row);
+   return call(session,{operation:'update',taskId:task.id,revision:task.revision,patch:data});
+  };
+  let initialReview,correctedReview,earlierAmberReceipt,earlierAmberDetails;
+  await run(f,store,app,async session=>{
+   const duplicate=f.ok(await f.tool(session,'ponderosa_message',queueMessage(amber.taskId,1)));
+   assert.equal(duplicate.eventId,amber.queued);
+   assert.equal(duplicate.replayed,true);
+   assert.notEqual(amber.queued,indigo.queued,'Identical authored text can describe distinct Task milestones');
+   const stale=await f.tool(session,'ponderosa_message',queueMessage(indigo.taskId,1));
+   assert.equal(stale.status,409,'An archived instruction cannot acquire new progress');
+   const next=f.ok(await f.tool(session,'ponderosa_message',queueMessage(indigo.taskId,receipt.revision)));
+   assert.notEqual(next.eventId,indigo.queued,'A distinct instruction revision has its own milestone');
+   indigo.correctedQueue=next.eventId;
+  });
+  complete(indigo.reviewer.id,JSON.stringify({accepted:false,reason:'Retain the original total in the evidence.'}));
+  await run(f,store,app,async session=>{
+   assert.equal((await patch(session,indigo,{resultEvidence:{requestId:receipt.requestId,version:builderVersion}})).status,409,
+    'corrected output is not final before the independent review');
+   const {task}=await get(session,indigo);
+   assert.equal((await call(session,{operation:'reviewCorrection',taskId:task.id,revision:task.revision,reviewerAgentId:indigo.worker.id})).status,409);
+   correctedReview=f.ok(await call(session,{operation:'reviewCorrection',taskId:task.id,revision:task.revision,reviewerAgentId:indigo.reviewer.id})).receipt.reviewRequestId;
+   const saved=f.ok(await patch(session,amber,{resultEvidence:{requestId:amber.primary.requestId,version:request(amber.primary.requestId).version}})).task;
+   assert.equal(saved.resultVerification.sources.length,1,'builder-only verification existed before the human required review');
+   earlierAmberReceipt=saved.resultVerification.receiptId;
+   earlierAmberDetails=store.sqlite.prepare('SELECT details_json FROM assistant_tasks WHERE id=?')
+    .get(amber.taskId).details_json;
+   assert.ok(earlierAmberReceipt);
+   const blocked = await f.tool(session,'ponderosa_message',{
+    intent:'direct_to_user',text:'Both totals are ready.',taskResults:[
+     {taskId:amber.taskId,receipt:saved.resultVerification.receiptId},
+     {taskId:indigo.taskId,receipt:'not-yet-reviewed'},
+    ],
+   });
+   assert.equal(blocked.status,409,'the blocked sibling prevents partial combined publication');
+   assert.deepEqual((await get(session,amber)).deliveries,[]);
+   assert.deepEqual((await get(session,indigo)).deliveries,[]);
+  });
+  assert.equal(request(correctedReview).payload.reviewedRequestId,receipt.requestId);
+  assert.equal(request(correctedReview).payload.reviewedRequestVersion,builderVersion);
+  await until(()=>request(correctedReview)?.state==='completed','native correction review');
+  await f.settled(indigo.reviewer.id);
+  complete(indigo.worker.id,`INDIGO ${indigoBefore} + ${addition} = ${indigoAmount}, verified once.`);
+  let rework,finalReview;
+  await run(f,store,app,async session=>{
+   const {task}=await get(session,indigo);
+   assert.equal(task.corrections.at(-1).reviewState,'changes_required');
+   assert.equal((await patch(session,indigo,{state:'completed'})).status,409);
+   rework=f.ok(await call(session,{operation:'reworkCorrection',taskId:task.id,revision:task.revision,reviewRequestId:correctedReview})).receipt.requestId;
+  });
+  const reworked=await until(()=>request(rework)?.state==='completed'&&request(rework),'rework output for exact instruction');
+  assert.equal(reworked.recipientAgentId,indigo.worker.id);
+  assert.equal(reworked.payload.assistantTaskRevision,receipt.revision);
+  complete(indigo.reviewer.id,JSON.stringify({accepted:true}));
+  await run(f,store,app,async session=>{
+   const {task}=await get(session,indigo);
+   finalReview=f.ok(await call(session,{operation:'reviewCorrection',taskId:task.id,revision:task.revision,reviewerAgentId:indigo.reviewer.id})).receipt.reviewRequestId;
+  });
+  await until(()=>request(finalReview)?.state==='completed','accepted exact corrected result');
+  await f.reopen();
+  if(ordinaryCorrection)assert.equal((await load()).find(item=>item.id===indigo.taskId).corrections.length,1);
+  else assert.equal(f.ok(await f.api('POST',endpoint,input,headers)).task.corrections.length,1,'source replay after restart');
+  let confirmation,confirmed=false,confirmationError;
+  confirmationPlan={output:false,run:async session=>{
+   try {
+    await until(()=>confirmation,'durable foreground confirmation receipt');
+    for(const row of rows){
+     const {task}=await get(session,row);
+     const result=f.ok(await call(session,{operation:'confirmReview',taskId:task.id,revision:task.revision,
+      sourceEventId:confirmation.communicationEventId})).task;
+     assert.equal(result.reviewConfirmation.sourceEventId,confirmation.communicationEventId);
+     assert.equal(result.reviewConfirmation.instructionRevision,task.instructionRevision);
+    }
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Review confirmation recorded.'}));
+   } catch(error){confirmationError=error;}
+   finally{confirmed=true;}
+  }};
+  confirmation=f.ok(await f.api('POST','/api/branches/engine/agents/'+app.agentId+'/messages',{
+   text:'I confirm review for AMBER and INDIGO.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>confirmed,'exact shared human confirmation');
+  if(confirmationError)throw confirmationError;
+  await f.reopen();
+  complete(amber.reviewer.id,JSON.stringify({accepted:true}));
+  await run(f,store,app,async session=>{
+   const {task,deliveries}=await get(session,amber);
+   assert.equal(task.reviewConfirmation.sourceEventId,confirmation.communicationEventId);
+   assert.equal(task.reviewConfirmation.instructionRevision,1);
+   assert.equal(task.assignments.some(item=>item.role==='reviewer'),false);
+   assert.deepEqual(deliveries,[]);
+   const evidence=task.evidence.find(item=>item.referenceId===amber.primary.requestId&&item.state==='completed');
+   assert.ok(evidence);
+   const publication=await call(session,{operation:'notify',taskId:task.id,evidenceId:evidence.id,text:task.result});
+   assert.equal(publication.status,409,'the earlier builder-only verification cannot publish after confirmation');
+   assert.equal(task.resultVerification,undefined);
+   assert.equal((await patch(session,amber,{resultEvidence:{requestId:amber.primary.requestId,version:request(amber.primary.requestId).version}})).status,409);
+   assert.equal((await patch(session,amber,{state:'completed'})).status,409);
+   const progressed=f.ok(await patch(session,amber,{progress:'Waiting for independent review.'})).task;
+   assert.equal(progressed.reviewConfirmation.instructionRevision,1);
+   assert.equal(progressed.resultVerification,undefined);
+   const bound=f.ok(await call(session,{operation:'bindAssignment',taskId:task.id,revision:progressed.revision,
+    workspaceActionId:amber.review.actionId,assignmentRole:'reviewer'})).task;
+   assert.equal((await call(session,{operation:'reviewAssignment',taskId:task.id,revision:bound.revision,
+    reviewerAgentId:amber.worker.id})).status,409);
+   initialReview=f.ok(await call(session,{operation:'reviewAssignment',taskId:task.id,revision:bound.revision,
+    reviewerAgentId:amber.reviewer.id})).task.assignments.at(-1).requestId;
+  });
+  const reviewed=await until(()=>request(initialReview)?.state==='completed'&&request(initialReview),'exact AMBER review after confirmation');
+  assert.equal(reviewed.payload.reviewedRequestId,amber.primary.requestId);
+  assert.equal(reviewed.payload.reviewedRequestVersion,request(amber.primary.requestId).version);
+  const verified=[];
+  await run(f,store,app,async session=>{
+   for(const [row,workerRequest,reviewRequest] of [[amber,amber.primary.requestId,initialReview],[indigo,rework,finalReview]]){
+    const result=f.ok(await patch(session,row,{resultEvidence:{requestId:workerRequest,version:request(workerRequest).version}})).task;
+    const ver=result.resultVerification;
+    assert.equal(ver.instructionRevision,row===amber?1:receipt.revision);
+    assert.deepEqual(ver.sources,[workerRequest,reviewRequest].map(id=>`request:${id}:${request(id).version}`).sort());
+    const progress=f.ok(await patch(session,row,{progress:'Both original and review receipts checked.'})).task;
+    assert.deepEqual(progress.resultVerification,ver,'progress does not change the instruction receipt');
+    assert.equal((await patch(session,row,{state:'completed'})).status,409,'publication still gates closure');
+    const {taskResultRef}=await get(session,row);
+    assert.deepEqual(taskResultRef,{taskId:row.taskId,receipt:ver.receiptId});
+    verified.push({row,workerRequest,ver,taskResultRef});
+   }
+  });
+  const reportText=ordinaryCorrection?'AMBER and INDIGO totals are independently verified. Combined total $18,034.80.':
+   'AMBER and INDIGO totals are independently verified.';
+  const taskResults=verified.map(({taskResultRef})=>taskResultRef);
+  let sentReport;
+  async function humanReply(text,callback){
+   let input;
+   const done=Promise.withResolvers();
+   reportPlan={text,plan:{output:false,run:async session=>{
+    try {
+     await until(()=>input,'durable human report request');
+     done.resolve(await callback(session,input));
+    } catch(error){done.reject(error);}
+   }}};
+   input=f.ok(await f.api('POST','/api/branches/engine/agents/'+app.agentId+'/messages',
+    {text,idempotencyKey:randomUUID()}));
+   return done.promise;
+  }
+  const lateText='Late support result: the worksheet is still open.';
+  const supportRow=ordinaryCorrection?amber:indigo;
+  const supportRevision=ordinaryCorrection?1:verified[1].ver.instructionRevision;
+  const supportChat=await f.createChat('Late supporting work');
+  const support=await f.createIdleAgent(supportChat,'Late supporting worker');
+  f.plans.set(support.id,[{hold:true}]);
+  const supportRequest=await run(f,store,app,async session=>{
+   const {task}=await get(session,supportRow);
+   const work=f.ok(await f.tool(session,'ponderosa_workspace_start_work',{
+    chatId:supportChat.id,agentId:support.id,text:'Send supporting notes later.',idempotencyKey:randomUUID(),
+    taskAssignment:{taskId:task.id,revision:task.revision,role:'support'},
+   }));
+   assert.equal(work.taskAssignment.instructionRevision,supportRevision);
+   return work.requestId;
+  });
+  let pendingDecision;
+  const published=await humanReply('Publish one combined report for AMBER and INDIGO.',async(session,input)=>{
+   const report=sentReport={intent:'direct_to_user',text:reportText,taskResults,taskResultsReplySourceEventId:input.communicationEventId};
+   const obligation=()=>store.sqlite.prepare(`SELECT state,satisfied_communication_id
+    FROM required_reply_obligations WHERE source_activation_id=?`).get(input.deliveryId);
+   const message=body=>f.tool(session,'ponderosa_message',body);
+   const refusals=[];
+   for(const wrongKey of ['verificationReceiptId','receiptId']){
+    const failure=await message({...report,taskResults:taskResults.map(({taskId,receipt})=>({taskId,[wrongKey]:receipt}))});
+    assert.equal(failure.status,400);
+    assert.match(failure.body.error,/\{taskId, receipt\}/);
+    refusals.push(failure);
+   }
+   const requestResults=verified.map(({workerRequest})=>({requestId:workerRequest,version:request(workerRequest).version}));
+   const wrongShape=await message({intent:'direct_to_user',text:reportText,
+    terminalResults:[{...requestResults[0],taskId:amber.taskId}]});
+   assert.equal(wrongShape.status,400);
+   assert.match(wrongShape.body.error,/taskResults/);
+   const wrongRoute=await message({intent:'direct_to_user',text:reportText,terminalResults:requestResults});
+   assert.equal(wrongRoute.status,409);
+   assert.match(wrongRoute.body.error,/taskResultRef into taskResults/);
+   assert.notEqual(earlierAmberReceipt,taskResults[0].receipt);
+   const stale=await message({...report,taskResults:[{taskId:amber.taskId,receipt:earlierAmberReceipt},taskResults[1]]});
+   assert.equal(stale.status,409);
+   assert.match(stale.body.error,/receipt changed/);
+   const wrongSource=await message({...report,taskResultsReplySourceEventId:confirmation.communicationEventId});
+   assert.equal(wrongSource.status,409);
+   assert.match(wrongSource.body.error,/exact current/);
+   assert.equal((await message({...report,messagePurpose:'progress'})).status,400);
+   const progressBody={intent:'direct_to_user',messagePurpose:'progress',text:'I am preparing the combined report.',idempotencyKey:'combined-progress'};
+   const progress=f.ok(await message(progressBody));
+   const progressReplay=f.ok(await message(progressBody));
+   assert.equal(progressReplay.eventId,progress.eventId);
+   assert.equal(progressReplay.replayed,true);
+   const question={mode:'text',question:'Which format should be used for the next sample?',blocking:false,
+    idempotencyKey:'unrelated-format-question'};
+   pendingDecision=f.ok(await f.tool(session,'ponderosa_decision',question));
+   assert.equal(f.ok(await f.tool(session,'ponderosa_decision',question)).id,pendingDecision.id);
+
+   assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
+   const policyPath='/api/conversations/'+indigo.chat.id+'/capabilities';
+   await restrict(f,policyPath,[CAPABILITY_IDS.workspaceRead]);
+   try {
+    assert.equal((await get(session,indigo)).taskResultRef,undefined);
+    assert.deepEqual((await get(session,amber)).taskResultRef,taskResults[0]);
+    const denied=await message(report);
+    assert.equal(denied.status,409,'prepared coverage cannot be submitted after destination read revocation');
+   } finally { await restrict(f,policyPath,[]); }
+   for(const {row,taskResultRef} of verified){
+    const readback=await get(session,row);
+    assert.deepEqual(readback.taskResultRef,taskResultRef);
+    assert.deepEqual(readback.deliveries,[]);
+    assert.ok(['open','waiting'].includes(readback.task.state));
+   }
+   assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
+   t.diagnostic(JSON.stringify({wrongField:refusals[0],wrongShape,wrongRoute,stale,wrongSource,progress:progress.eventId}));
+   // Advance the selected Task's version after the outer receipt read but before commit.
+   const originalVerify=AssistantTaskStore.prototype.verifiedResultKey;
+   let advanced=false;
+   AssistantTaskStore.prototype.verifiedResultKey=function(task, source) {
+    const key=originalVerify.call(this,task,source);
+    if (!advanced && task.id===indigo.taskId && key && !store.sqlite.inTransaction) {
+     advanced=true;
+     this.update({agentId:task.agentId,projectId:task.projectId,conversationId:task.conversationId},
+      task.id,task.revision,{progress:'Independent review completed before publication.'});
+    }
+    return key;
+   };
+   try {
+    const stale=await message(report);
+    assert.ok(advanced);
+    assert.equal(stale.status,409);
+    assert.match(stale.body.error,/changed before publication/);
+    assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
+   } finally {
+    AssistantTaskStore.prototype.verifiedResultKey=originalVerify;
+   }
+   // Stage two genuine Task snapshots already written by the fixture's native tools.
+   // The older one was accepted before the operator requested independent review.
+   const selectAmber=()=>store.sqlite.prepare('SELECT revision,details_json FROM assistant_tasks WHERE id=?').get(amber.taskId);
+   const latestAmber=selectAmber();
+   const swap=store.sqlite.prepare('UPDATE assistant_tasks SET details_json=?,revision=revision+1 WHERE id=? AND revision=?');
+   assert.equal(swap.run(earlierAmberDetails,amber.taskId,latestAmber.revision).changes,1);
+   const oldRef=(await get(session,amber)).taskResultRef;
+   assert.deepEqual(oldRef,{taskId:amber.taskId,receipt:earlierAmberReceipt});
+   const original=AssistantTaskStore.prototype.verifiedResultKey;
+   let readBeforeCommit;
+   AssistantTaskStore.prototype.verifiedResultKey=function(task,source){
+    const key=original.call(this,task,source);
+    if (!readBeforeCommit && task.id===amber.taskId && key && !store.sqlite.inTransaction) {
+     assert.equal(task.resultVerification.receiptId,earlierAmberReceipt);
+     assert.equal(swap.run(latestAmber.details_json,task.id,task.revision).changes,1);
+     readBeforeCommit={oldVersion:task.revision,newVersion:selectAmber().revision};
+    }
+    return key;
+   };
+   let raced;
+   try {
+    raced=await message({...report,taskResults:[oldRef,taskResults[1]]});
+   } finally {
+    AssistantTaskStore.prototype.verifiedResultKey=original;
+    if (!readBeforeCommit) swap.run(latestAmber.details_json,amber.taskId,selectAmber().revision);
+   }
+   assert.ok(readBeforeCommit,'Both real receipts crossed the outer-selection / immediate-transaction boundary');
+   assert.equal(readBeforeCommit.newVersion,readBeforeCommit.oldVersion+1);
+   assert.equal(raced.status,409);
+   assert.match(raced.body.error,/receipt changed/u);
+   assert.deepEqual(obligation(),{state:'pending',satisfied_communication_id:null});
+   const coverage=(...refs)=>store.sqlite.prepare(
+    'SELECT COUNT(*) AS count FROM assistant_report_sources WHERE speaker_agent_id=? AND source_key IN (SELECT value FROM json_each(?))',
+   ).get(app.agentId,JSON.stringify(refs.map(({taskId,receipt})=>'task-result:'+taskId+':'+receipt))).count;
+   assert.equal(coverage(oldRef,...taskResults),0);
+   const newest=await get(session,amber);
+   assert.deepEqual(newest.taskResultRef,taskResults[0]);
+   assert.ok(newest.task.resultVerification.sources.length>=2,'Newest result includes independent review evidence');
+   assert.equal(request(amber.primary.requestId).state,'completed','Original builder evidence remains readable');
+   t.diagnostic(JSON.stringify({receiptRace:true,oldRef,newRef:newest.taskResultRef,
+    ...readBeforeCommit,reply:obligation().state,staleCoverage:coverage(oldRef),status:raced.status}));
+
+   const first=f.ok(await f.tool(session,'ponderosa_message',report));
+   const replay=f.ok(await f.tool(session,'ponderosa_message',{...report,text:'Retry the same exact receipts.'}));
+   assert.equal(replay.eventId,first.eventId);
+   assert.equal(replay.replayed,true);
+   assert.deepEqual(obligation(),{state:'satisfied',satisfied_communication_id:first.eventId});
+   return first;
+  });
+  const archivePaths=taskResults.map(({taskId,receipt})=>route+'/'+encodeURIComponent(taskId)+'/receipts/'+encodeURIComponent(receipt));
+  const oldReceiptText=f.ok(await f.api('GET',archivePaths[1]));
+  assert.equal((await f.api('GET',route+'/'+encodeURIComponent(amber.taskId)+'/receipts/'+taskResults[1].receipt)).status,404);
+  await restrict(f,'/api/conversations/'+indigo.chat.id+'/capabilities',[CAPABILITY_IDS.workspaceRead]);
+  try { assert.equal((await f.api('GET',archivePaths[1])).status,404); }
+  finally { await restrict(f,'/api/conversations/'+indigo.chat.id+'/capabilities',[]); }
+  async function rejectLateSupport(currentRevision) {
+   const lateSession=await until(()=>f.sessions.get(support.id),'held support worker');
+   f.ok(await f.tool(lateSession,'ponderosa_update_request',{text:lateText}));
+   lateSession.finish();
+   await until(()=>request(supportRequest)?.state==='completed','separate late native worker result');
+   await run(f,store,app,async session=>{
+    const {task}=await get(session,supportRow);
+    assert.ok(['open','waiting'].includes(task.state),'window before Task closure');
+    assert.equal(task.instructionRevision,currentRevision);
+    assert.equal(task.assignments.find(row=>row.requestId===supportRequest).instructionRevision,supportRevision);
+    const evidence=task.evidence.find(item=>item.referenceId===supportRequest && item.state==='completed');
+    assert.ok(evidence);
+    const eventId='assistant-watch-update:'+evidence.id;
+    const communication=()=>new CoordinationV3Store(store.sqlite).runtimeCommunication(eventId);
+    assert.equal(communication(),undefined);
+    const refused=await call(session,{operation:'notify',taskId:task.id,evidenceId:evidence.id,text:lateText});
+    assert.equal(refused.status,409);
+    assert.match(refused.body.error,/historical watch evidence/);
+    assert.equal(communication(),undefined,'late update must not enter the canonical outbox');
+    t.diagnostic(JSON.stringify({supportRequest,supportRevision,currentRevision,noticeStatus:refused.status,newCommunication:0}));
+    if(ordinaryCorrection){
+     const exact=task.evidence.find(item=>item.referenceId===amber.primary.requestId&&item.state==='completed');
+     const replay=f.ok(await call(session,{operation:'notify',taskId:task.id,evidenceId:exact.id,text:task.result}));
+     assert.equal(replay.communicationEventId,published.eventId);
+     assert.equal(replay.replayed,true);
+    }
+   });
+  }
+  if(ordinaryCorrection)await rejectLateSupport(supportRevision);
+  await run(f,store,app,async session=>{
+   for(const {row,ver} of verified){
+    const {task,deliveries,taskResultRef}=await get(session,row);
+    assert.equal(taskResultRef,undefined);
+    assert.equal(deliveries[0].communicationEventId,published.eventId);
+    assert.deepEqual(task.resultVerification,ver);
+    assert.equal(f.ok(await patch(session,row,{state:'completed'})).task.state,'completed');
+   }
+   assert.equal((await call(session,{operation:'retireWorker',taskId:indigo.taskId,workerAgentId:indigo.worker.id})).status,404);
+   const retired=f.ok(await call(session,{operation:'retireWorker',taskId:amber.taskId,workerAgentId:amber.worker.id}));
+   assert.equal(retired.workerAgentId,amber.worker.id);
+   assert.equal(request(amber.primary.requestId).state,'completed','retirement retains native result history');
+  });
+  if(ordinaryCorrection)await f.reopen();
+  const recap=await humanReply('Please summarize those results again.',async(session,input)=>{
+   const late=f.ok(await f.tool(session,'ponderosa_message',
+    queueMessage(amber.taskId,1,'The worksheet is still open.')));
+   assert.equal(late.eventId,amber.queued);
+   assert.equal(late.replayed,true,'A final cannot be followed by a replacement of the canonical queued milestone');
+   const reopened=f.ok(await f.tool(session,'ponderosa_message',sentReport));
+   assert.equal(reopened.eventId,published.eventId);
+   assert.equal(reopened.replayed,true);
+   assert.equal(store.sqlite.prepare('SELECT state FROM required_reply_obligations WHERE source_activation_id=?').pluck()
+    .get(input.deliveryId),'pending');
+   for(const {row} of verified)assert.equal((await get(session,row)).task.state,'completed');
+   return f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Recap: AMBER and INDIGO are complete.'}));
+  });
+  assert.notEqual(recap.eventId,published.eventId);
+  const detail=await f.detail(app.agentId,'/api/branches/engine');
+  const report=detail.messages.filter(item=>item.text.startsWith(reportText));
+  assert.equal(report.length,1);
+  assert.ok(report[0].text.includes(amberAmount));
+  assert.ok(report[0].text.includes(indigoAmount));
+  if(ordinaryCorrection){
+   const questions=store.sqlite.prepare(`SELECT id,json_extract(payload_json,'$.assistantCorrectionChoices') choices
+    FROM runtime_communications WHERE project_id=? AND json_extract(payload_json,'$.assistantCorrectionSourceEventId')=?`)
+    .all(app.projectId,receipt.sourceId);
+   assert.equal(questions.length,1);
+   assert.equal(questions[0].id,receipt.resolution.questionId);
+   assert.deepEqual(JSON.parse(questions[0].choices).map(choice=>choice.taskId),rows.map(row=>row.taskId));
+   t.diagnostic(JSON.stringify({clarifications:questions.length,corrections:1,selected:'INDIGO',amberAmount,indigoAmount,
+    combinedTotal:'18034.80',reports:report.length}));
+  }
+  for(const {row} of verified)assert.ok(report[0].text.includes('#assistant-task='+row.taskId));
+  assert.equal(detail.messages.filter(item=>item.text==='Recap: AMBER and INDIGO are complete.').length,1);
+  assert.equal(detail.messages.filter(item=>item.text==='I am preparing the combined report.').length,1);
+  assert.deepEqual(detail.messages.filter(item=>item.text===queuedText).map(item=>item.communicationEventId).sort(),
+   [amber.queued,indigo.queued,indigo.correctedQueue].sort());
+  assert.equal(detail.messages.some(item=>item.text==='The worksheet is still open.'),false);
+  t.diagnostic(JSON.stringify({report:published.eventId,recap:recap.eventId,
+   tasks:verified.map(({row,ver})=>({task:row.taskId,sources:ver.sources,revision:ver.instructionRevision}))}));
+  assert.equal(detail.messages.some(item=>item.text.includes(lateText)),false);
+  const later=(await load()).find(item=>item.id===indigo.taskId);
+  const amended=f.ok(await f.api('POST',endpoint,{
+   text:'For INDIGO only, recheck the total against the new sheet.',idempotencyKey:'indigo-new-sheet',revision:later.revision,
+  },headers)).task;
+  const currentRevision=amended.corrections.at(-1).revision;
+  assert.ok(currentRevision>receipt.revision);
+  if(!ordinaryCorrection)await rejectLateSupport(currentRevision);
+  await f.reopen();
+  const historical=(await load()).find(item=>item.id===supportRow.taskId).evidenceLinks.find(link=>
+   link.label.startsWith('Historical watch evidence') && new URL(link.href,'http://localhost').searchParams.get('focus')==='request:'+supportRequest);
+  assert.ok(historical,'the exact historic Request stays inspectable after reopen');
+  assert.deepEqual(f.ok(await f.api('GET',archivePaths[1])),oldReceiptText,'saved receipt stays exact after revision and reopen');
+  if(webDist){
+   const {chromium}=createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
+   const origin=await f.listen();
+   const browser=await chromium.launch({executablePath:process.env.PONDEROSA_BROWSER_EXECUTABLE??'/usr/bin/google-chrome',headless:true});
+   try {
+    const context=await browser.newContext({serviceWorkers:'block',
+     viewport:{width:Number(process.env.TEST_WIDTH??1365),height:800}});
+    await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    const tabs=await Promise.all([context.newPage(),context.newPage()]);
+    const question=tab=>tab.getByRole('region',{name:'Chat Questions',exact:true})
+     .locator('details[id="decision:'+pendingDecision.id+'"]');
+    const check=async tab=>{
+     const message=tab.locator('.chat-message-frame').filter({hasText:reportText});
+     await message.waitFor({timeout:8000});
+     await tab.locator('.chat-scroll-region:not([aria-busy=true])').waitFor({timeout:8000});
+     assert.equal(await message.count(),1);
+     assert.equal(await message.getByRole('link',{name:'Verified Task evidence'}).count(),2);
+     const milestones=tab.locator('.chat-message-frame').filter({hasText:queuedText});
+     const older=tab.getByRole('button',{name:/Load Older (Messages|History)/u});
+     if (await milestones.count()<3 && await older.isVisible()) await older.click();
+     await milestones.nth(2).waitFor({state:'attached',timeout:8000});
+     assert.equal(await milestones.count(),3);
+     assert.equal(await tab.locator('.chat-message-frame').filter({hasText:'The worksheet is still open.'}).count(),0);
+     const row=question(tab);
+     await row.waitFor();
+     assert.equal(await row.count(),1);
+     assert.equal(await row.getByRole('button',{name:'Answer',exact:true}).isEnabled(),true);
+    };
+    await Promise.all(tabs.map(tab=>tab.goto(origin+'/assistant')));
+    await Promise.all(tabs.map(check));
+    await tabs[0].reload();
+    await check(tabs[0]);
+    const archived=tabs[0].locator('.chat-message-frame').filter({hasText:reportText})
+     .getByRole('link',{name:'Saved receipt',exact:true}).nth(1);
+    assert.equal(await archived.getAttribute('href'),archivePaths[1]);
+    const receiptPage=tabs[0];
+    await Promise.all([receiptPage.waitForURL(origin+archivePaths[1]),archived.click()]);
+    const renderedReceipt=await receiptPage.locator('body').innerText();
+    assert.match(renderedReceipt,/Published \d{4}-\d{2}-\d{2}T/u);
+    assert.equal(renderedReceipt,oldReceiptText);
+    await receiptPage.goBack();
+    await check(receiptPage);
+
+    await question(tabs[1]).getByRole('button',{name:'Answer',exact:true}).click();
+    await question(tabs[1]).getByRole('textbox',{name:'Your Answer',exact:true}).fill('Use the same worksheet format.');
+    await question(tabs[1]).getByRole('button',{name:'Send Response',exact:true}).click();
+    await until(async()=>f.ok(await f.api('GET','/api/branches/engine/decisions?id='+pendingDecision.id))[0]?.status==='resolved',
+     'one canonical Decision answer');
+    const answers=store.sqlite.prepare('SELECT count(*) AS n FROM agent_activations WHERE dedupe_key=?')
+     .get('message:decision:'+pendingDecision.id+':response').n;
+    assert.equal(answers,1);
+    await tabs[0].goto(origin+'/assistant#assistant-task='+encodeURIComponent(supportRow.taskId));
+    const historical=tabs[0].getByRole('link',{name:/Historical watch evidence/u})
+     .and(tabs[0].locator(`a[href*="${encodeURIComponent(supportRequest)}"]`));
+    await historical.waitFor();
+    const destination=new URL(await historical.getAttribute('href'),origin);
+    assert.equal(destination.searchParams.get('focus'),'request:'+supportRequest);
+    const [trace]=await Promise.all([tabs[0].waitForEvent('popup'),historical.click()]);
+    await trace.waitForURL(destination.href,{timeout:8000});
+    await trace.close();
+    t.diagnostic(JSON.stringify({oldReceiptAfterCorrection:true,lateNativeEvidenceAfterReopen:true,tabs:2,reload:1,canonicalMilestones:3,oneFinal:true,
+     decisionId:pendingDecision.id,decisionAnswers:answers}));
+
+   } finally { await browser.close(); }
+  }
+  if(!ordinaryCorrection)await run(f,store,app,async session=>{
+   const milestone=queueMessage(indigo.taskId,currentRevision,'Current INDIGO revision queued.');
+   const notice=f.ok(await f.tool(session,'ponderosa_message',milestone));
+   assert.equal(f.ok(await f.tool(session,'ponderosa_message',milestone)).eventId,notice.eventId);
+   t.diagnostic(JSON.stringify({currentMilestone:notice.eventId,currentRevision}));
+  });
+ },{webDist,storeFactory:directory=>store=new AgentStore(directory),
+  providerRunPlan:({agentId,input})=>{
+   if(agentId!==assistantId){
+    if(input.prompt.includes('Build AMBER')) return {output:false,run:async session=>
+     assert.equal((await session.tool('ponderosa_update_request',{text:`AMBER verified total ${amberAmount}.`})).success,true)};
+    return;
+   }
+   if(creationPlan&&input.prompt.includes(creationPlan.text)){
+    const {plan}=creationPlan;
+    creationPlan=undefined;
+    return plan;
+   }
+   if(reportPlan&&input.prompt.includes(reportPlan.text)){
+    const {plan}=reportPlan;
+    reportPlan=undefined;
+    return plan;
+   }
+   if(confirmationPlan&&input.prompt.includes('I confirm review for AMBER and INDIGO.'))return confirmationPlan;
+   return {output:false,run:async()=>{}};
+  }});
+});
+
+test('ordinary Send attaches cross-Chat work and its watch before dispatch, then replays the receipt after restart',options,t=>{
+ let store;
+ return withFixture(t,async f=>{
+  const app=await assistant(f);
+  const chat=await f.createChat('Worksheet destination');
+  const worker=await f.createIdleAgent(chat,'Worksheet worker');
+  const sameName=await f.createIdleAgent(chat,'Worksheet worker');
+  f.plans.set(worker.id,[{output:false,run:async session=>
+   f.ok(await f.tool(session,'ponderosa_update_request',{text:'Worksheet verified'}))}]);
+  let input,finished=false,error,receipt,args,taskId;
+  const requests=()=>store.sqlite.prepare('SELECT id FROM coordination_requests WHERE recipient_agent_id IN (?,?)').all(worker.id,sameName.id);
+  const watches=()=>store.sqlite.prepare('SELECT id FROM assistant_task_watches WHERE task_id=?').all(taskId);
+  f.plans.set(app.agentId,[{output:false,run:async session=>{
+   try{
+    await until(()=>input,'durable ordinary Send');
+    const task=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'create',assignment:{
+     communicationEventId:input.communicationEventId,outcome:'Verify this worksheet',acceptanceCriteria:['Return exact total'],
+    }})).task;
+    taskId=task.id;
+    args={chatId:chat.id,agentId:worker.id,text:'Verify this worksheet',idempotencyKey:'exact-worksheet',
+     taskAssignment:{taskId,revision:task.revision,role:'builder'}};
+    const start=body=>f.tool(session,'ponderosa_workspace_start_work',body);
+    const db=store.sqlite;
+    db.exec(`CREATE TEMP TRIGGER fixture_rollback_watch BEFORE INSERT ON assistant_task_watches
+     BEGIN SELECT RAISE(ABORT,'fixture lost work attachment'); END`);
+    try{
+     const refused=await start(args);
+     assert.equal(refused.status,409);
+     assert.match(refused.body.error,/fixture lost work attachment/);
+     assert.equal(requests().length,0);
+     assert.equal(db.prepare("SELECT count(*) n FROM workspace_agent_actions WHERE idempotency_key='exact-worksheet'").get().n,0);
+    }finally{db.exec('DROP TRIGGER fixture_rollback_watch');}
+    receipt=f.ok(await start(args));
+    assert.equal(receipt.taskAssignment.taskId,taskId);
+    assert.equal(receipt.taskAssignment.instructionRevision,1);
+    assert.equal(receipt.requestId,receipt.actionId);
+    assert.equal(receipt.agentId,worker.id);
+    assert.equal(watches().length,1);
+    const bound=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'get',taskId})).task;
+    assert.equal(bound.assignments[0].requestId,receipt.requestId);
+    assert.equal(bound.watches[0].target.id,receipt.requestId);
+    const stale=await start({...args,idempotencyKey:'stale-same-name',agentId:sameName.id});
+    assert.equal(stale.status,409);
+    assert.match(stale.body.error,/task changed/i);
+    const other=await start({...args,idempotencyKey:'duplicate-same-name',agentId:sameName.id,
+     taskAssignment:{...args.taskAssignment,revision:bound.revision}});
+    assert.equal(other.status,409);
+    assert.match(other.body.error,/primary builder/);
+    assert.equal(requests().length,1);
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Worksheet assigned.'}));
+   }catch(e){error=e;}finally{finished=true;}
+  }}]);
+  input=f.ok(await f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+   text:'Verify this worksheet in the destination Chat.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>finished,'ordinary Send assignment finished');
+  if(error)throw error;
+  await until(()=>new CoordinationV3Store(store.sqlite).getRequest(receipt.requestId)?.state==='completed','original child finished');
+  await f.reopen();
+  const path='/api/conversations/'+chat.id+'/capabilities';
+  await restrict(f,path,[CAPABILITY_IDS.workspaceStartWork]);
+  await run(f,store,app,async session=>{
+   const denied=await f.tool(session,'ponderosa_workspace_start_work',args);
+   assert.equal(denied.status,403);
+   assert.equal(denied.body.requestId,undefined);
+  });
+  await restrict(f,path,[]);
+  await run(f,store,app,async session=>{
+   const replay=f.ok(await f.tool(session,'ponderosa_workspace_start_work',args));
+   assert.equal(replay.replayed,true);
+   assert.equal(replay.requestId,receipt.requestId);
+   assert.deepEqual(replay.taskAssignment,receipt.taskAssignment);
+  });
+  assert.deepEqual(requests(),[{id:receipt.requestId}]);
+  assert.equal(watches().length,1);
+  assert.equal(f.turns.filter(turn=>turn.agentId===worker.id).length,1);
+ },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+for(const edit of ['progress','instruction','revocation'])
+test(`a pending Task worker preserves exact custody across restart and ${edit}`,options,t=>{
+ let store;
+ return withFixture(t,async f=>{
+  const app=await assistant(f),chat=await f.createChat('Provisioning destination');
+  let input,args,pending,error,done=false;
+  const key='provision-exact-worker';
+  const readReceipt=()=>JSON.parse(store.sqlite.prepare('SELECT result_json result FROM workspace_agent_actions WHERE idempotency_key=?').get(key).result);
+  const request=id=>new CoordinationV3Store(store.sqlite).getRequest(id);
+  f.plans.set(app.agentId,[{output:false,run:async session=>{
+   try{
+    await until(()=>input,'durable provisioning request');
+    const task=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'create',assignment:{
+     communicationEventId:input.communicationEventId,outcome:'Check a worksheet',acceptanceCriteria:['Verify the total'],
+    }})).task;
+    args={chatId:chat.id,title:'Temporary worksheet worker',engine:'codex',text:'Check the worksheet',idempotencyKey:key,
+     taskAssignment:{taskId:task.id,revision:task.revision,role:'builder'}};
+    const db=store.sqlite;
+    db.exec(`CREATE TEMP TRIGGER fixture_interrupt_new_watch BEFORE INSERT ON assistant_task_watches
+     BEGIN SELECT RAISE(ABORT,'fixture interrupted after provisioning'); END`);
+    try{
+     const response=await f.tool(session,'ponderosa_workspace_start_work',args);
+     assert.equal(response.status,409);
+     assert.match(response.body.error,/interrupted after provisioning/);
+     pending=readReceipt();
+     assert.equal(pending.pending,true);
+     assert.equal(request(pending.actionId),undefined);
+     assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,0);
+    }finally{db.exec('DROP TRIGGER fixture_interrupt_new_watch');}
+    const milestone=await f.tool(session,'ponderosa_message',{intent:'direct_to_user',messagePurpose:'progress',
+     text:'Worksheet worker dispatched.',taskProgress:{taskId:task.id,instructionRevision:task.instructionRevision??1,milestone:'queued'}});
+    assert.equal(milestone.status,409);
+    assert.match(milestone.body.error,/committed Task admission/);
+    f.ok(await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Worksheet worker is awaiting attachment.'}));
+   }catch(e){error=e;}finally{done=true;}
+  }}]);
+  input=f.ok(await f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+   text:'Provision a worker to check this worksheet.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>done,'worker provisioned without dispatch');
+  if(error)throw error;
+  if(edit==='progress')await run(f,store,app,async session=>{
+   const {task}=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'update',
+    taskId:args.taskAssignment.taskId,revision:args.taskAssignment.revision,patch:{progress:'Worksheet acquired'}}));
+   assert.ok(task.revision>args.taskAssignment.revision);
+  });
+  if(edit==='instruction'){
+   const {task}=f.ok(await f.api('POST','/api/branches/assistant/tasks/'+args.taskAssignment.taskId+'/feedback',{
+    text:'Check a different worksheet',revision:args.taskAssignment.revision,idempotencyKey:randomUUID(),
+   },{'x-ponderosa-assistant':app.agentId}));
+   assert.ok(task.revision>args.taskAssignment.revision);
+   assert.equal(task.corrections.length,1);
+  }
+  await f.reopen();
+  assert.deepEqual(readReceipt(),pending);
+  assert.equal(request(pending.actionId),undefined);
+  const capabilityPath='/api/conversations/'+chat.id+'/capabilities';
+  if(edit==='revocation')await restrict(f,capabilityPath,[CAPABILITY_IDS.workspaceStartWork]);
+  f.plans.set(pending.agentId,[{output:false,run:async session=>
+   f.ok(await f.tool(session,'ponderosa_update_request',{text:'Provisioned worker completed'}))}]);
+  await run(f,store,app,async session=>{
+   const start=body=>f.tool(session,'ponderosa_workspace_start_work',body);
+   if(edit!=='revocation'){
+    const {task}=f.ok(await f.tool(session,'ponderosa_assistant_task',{operation:'get',taskId:args.taskAssignment.taskId}));
+    const competing=await start({...args,idempotencyKey:'competing-provision',
+     taskAssignment:{...args.taskAssignment,revision:task.revision}});
+    assert.equal(competing.status,409);
+    assert.match(competing.body.error,/Reuse the original workspace key/);
+   }
+   if(edit!=='progress'){
+    const refused=await start(args);
+    assert.equal(refused.status,edit==='revocation'?403:409);
+    assert.match(refused.body.error,edit==='revocation'?/destination settings/i:/reserved Task instructions changed/i);
+    return;
+   }
+   const admitted=f.ok(await start(args));
+   assert.equal(admitted.actionId,pending.actionId);
+   assert.equal(admitted.agentId,pending.agentId);
+   assert.equal(admitted.sourceRunId,pending.sourceRunId);
+   assert.equal(admitted.requestId,pending.actionId);
+  });
+  if(edit==='instruction'){
+   assert.deepEqual(readReceipt(),pending);
+   assert.equal(request(pending.actionId),undefined);
+   assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,0);
+   assert.equal(store.listAgents(chat.projectId).filter(agent=>agent.conversationId===chat.id).length,1);
+   return;
+  }
+  if(edit==='revocation'){
+   assert.deepEqual(readReceipt(),pending);
+   assert.equal(request(pending.actionId),undefined);
+   assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,0);
+   await restrict(f,capabilityPath,[]);
+   await run(f,store,app,async session=>{
+    assert.equal(f.ok(await f.tool(session,'ponderosa_workspace_start_work',args)).requestId,pending.actionId);
+   });
+  }
+  await until(()=>request(pending.actionId)?.state==='completed','one provisioned worker completion');
+  assert.equal(store.listAgents(chat.projectId).filter(agent=>agent.conversationId===chat.id).length,1);
+  assert.equal(f.turns.filter(turn=>turn.agentId===pending.agentId).length,1);
+  const row=store.sqlite.prepare('SELECT count(*) n FROM assistant_task_watches WHERE task_id=?').get(args.taskAssignment.taskId);
+  assert.equal(row.n,1);
+ },{storeFactory:directory=>store=new AgentStore(directory)});
+});
+
+for(const [condition,role] of [['source','builder'],['destination','reviewer'],['correction','builder'],['submission','support'],['authorized','support']])
+test(`initial Task workspace admission checks ${condition} for ${role}`,options,t=>{
+ let store, onWorkerOpen;
+ return withFixture(t,async f=>{
+  const app=await assistant(f);
+  const chat=await f.createChat('Task admission destination');
+  const worker=await f.createIdleAgent(chat,'Task admission worker');
+  const legacy=await f.createIdleAgent(chat,'Unrelated workspace worker');
+  const request=id=>new CoordinationV3Store(store.sqlite).getRequest(id);
+  const initialText='Read the original worksheet';
+  let revokedAtOpen=false;
+  onWorkerOpen=({agentId})=>{
+   if(condition!=='submission'||agentId!==worker.id||revokedAtOpen)return;
+   new CapabilityPolicyStore(store.sqlite).put({scopeKind:'agent',scopeId:worker.id,expectedRevision:0,
+    restrictedCapabilityIds:[CAPABILITY_IDS.workspaceStartWork],actor:'operator',reason:'Fixture revocation after admission'});
+   revokedAtOpen=true;
+  };
+  let input, receipt, correction, unrelated, error, finished=false;
+  f.plans.set(app.agentId,[{output:false,run:async session=>{
+   try{
+    await until(()=>input,'canonical Task origin');
+    const call=body=>f.tool(session,'ponderosa_assistant_task',body);
+    const {task}=f.ok(await call({operation:'create',assignment:{
+     communicationEventId:input.communicationEventId,outcome:'Check worksheet',acceptanceCriteria:['Return exact total'],
+    }}));
+    const start=body=>f.tool(session,'ponderosa_workspace_start_work',{chatId:chat.id,idempotencyKey:randomUUID(),...body});
+    receipt=f.ok(await start({agentId:worker.id,text:initialText,
+     taskAssignment:{taskId:task.id,revision:task.revision,role}}));
+    assert.equal(request(receipt.requestId).state,'open');
+    assert.equal(f.turns.filter(turn=>turn.agentId===worker.id).length,0);
+    const {task:bound}=f.ok(await call({operation:'get',taskId:task.id}));
+    assert.equal(bound.assignments[0].requestId,receipt.requestId);
+    assert.equal(bound.watches[0].target.id,receipt.requestId);
+    if(condition==='source'){
+     unrelated=f.ok(await start({agentId:legacy.id,text:'Unrelated plain Workspace dispatch'}));
+     await restrict(f,`/api/branches/${app.branchId}/agents/${app.agentId}/capabilities`,[CAPABILITY_IDS.workspaceStartWork]);
+    }
+    if(condition==='destination')await restrict(f,'/api/agents/'+worker.id+'/capabilities',[CAPABILITY_IDS.workspaceStartWork]);
+    if(condition==='correction'){
+     const feedback=f.ok(await f.api('POST','/api/branches/assistant/tasks/'+task.id+'/feedback',{
+      text:'Use the revised worksheet only',idempotencyKey:randomUUID(),revision:bound.revision,
+     },{'x-ponderosa-assistant':app.agentId}));
+     correction=feedback.task.corrections.at(-1);
+     assert.equal(request(correction.requestId).recipientAgentId,worker.id);
+    }
+   }catch(e){error=e;}finally{finished=true;}
+  }}]);
+  input=f.ok(await f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+   text:'Assign a worksheet check.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>finished,'committed assignment and changed admission authority');
+  if(error)throw error;
+  const attempt=()=>store.sqlite.prepare(`SELECT r.status,r.terminal_at terminalAt,a.last_delivery_error error
+    FROM activation_sources s JOIN agent_activations a ON a.id=s.activation_id
+    JOIN scheduler_run_activations sa ON sa.activation_id=a.id JOIN scheduler_runs r ON r.id=sa.run_id
+    WHERE s.source_kind='request' AND s.source_id=? AND r.agent_id=? ORDER BY r.rowid LIMIT 1`)
+   .get(receipt.requestId,worker.id);
+  const originalTurn=()=>f.turns.find(turn=>turn.agentId===worker.id&&turn.input.prompt.includes(initialText));
+  if(condition==='authorized'){
+   await until(originalTurn,'authorized Task provider submission');
+   await f.settled(worker.id);
+   assert.equal(f.turns.filter(turn=>turn.agentId===worker.id).length,1);
+  }else{
+   await until(()=>attempt()?.terminalAt||originalTurn(),'exact initial Task lease refuses or reaches provider');
+   assert.equal(Boolean(originalTurn()),false,'original Task instructions reached the provider after authority changed');
+   assert.ok(attempt()?.terminalAt,'the exact initial Task lease reached a terminal refusal');
+   if(condition==='submission')assert.equal(revokedAtOpen,true,'the policy changed after provider admission');
+   t.diagnostic(`Initial Task lease settled as ${attempt().status} with no original provider submission.`);
+   assert.equal(f.turns.filter(turn=>turn.agentId===worker.id&&!turn.input.prompt.includes('Use the revised worksheet only')).length,0);
+   if(correction){
+    await until(()=>f.turns.some(turn=>turn.agentId===worker.id&&turn.input.prompt.includes('Use the revised worksheet only')),
+     'current correction reaches provider');
+    assert.equal(f.turns.filter(turn=>turn.agentId===worker.id).length,1);
+   }
+   if(unrelated){
+    await until(()=>f.turns.some(turn=>turn.agentId===legacy.id),'legacy unrelated work reaches provider');
+    assert.equal(request(unrelated.requestId).recipientAgentId,legacy.id);
+   }
+  }
+ },{storeFactory:directory=>store=new AgentStore(directory),schedulerMaxConcurrentRuns:1,onProviderOpen:options=>onWorkerOpen?.(options)});
+});
+
+for(const olderRecord of [false,true])
+test(`a corrected support-only Workspace Task admits the exact current instruction (${olderRecord?'older record':'current record'})`,options,t=>{
+ let store;
+ return withFixture(t,async f=>{
+  const app=await assistant(f),chat=await f.createChat('Corrected Task destination');
+  const oldWorker=await f.createIdleAgent(chat,'Original support');
+  const newWorker=await f.createIdleAgent(chat,'Corrected assignment');
+  const role=olderRecord?'reviewer':'support';
+  const owner={agentId:app.agentId,projectId:app.projectId,conversationId:app.chatId};
+  const request=id=>new CoordinationV3Store(store.sqlite).getRequest(id);
+  const headers={'x-ponderosa-assistant':app.agentId};
+  let input,oldReceipt,newReceipt,binding,currentInstruction,storedAfterCorrection,storedAfterBinding,error,finished=false;
+  f.plans.set(app.agentId,[{output:false,run:async session=>{
+   try{
+    await until(()=>input,'canonical support Task origin');
+    const call=body=>f.tool(session,'ponderosa_assistant_task',body).then(f.ok);
+    const {task}=await call({operation:'create',assignment:{communicationEventId:input.communicationEventId,
+     outcome:'Check the worksheet',acceptanceCriteria:['Check all cells']}});
+    const load=()=>call({operation:'get',taskId:task.id}).then(result=>result.task);
+    const start=(worker,revision,role,text)=>f.tool(session,'ponderosa_workspace_start_work',{
+     chatId:chat.id,agentId:worker.id,text,idempotencyKey:randomUUID(),taskAssignment:{taskId:task.id,revision,role},
+    }).then(f.ok);
+    oldReceipt=await start(oldWorker,task.revision,'support','Original worksheet support');
+    const bound=await load();
+    assert.equal(bound.assignments.length,1);
+    assert.equal(bound.assignments[0].role,'support');
+
+    const workspace=new WorkspaceStore(f.dataDir);
+    let edited;
+    try{
+     // Foreground tools cannot rewrite criteria. Exercise the supported store edit with the real Task and binding.
+     const tasks=new AssistantTaskStore(store,new CoordinationV3Store(store.sqlite),workspace,{
+      isAssistant:candidate=>candidate.agentId===owner.agentId,
+     });
+     edited=tasks.update(owner,task.id,bound.revision,{acceptanceCriteria:['Check the first sheet only']});
+    }finally{workspace.close();}
+    assert.ok(edited.instructionRevision>oldReceipt.taskAssignment.instructionRevision);
+    let corrected=edited;
+    const corrections=['Include the updated totals from the first sheet'];
+    if(olderRecord)corrections.push('Use the closing total from the first sheet');
+    for(const text of corrections){
+     corrected=f.ok(await f.api('POST','/api/branches/assistant/tasks/'+task.id+'/feedback',{
+      text,idempotencyKey:randomUUID(),revision:corrected.revision,
+     },headers)).task;
+    }
+    const correction=corrected.corrections.at(-1);
+    assert.equal(correction.requestId,undefined,'the correction precedes any primary binding');
+    currentInstruction=correction.revision;
+    assert.ok(currentInstruction>edited.instructionRevision);
+    storedAfterCorrection=(await load()).instructionRevision;
+    if(olderRecord){
+     // Replay the pre-fix on-disk shape with an older stored instruction revision and a newer correction.
+     store.sqlite.prepare("UPDATE assistant_tasks SET details_json=json_set(details_json,'$.instructionRevision',?) WHERE id=?")
+      .run(edited.instructionRevision,task.id);
+    }
+    newReceipt=await start(newWorker,corrected.revision,role,'Corrected first-sheet assignment');
+    const latest=await load();
+    binding=latest.assignments.find(item=>item.requestId===newReceipt.requestId);
+    storedAfterBinding=latest.instructionRevision;
+    assert.ok(latest.watches.some(watch=>watch.target.id===newReceipt.requestId));
+    assert.equal(request(oldReceipt.requestId).state,'open');
+    assert.equal(f.turns.filter(turn=>turn.agentId===oldWorker.id||turn.agentId===newWorker.id).length,0);
+    await f.tool(session,'ponderosa_message',{intent:'direct_to_user',text:'Worksheet Task prepared.'}).then(f.ok);
+   }catch(e){error=e;}finally{finished=true;}
+  }}]);
+  input=f.ok(await f.api('POST',`/api/branches/engine/agents/${app.agentId}/messages`,{
+   text:'Check the worksheet with supporting work.',idempotencyKey:randomUUID(),
+  }));
+  await until(()=>finished,'Task correction and fresh Workspace dispatch');
+  if(error)throw error;
+  const settled=id=>store.sqlite.prepare(`SELECT run.status FROM activation_sources source
+   JOIN scheduler_run_activations attached ON attached.activation_id=source.activation_id
+   JOIN scheduler_runs run ON run.id=attached.run_id
+   WHERE source.source_kind='request' AND source.source_id=? AND run.terminal_at IS NOT NULL
+   ORDER BY run.rowid LIMIT 1`).get(id);
+  await until(()=>settled(oldReceipt.requestId)&&settled(newReceipt.requestId),'both exact Request attempts settle');
+  const oldTurns=f.turns.filter(turn=>turn.agentId===oldWorker.id).length;
+  const newTurns=f.turns.filter(turn=>turn.agentId===newWorker.id).length;
+  t.diagnostic(JSON.stringify({olderRecord,role,currentInstruction,storedAfterCorrection,storedAfterBinding,
+   receiptRevision:newReceipt.taskAssignment.instructionRevision,bindingRevision:binding.instructionRevision,oldTurns,newTurns,
+   oldAttempt:settled(oldReceipt.requestId).status,newAttempt:settled(newReceipt.requestId).status}));
+  assert.equal(oldTurns,0,'superseded support never reached the provider');
+  assert.equal(newTurns,1,'the new assignment reached the provider exactly once');
+  assert.equal(request(newReceipt.requestId).state,'completed');
+  assert.equal(newReceipt.taskAssignment.instructionRevision,currentInstruction);
+  assert.equal(binding.instructionRevision,currentInstruction);
+  assert.equal(storedAfterCorrection,currentInstruction);
+  assert.equal(storedAfterBinding,currentInstruction);
+ },{storeFactory:directory=>store=new AgentStore(directory),schedulerMaxConcurrentRuns:1});
 });

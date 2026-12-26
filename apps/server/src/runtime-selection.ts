@@ -3,6 +3,10 @@ import {localMemoryTools} from "./local-memory-catalog.js";
 import { createHash } from "node:crypto";
 import {
   PONDEROSA_RUNTIME_TOOLS,
+  PONDEROSA_BROWSER_TOOLS,
+  PONDEROSA_IMPORT_FILE_TOOL,
+  PONDEROSA_IMPORT_FILE_WITHOUT_BROWSER_TOOL,
+  computerUseWithoutManagedBrowser,
   PONDEROSA_BRANCHES_TOOL,
   PONDEROSA_ASSISTANT_TASK_TOOL,
   PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL,
@@ -31,9 +35,28 @@ export function assistantToolsEnabled(preferences: Pick<WorkspacePreferencesDto,
   return Boolean(agentId && preferences.outputApps?.speakerAgentId === agentId);
 }
 
-export function providerDynamicTools(localMemoryEnabled=false, computerUseEnabled=false, assistantEnabled=false): RuntimeDynamicToolSpec[] {
-  return [...PONDEROSA_RUNTIME_TOOLS, ...(localMemoryEnabled ? localMemoryTools : []),
-    ...(computerUseEnabled ? [PONDEROSA_COMPUTER_USE_TOOL] : []),
+const managedBrowserToolNames = new Set(PONDEROSA_BROWSER_TOOLS.map(tool => tool.name));
+const runtimeToolsWithoutBrowser = PONDEROSA_RUNTIME_TOOLS
+  .filter(tool => !managedBrowserToolNames.has(tool.name))
+  .map(tool => tool === PONDEROSA_IMPORT_FILE_TOOL ? PONDEROSA_IMPORT_FILE_WITHOUT_BROWSER_TOOL : tool);
+
+const computerUseToolWithoutBrowser = computerUseWithoutManagedBrowser(process.platform === "darwin" ? "desktop" : "editor");
+
+export function runtimeToolsRequireManagedBrowser(tools: readonly RuntimeDynamicToolSpec[]): boolean {
+  return tools.some(tool => {
+    if (managedBrowserToolNames.has(tool.name)) return true;
+    if (tool.name === PONDEROSA_IMPORT_FILE_TOOL.name) return tool.description.includes("supported browser upload");
+    if (tool.name !== PONDEROSA_COMPUTER_USE_TOOL.name) return false;
+    const properties = tool.inputSchema.properties as { app?: { enum?: string[] } } | undefined;
+    return Array.isArray(properties?.app?.enum) && properties.app.enum.includes("browser");
+  });
+}
+
+export function providerDynamicTools(localMemoryEnabled=false, computerUseEnabled=false, assistantEnabled=false, managedBrowserOff=false): RuntimeDynamicToolSpec[] {
+  const computerUseTools = computerUseEnabled
+    ? [managedBrowserOff ? computerUseToolWithoutBrowser : PONDEROSA_COMPUTER_USE_TOOL] : [];
+  return [...(managedBrowserOff ? runtimeToolsWithoutBrowser : PONDEROSA_RUNTIME_TOOLS), ...(localMemoryEnabled ? localMemoryTools : []),
+    ...computerUseTools,
     ...(assistantEnabled ? [PONDEROSA_BRANCHES_TOOL, PONDEROSA_ASSISTANT_TASK_TOOL, PONDEROSA_WORKSPACE_DELETE_CHATS_TOOL, PONDEROSA_WORKSPACE_MANAGE_TOOL] : [])];
 }
 
@@ -76,7 +99,7 @@ function communicationV3Prompt(defaultReply?: import("@ponderosa/core").Coordina
   ];
 }
 
-function communicationV3Instructions(): string[] {
+function communicationV3Instructions(managedBrowserOff: boolean): string[] {
   return [
     "Ponderosa Chat/global facts live in Ponderosa's own memory store; other memory services are separate. For Ponderosa memory lookups, use ponderosa_local_memory_search (Claude: mcp__ponderosa__local_memory_search) when advertised; discover that exact tool if deferred. One search with source omitted covers the currently authorized Chat/global scopes together.",
     "Send concise actionable asks/owned results, changed facts, exact decisions/blockers and evidence references. Include needed context without repeating shared instructions, whole reports or boilerplate; keep full evidence in referenced artifacts. Preserve objective, acceptance criteria and handoff state.",
@@ -91,7 +114,12 @@ function communicationV3Instructions(): string[] {
     "For advanced/ambiguous cases provide explicit message intent, request IDs, lifetimes, Join modes, update kinds and idempotency keys. Terminal Request results are final handoffs; no duplicate message/acknowledgment afterward.",
     "Never poll/sleep for another Agent, Request, Join or background state. A short bounded operator-requested delay is allowed as the task. End the turn after creating a Join if no independent work remains.",
     "Create visible workers/reviewers/Agents only via ponderosa_create_managed_agent; disabled provider-native/internal subagents never satisfy Ponderosa Agent/team requests. Discover stable teammate IDs via ponderosa_team_directory({}).",
-    "Expose/attach a host-created file through ponderosa_import_file({path}) first; pass its returned artifact ID to ponderosa_browser_upload. Upload never accepts host paths.",
+    ...(managedBrowserOff ? [
+      "Expose a host-created file for the operator with ponderosa_import_file({path}).",
+      "For ordinary web work, prefer a configured Playwright MCP server in an isolated headless session. Use a fresh profile, never attach to a personal browser, and close the session when finished. If unavailable, use an authorized worker when permitted or report the limitation once.",
+    ] : [
+      "Expose/attach a host-created file through ponderosa_import_file({path}) first; pass its returned artifact ID to ponderosa_browser_upload. Upload never accepts host paths.",
+    ]),
   ];
 }
 
@@ -117,10 +145,10 @@ export function providerToolContractHash(
 
 /** A reply route belongs to an exact Run, not the immutable provider session.
  * The scheduler submits communicationV3Prompt(defaultReply) on every injection. */
-export function communicationV3SessionPrompt(): string[] {
+export function communicationV3SessionPrompt(managedBrowserOff=false): string[] {
   return [
     "Use only the current Run's host-provided reply route and active capability. Prior turns do not confer a reply route or delivery authority.",
-    ...communicationV3Instructions(),
+    ...communicationV3Instructions(managedBrowserOff),
   ];
 }
 

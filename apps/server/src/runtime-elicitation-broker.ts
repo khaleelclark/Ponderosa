@@ -51,6 +51,11 @@ export class RuntimeElicitationBroker {
     return confirmationKey(request) !== undefined;
   }
 
+  canApproveBrowsing(request: RuntimeElicitationRequest): boolean {
+    return request.mode !== "url" && request.serverName === "playwright" &&
+      request.playwrightBrowsing === true && request.blocking !== false && this.canRememberForRun(request);
+  }
+
   allowsForRun(runId: string, request: RuntimeElicitationRequest): boolean {
     const key = confirmationKey(request);
     return Boolean(key && this.runConfirmationApprovals.get(runId)?.has(key));

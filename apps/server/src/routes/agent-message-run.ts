@@ -1,3 +1,4 @@
+import { ModeratorFollowups } from "../moderator-followup.js";
 import {assistantIntakeDeadlineMs, assistantIntakeTextLimit} from "../assistant-message-intake.js";
 import { branchAdmissionHoldsRun } from "@ponderosa/agents";
 import { chatArchiveBlocksAgent } from "@ponderosa/agents";
@@ -159,7 +160,7 @@ export type AgentMessageRunContext =
   Pick<CommunicationDocumentAuthority, "agentCanReadRuntimeArtifact" | "authoritativeCommunicationDocument"> &
   Pick<OperationalNotifications,
     "createOperationalNotification" | "resolveOperationalNotification"> & {
-    engineAuthStatuses: Pick<import("../engine-auth-cache.js").EngineAuthStatusCache, "snapshot" | "captureAuthentication">;
+    engineAuthStatuses: Pick<import("../engine-auth-cache.js").EngineAuthStatusCache, "snapshot" | "captureAuthentication" | "codexAccountBoundary">;
     opts: CreateServerOptions;
     assistantTaskStore(): import("@ponderosa/agents").AssistantTaskStore | undefined;
     assistantAssignmentWait(engineId: string, agentId: string): "capacity" | "provider" | "access" | undefined;
@@ -190,12 +191,14 @@ export type AgentMessageRunContext =
     conversationDeliveryLeases: Map<string, number>;
     agentDeliveryLeases: Map<string, number>;
     assetReconciliationInProgress(agentId: string): boolean;
+    onAssetMaintenanceWait(agentId: string, projectId: string, activationIds: readonly string[]): void;
     coordinationV3WorkerId: string;
     v3DispatchKey: string;
     deploymentDraining(): boolean;
     isClosed(): boolean;
     providerEnabled(engineId: string): boolean;
     resourceAdmissionHeld?(): Promise<boolean>;
+    moderatorDispatchBlocked?(moderatorId: string, respondentId: string): boolean;
     leaseExpiry(): string;
     reusableRuntime(agentId: string): PersistentRuntime | undefined;
     openingRuntime(agentId: string): OpeningPersistentRuntime | undefined;
@@ -250,6 +253,7 @@ export function registerAgentMessageRunRoute(
     conversationDeliveryLeases,
     agentDeliveryLeases,
     assetReconciliationInProgress,
+    onAssetMaintenanceWait,
     coordinationV3WorkerId,
     v3DispatchKey,
     leaseExpiry,
@@ -298,6 +302,7 @@ export function registerAgentMessageRunRoute(
       v3FreshProviderSession?: boolean;
       /** Server-only durable activation bundle assembled by the scheduler. */
       v3ActivationPrompt?: string;
+      v3ModeratorChallengeScope?: Record<string,string[]>;
       /** Server-only canonical authored communication referenced by the activation. */
       v3CommunicationEventId?: string;
     };
@@ -313,7 +318,7 @@ export function registerAgentMessageRunRoute(
         "text", "assistantTask", "idempotencyKey", "engine", "model", "effort", "speed", "agentMentionDepth", "agentMentionTrail", "sourceChannel",
         "shareWithOrganization", "activeRunDelivery", "sourceConversationId",
         "attachmentIds", "draftAttachmentIds", "draftId", "draftOwnerId", "v3SchedulerRunId", "v3FencingToken", "v3InjectionId",
-        "v3FreshProviderSession", "v3ActivationPrompt", "v3CommunicationEventId",
+        "v3FreshProviderSession", "v3ActivationPrompt", "v3CommunicationEventId", "v3ModeratorChallengeScope",
       ]);
       const unknownMessageFields = Object.keys(candidate).filter((key) => !allowedMessageFields.has(key));
       if (unknownMessageFields.length) {
@@ -402,6 +407,7 @@ export function registerAgentMessageRunRoute(
         candidate.v3InjectionId,
         candidate.v3FreshProviderSession,
         candidate.v3ActivationPrompt,
+        candidate.v3ModeratorChallengeScope,
         candidate.v3CommunicationEventId,
       ].some((value) => value !== undefined);
       const savedUserRuntime = () => !carriesSchedulerIdentity && proposedCommunicationEventId
@@ -520,11 +526,22 @@ export function registerAgentMessageRunRoute(
       // Defaults, capability discovery and workspace checks must use the same
       // owner as run preparation, including queued and scheduler dispatches.
       project = chatContext;
-      if (assetReconciliationInProgress(agent.id)) {
-        return reply.code(409).send({ error: "Agent asset maintenance is in progress; retry safely" });
-      }
       const internalV3Dispatch = typeof request.headers["x-ponderosa-v3-dispatch"] === "string" &&
         secretEqual(request.headers["x-ponderosa-v3-dispatch"], v3DispatchKey);
+      if (assetReconciliationInProgress(agent.id)) {
+        const { v3SchedulerRunId, v3FencingToken, v3InjectionId } = request.body;
+        if (internalV3Dispatch && v3SchedulerRunId && v3FencingToken !== undefined && v3InjectionId) {
+          const returned = coordinationV3.deferAssetMaintenanceRun({
+            runId:v3SchedulerRunId, fencingToken:v3FencingToken, injectionId:v3InjectionId,
+            workerId:coordinationV3WorkerId, agentId:agent.id, projectId:project.id,
+          });
+          if (returned.disposition === "returned") onAssetMaintenanceWait(agent.id, project.id, returned.activationIds);
+          if (returned.disposition !== "unsafe") {
+            return reply.code(409).send({code:"asset_maintenance_wait", disposition:returned.disposition});
+          }
+        }
+        return reply.code(409).send({ error: "Agent asset maintenance is in progress; retry safely" });
+      }
       const assistantDirectInput = !internalV3Dispatch && !request.body.sourceChannel &&
         runContext.isAssistantChatAgent(agent.id, agent.conversationId);
       const tasks = assistantDirectInput ? runContext.assistantTaskStore() : undefined;
@@ -578,7 +595,7 @@ export function registerAgentMessageRunRoute(
       const v3CommunicationEventId = request.body.v3CommunicationEventId;
       if ((v3SchedulerRunId !== undefined || v3FencingToken !== undefined || v3InjectionId !== undefined ||
           v3FreshProviderSession !== undefined || v3ActivationPrompt !== undefined ||
-          v3CommunicationEventId !== undefined) && !internalV3Dispatch) {
+          v3CommunicationEventId !== undefined || request.body.v3ModeratorChallengeScope !== undefined) && !internalV3Dispatch) {
         return reply.code(403).send({ error: "V3 scheduler identity is server-controlled" });
       }
       if (internalV3Dispatch && (!v3SchedulerRunId || !Number.isSafeInteger(v3FencingToken) || !v3InjectionId ||
@@ -839,13 +856,18 @@ export function registerAgentMessageRunRoute(
       const concurrentReceipt = savedUserRuntime();
       if (concurrentReceipt) return replayUserSubmission(concurrentReceipt);
       const intendedCommunicationEventId = proposedCommunication?.eventId;
-      const activeIntakeRun = !explicitTask && canSaveAssignment && !providerSlash && text &&
-        !userDocument && Buffer.byteLength(text) <= assistantIntakeTextLimit &&
-        engine.adapter.interpretAssistantIntake && runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access"
-        ? coordinationV3.activeAgentRun(agent.id) : undefined;
+      const assignmentSource = !explicitTask && canSaveAssignment && !providerSlash && text && !userDocument &&
+        Buffer.byteLength(text) <= assistantIntakeTextLimit &&
+        runContext.assistantAssignmentWait(runtimeEngineId, agent.id) !== "access";
+      const intakeEligible = assignmentSource && engine.adapter.interpretAssistantIntake;
+      const activeIntakeRun = intakeEligible ? coordinationV3.activeAgentRun(agent.id) : undefined;
       const intakeRun = activeIntakeRun && Date.parse(activeIntakeRun.leaseExpiresAt) > Date.now() &&
         coordinationV3.ownsRun(activeIntakeRun.id, activeIntakeRun.fencingToken, coordinationV3WorkerId)
         ? activeIntakeRun : undefined;
+      const idleIntake = Boolean(intakeEligible && !activeIntakeRun && !messageAttachments.length);
+      // A declined, isolated or timed-out classification still reaches the normal
+      // Assistant with its original authority to commit an exact handoff.
+      const foregroundHandoff = assignmentSource && !messageAttachments.length;
       const separateTask = canSaveAssignment && explicitTask;
       const assignmentWait = separateTask ? runContext.assistantAssignmentWait(runtimeEngineId, agent.id) : undefined;
       if (explicitTask && assignmentWait === "access") {
@@ -892,7 +914,7 @@ export function registerAgentMessageRunRoute(
       let v3Intake: ReturnType<CoordinationV3Store["recordRuntimeCommunication"]> | undefined;
       if (!internalV3Dispatch && intendedCommunicationEventId && proposedCommunication) {
         try {
-          v3Intake = coordinationV3.recordRuntimeCommunication({
+          v3Intake = new ModeratorFollowups(store,coordinationV3).recordOperatorInstruction(proposedCommunication,()=>coordinationV3.recordRuntimeCommunication({
             id: `dispatch:${intendedCommunicationEventId}:${agent.id}`,
             projectId: project.id,
             sender: proposedCommunication.sender,
@@ -902,8 +924,14 @@ export function registerAgentMessageRunRoute(
               communication: proposedCommunication,
               ...(requestFingerprint && !committedUserRuntime ? { requestFingerprint } : {}),
               ...(assistantDirectInput ? {assistantForegroundInput:true} : {}),
-              ...(intakeRun ? {assistantInterpretation:true, assistantAssignment:agent.id,
-                assistantIntakeRun:{id:intakeRun.id, fence:intakeRun.fencingToken}} : {}),
+              ...(intakeRun || idleIntake || foregroundHandoff ? {assistantInterpretation:true, assistantAssignment:agent.id} : {}),
+              ...(foregroundHandoff ? {assistantForegroundSelection:{
+                engine:runtimeEngineId, model:effectiveModel, effort:effectiveEffort, speed:effectiveSpeed,
+              }} : {}),
+              ...(intakeRun ? {assistantIntakeRun:{id:intakeRun.id, fence:intakeRun.fencingToken}} : {}),
+              ...(idleIntake ? {assistantIdleSelection:{
+                engine:runtimeEngineId, model:effectiveModel, effort:effectiveEffort, speed:effectiveSpeed,
+              }} : {}),
               dispatch: {
                 text: publishedText,
                 ...(shareWithOrganization ? { conversationText: publishedText } : {}),
@@ -936,7 +964,7 @@ export function registerAgentMessageRunRoute(
               ...(intakeRun ? {availableAt:new Date(Date.now() + assistantIntakeDeadlineMs).toISOString()} : {}),
             },
             now: assistantDirectInput ? new Date().toISOString() : proposedCommunication.createdAt,
-          });
+          }));
         } catch (error) {
           return reply.code(409).send({ error: error instanceof Error ? error.message : "message intake failed" });
         }
@@ -1099,7 +1127,7 @@ export function registerAgentMessageRunRoute(
       }
 
       const agentMessageUrl = agentMessageEndpoint(request, opts.agentBaseUrl);
-      const contractContext = { app, store, workspace, coordinationV3 };
+      const contractContext = { app, opts, store, workspace, coordinationV3, engineAuthStatuses: runContext.engineAuthStatuses };
       const returnContractClaim = (error: PromptContractAdmissionChanged) => {
         const returned = returnSettingsContractClaim(contractContext, {
           projectId: agent.projectId, agentId: agent.id, runId: v3SchedulerRunId!, fencingToken: v3FencingToken!,
@@ -1130,6 +1158,7 @@ export function registerAgentMessageRunRoute(
         v3InjectionId,
         v3FreshProviderSession,
         v3ActivationPrompt,
+        moderatorChallengeScope:request.body.v3ModeratorChallengeScope,
         effectiveModel,
         effectiveEffort,
         effectiveSpeed,
@@ -1178,8 +1207,11 @@ export function registerAgentMessageRunRoute(
         runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
         retainedVerifiedContext,
         assertOrdinaryResumeCurrent: preparedOrdinaryResumeCheck,
+        assertUncertainSteeringHistoryCurrent,
+        codexAccountBoundary,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
+        assertBrowserRefresh,
         memoryRefreshSession,
         assertSettingsTransitionPolicy,
         validateSettingsTransitionSources,
@@ -1278,9 +1310,18 @@ export function registerAgentMessageRunRoute(
         const error = new ProviderDisabledError(runtimeEngineId);
         return reply.code(409).send({ error: error.message, code: error.code, engineId: error.engineId, queued: true, claimReturned: true });
       }
+      if (internalV3Dispatch && runContext.moderatorDispatchBlocked &&
+          sourceActivations.some(({payload})=>typeof (payload as {moderatorFollowupId?: unknown}|undefined)?.moderatorFollowupId === "string") &&
+          new ModeratorFollowups(store,coordinationV3).deferProviderBlockedRun(runId,v3FencingToken!,plan=>
+            runContext.moderatorDispatchBlocked!(plan.moderator_id,plan.respondent_id))) {
+        if (runtimeAttachmentCleanupAfterRun) await cleanupRuntimeAttachments(runtimeAttachmentDirectory);
+        publishCoordinationV3Changed(agent.id);
+        return reply.code(409).send({ error: "The moderator follow-up is waiting for provider readiness.", queued: true, claimReturned: true });
+      }
       const assertOrdinaryResumeCurrent = !nativeAction ? preparedOrdinaryResumeCheck : undefined;
       try {
         assertOrdinaryResumeCurrent?.();
+        assertUncertainSteeringHistoryCurrent?.();
         // Resource admission can yield after preparation and before durable input.
         if (resumeSessionId && resumeSessionId === preflightSession && readPreflightContract?.() !== preflightContract) {
           throw new PromptContractAdmissionChanged(
@@ -1415,7 +1456,7 @@ export function registerAgentMessageRunRoute(
       // unambiguous without manufacturing acknowledgement or recovery work.
       const defaultReply = canonicalDefaultReplyRoute(coordinationV3, runId, agent.id);
       agentMessageCapabilities.set(messageCapability, {
-        ...((assertSettingsTransitionPolicy || memoryRefreshSession) && runtimeEngineId === 'claude' ? {inputVerificationPending:true} : {}),
+        ...((assertSettingsTransitionPolicy || memoryRefreshSession || assertBrowserRefresh) && runtimeEngineId === 'claude' ? {inputVerificationPending:true} : {}),
         agentId: agent.id,
         conversationId: routingConversationId,
         runId,
@@ -1423,6 +1464,9 @@ export function registerAgentMessageRunRoute(
         v3FencingToken: trackedV3FencingToken!,
         mentionDepth: mentionDepth ?? 0,
         mentionTrail,
+        ...(!memoryRefreshSession && !assertSettingsTransitionPolicy && sourceActivations.some(({payload}) =>
+          typeof (payload as {assistantForegroundSelection?: unknown} | undefined)?.assistantForegroundSelection === "object")
+          ? {assistantForegroundRuntime:{engine:runtimeEngineId, model:effectiveModel, effort:effectiveEffort, speed:effectiveSpeed}} : {}),
         reachableArtifactIds: manifestArtifactIds,
         availableToolNames: availableRuntimeToolNames,
         historyRetrievalExcludedCommunicationEventIds: historyRetrievalFrozenExclusions,
@@ -1484,8 +1528,10 @@ export function registerAgentMessageRunRoute(
         runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
         retainedVerifiedContext,
         assertOrdinaryResumeCurrent,
+        codexAccountBoundary,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
+        assertBrowserRefresh,
         memoryRefreshSession,
         assertSettingsTransitionPolicy,
         validateSettingsTransitionSources,
@@ -1494,6 +1540,7 @@ export function registerAgentMessageRunRoute(
         capabilityRestrictions,
         connectedToolApprovals,
         assertAssistantAssignmentCurrent,
+        moderatorChallengeScope:request.body.v3ModeratorChallengeScope,
         inputFiles,
         runtimeAttachmentDirectory,
         runtimeAttachmentCleanupAfterRun,

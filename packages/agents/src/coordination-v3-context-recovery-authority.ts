@@ -29,16 +29,22 @@ export const stoppedContextRecoverySourceSql = (run: string): string => `(
       AND json_extract(cleanup.payload_json,'$.fencingToken')=${run}.fencing_token)
 )`;
 
-/** A completed turn can still contain an unconfirmed interruption. The
- * acknowledged turn binds the session; the steer remains unknown work. */
+/** Completion describes the acknowledged opening, not the follow-up. */
+export const completedUnknownSteeringSql = (run: string): string => `(
+  ${run}.status='completed' AND ${run}.terminal_at IS NOT NULL
+  AND ${run}.provider_session_id IS NOT NULL
+  AND ${run}.prompt_injection_state IN ('injected','injecting')
+  AND EXISTS (SELECT 1 FROM scheduler_prompt_injections turn
+    WHERE turn.run_id=${run}.id AND turn.kind='turn' AND turn.sequence=0 AND turn.state='acknowledged'
+      AND turn.submitted_at IS NOT NULL AND turn.acknowledged_at IS NOT NULL AND turn.provider_turn_id IS NOT NULL)
+  AND EXISTS (SELECT 1 FROM scheduler_prompt_injections steer
+    WHERE steer.run_id=${run}.id AND steer.kind='steer' AND steer.state='outcome_unknown')
+)`;
+
 export const uncertainContextRecoverySourceSql = (run: string): string => `(
-  ${stoppedContextRecoverySourceSql(run)} OR ${run}.status='outcome_unknown' OR (
-    ${run}.status='completed' AND ${run}.prompt_injection_state='injecting'
-    AND EXISTS (SELECT 1 FROM scheduler_prompt_injections turn
-      WHERE turn.run_id=${run}.id AND turn.kind='turn' AND turn.state='acknowledged')
-    AND EXISTS (SELECT 1 FROM scheduler_prompt_injections steer
-      WHERE steer.run_id=${run}.id AND steer.kind='steer' AND steer.state='outcome_unknown')
-  ))`;
+  ${stoppedContextRecoverySourceSql(run)} OR ${run}.status='outcome_unknown' OR
+  ${completedUnknownSteeringSql(run)}
+)`;
 
 interface Row {
   id: string; agent_id: string; project_id: string; source_run_id: string; scope_key: string;
@@ -63,9 +69,9 @@ export class CoordinationV3ContextRecoveryAuthority {
   constructor(private readonly sqlite: Database.Database, private readonly runtimeScopeAuthority: CoordinationV3RuntimeScopeAuthority) {}
   /** Internal maintenance policy: only independently saved, provably unsubmitted
    * human input in the retained source scope authorizes automatic recovery. */
-  hasPendingMaintenanceInput(boundary: Pick<ProviderContextRecoveryRequest,"agentId"|"projectId"|"scopeKey"|"sourceRunId">): boolean {
-    if(!this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(boundary.projectId,boundary.agentId,boundary.scopeKey))return false;
-    return Boolean(this.sqlite.prepare(`SELECT 1 FROM agent_activations a
+  pendingMaintenanceInputIds(boundary: Pick<ProviderContextRecoveryRequest,"agentId"|"projectId"|"scopeKey"|"sourceRunId">, firstOnly=false): string[] {
+    if(!this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(boundary.projectId,boundary.agentId,boundary.scopeKey))return [];
+    return (this.sqlite.prepare(`SELECT a.id FROM agent_activations a
       WHERE a.agent_id=? AND a.project_id=? AND a.scope_key=? AND a.kind='human_message' AND a.prompt_class='human'
         AND a.state IN ('pending','retry_pending') AND NOT ${chatArchiveActivationSql('a')} AND ${transitionUnsubmittedActivationSql('a')}
         -- An interrupted handoff belongs to its existing rollover authority;
@@ -76,7 +82,28 @@ export class CoordinationV3ContextRecoveryAuthority {
         AND EXISTS(SELECT 1 FROM activation_sources s JOIN runtime_communications c ON c.id=s.source_id
           WHERE s.activation_id=a.id AND s.source_kind='communication' AND c.project_id=a.project_id
             AND json_extract(c.sender_json,'$.kind')='user' AND json_extract(c.sender_json,'$.userId')='local-operator')
-      LIMIT 1`).get(boundary.agentId,boundary.projectId,boundary.scopeKey,boundary.sourceRunId));
+      ${firstOnly ? 'LIMIT 1' : 'ORDER BY a.created_at,a.rowid LIMIT 64'}`).all(boundary.agentId,boundary.projectId,boundary.scopeKey,boundary.sourceRunId) as {id:string}[]).map(row=>row.id);
+  }
+  hasPendingMaintenanceInput(boundary: Pick<ProviderContextRecoveryRequest,"agentId"|"projectId"|"scopeKey"|"sourceRunId">): boolean {
+    return this.pendingMaintenanceInputIds(boundary,true).length > 0;
+  }
+  reserveRetiredBrowserReconstruction(agentId:string,id:string,
+    proof: NonNullable<ProviderContextRecoveryProgress["retiredBrowserReconstruction"]>): void {
+    this.sqlite.transaction(() => {
+      const row=this.sqlite.prepare("SELECT * FROM provider_context_recovery_requests WHERE agent_id=? AND id=? AND state='unsupported_fenced'").get(agentId,id) as Row|undefined;
+      const prior=row?.progress_json?JSON.parse(row.progress_json) as ProviderContextRecoveryProgress:undefined;
+      if(!row || prior && (!['held','reserved'].includes(prior.phase) || prior.nativeInvoked || prior.deliveryRetryActivationId ||
+         prior.reconstructionRolloverId || prior.retiredBrowserReconstruction || prior.nativeOutcome ||
+         prior.usedTokens!==undefined || prior.contextUsageEventSequence!==undefined))
+        throw new ContextRecoveryConflictError('Browser retirement conflicts with another recovery operation');
+      this.assertSource(row);
+      if(!this.pendingMaintenanceInputIds(project(row)).includes(proof.activationId))
+        throw new ContextRecoveryConflictError('Browser retirement input no longer has exact unsubmitted authority');
+      this.sqlite.prepare('UPDATE provider_context_recovery_requests SET progress_json=? WHERE id=?')
+        .run(JSON.stringify({...prior,phase:'reserved',updatedAt:new Date().toISOString(),sourceWork:'held_unknown',retiredBrowserReconstruction:proof}),id);
+      this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+        VALUES(?,'settings_transition_retry_pending','preflight')`).run(proof.activationId);
+    }).immediate();
   }
   /** An interrupted settings handoff has its own Run. Recover only the exact
    * saved message that never entered it, and preserve the old Run as history. */
@@ -260,7 +287,7 @@ export class CoordinationV3ContextRecoveryAuthority {
     return this.sqlite.transaction(() => {
       const row = this.sqlite.prepare("SELECT * FROM provider_context_recovery_requests WHERE id=? AND agent_id=? AND state='unsupported_fenced'").get(id, agentId) as Row | undefined;
       const previous=row?.progress_json?JSON.parse(row.progress_json) as ProviderContextRecoveryProgress:undefined;
-      if (!row || previous?.deliveryRetryActivationId || previous && !(resumeUninvoked && !previous.nativeInvoked && ["reserved","drained","held"].includes(previous.phase))) return false;
+      if (!row || previous?.deliveryRetryActivationId || previous?.retiredBrowserReconstruction || previous && !(resumeUninvoked && !previous.nativeInvoked && ["reserved","drained","held"].includes(previous.phase))) return false;
       this.assertSource(row);
       if (this.sqlite.prepare(`SELECT 1 FROM provider_context_recovery_requests WHERE agent_id=? AND provider_session_id=?
         AND json_extract(progress_json,'$.nativeInvoked')=1 AND json_extract(progress_json,'$.phase')<>'context_accepted' LIMIT 1`)
@@ -375,13 +402,16 @@ export class CoordinationV3ContextRecoveryAuthority {
   private assertReconstructionRow(row:Row|undefined,rolloverId:string|undefined,allowHeldDeliveryRetry:boolean):ProviderContextRecoveryRequest {
     const recovery=row&&project(row),progress=recovery?.progress;
     const deliveryRetry=progress?.deliveryRetryActivationId;
-    if(!row||!recovery||!progress||!(deliveryRetry ? progress.phase==='reserved'||allowHeldDeliveryRetry&&progress.phase==='held' : progress.nativeInvoked&&['held','native_started'].includes(progress.phase))||
+    const retiredBrowser=progress?.retiredBrowserReconstruction;
+    if(!row||!recovery||!progress||!(deliveryRetry ? progress.phase==='reserved'||allowHeldDeliveryRetry&&progress.phase==='held' : retiredBrowser ? progress.phase==='reserved'&&!progress.nativeInvoked : progress.nativeInvoked&&['held','native_started'].includes(progress.phase))||
         progress.usedTokens!==undefined||progress.contextUsageEventSequence!==undefined||
         (progress.reconstructionRolloverId??null)!==(rolloverId??null))
       throw new ContextRecoveryConflictError('Canonical reconstruction requires its exact reserved recovery');
     const {agent_id:agentId,id}=row;
     if(!this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(row.project_id,agentId,row.scope_key))
       throw new ContextRecoveryConflictError('Recovery scope access changed');
+    if(retiredBrowser && !this.pendingMaintenanceInputIds(recovery).includes(retiredBrowser.activationId))
+      throw new ContextRecoveryConflictError('Browser retirement lost its exact unsubmitted input');
     if(!rolloverId)this.assertSource(row);
     else {
       // Retirement clears the accepted snapshot before asynchronous teardown.
@@ -481,7 +511,7 @@ export class CoordinationV3ContextRecoveryAuthority {
       if(deliveryRetry){
         this.sqlite.prepare(`INSERT INTO activation_sources(activation_id,source_kind,source_id)
           VALUES(?,'settings_transition_release',?)`).run(deliveryRetry,recovery.progress!.reconstructionPredecessorRolloverId);
-        this.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind IN ('settings_transition_reservation_wait','interrupted_provider_switch')")
+        this.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind IN ('settings_transition_reservation_wait','settings_transition_reservation_config','interrupted_provider_switch')")
           .run(deliveryRetry);
       }
       this.sqlite.prepare("UPDATE provider_context_recovery_requests SET state='dismissed',dismissed_at=?,progress_json=? WHERE id=? AND state='unsupported_fenced'")

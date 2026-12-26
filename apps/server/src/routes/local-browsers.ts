@@ -1,5 +1,6 @@
 import { createPublicKey, verify } from "node:crypto";
 import type { FastifyInstance } from "fastify";
+import { managedBrowserDisabled } from "../browser-security.js";
 import { LocalBrowserHub } from "../local-browser-hub.js";
 import { BrowserSessionError, type BrowserSessionManager, type BrowserScope } from "../browser-session-manager.js";
 
@@ -13,20 +14,21 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
   projectDeletionInProgress(projectId: string): boolean;
   deleteProjectBrowserGrant(projectId: string): void;
 }): void {
-  const hub = context.localBrowserHub ?? new LocalBrowserHub();
+  const enabled = context.projectBrowserSessions.managedBrowserEnabled !== false;
+  const hub = enabled ? context.localBrowserHub ?? new LocalBrowserHub() : undefined;
   const origin = process.env.PONDEROSA_LOCAL_BROWSER_ORIGIN;
   const wholeChromeOrigin = process.env.PONDEROSA_CHROME_SHARING_EXTENSION_ORIGIN;
-  if (wholeChromeOrigin && !/^chrome-extension:\/\/[a-p]{32}$/u.test(wholeChromeOrigin)) {
+  if (enabled && wholeChromeOrigin && !/^chrome-extension:\/\/[a-p]{32}$/u.test(wholeChromeOrigin)) {
     throw new Error("Chrome Sharing requires an exact extension origin.");
   }
   const desktop = process.env.PONDEROSA_LOCAL_BROWSER_MACOS === "1";
   const singleTab = process.env.PONDEROSA_LOCAL_BROWSER_SINGLE_TAB === "1";
   const encodedKey = process.env.PONDEROSA_LOCAL_BROWSER_PUBLIC_KEY;
-  if ((encodedKey || singleTab) && (!origin?.startsWith("https://") || URL.parse(origin)?.origin !== origin)) {
+  if (enabled && (encodedKey || singleTab) && (!origin?.startsWith("https://") || URL.parse(origin)?.origin !== origin)) {
     throw new Error("Local browser pairing requires an exact HTTPS origin.");
   }
-  if (origin && !singleTab && !encodedKey) throw new Error("Isolated browser pairing requires a device key.");
-  const key = encodedKey && origin ? createPublicKey({ key: Buffer.from(encodedKey, "base64url"), format: "der", type: "spki" }) : undefined;
+  if (enabled && origin && !singleTab && !encodedKey) throw new Error("Isolated browser pairing requires a device key.");
+  const key = enabled && encodedKey && origin ? createPublicKey({ key: Buffer.from(encodedKey, "base64url"), format: "der", type: "spki" }) : undefined;
   if (key && key.asymmetricKeyType !== "ed25519") {
     throw new Error("Local browser pairing requires an Ed25519 public key and an exact HTTPS origin.");
   }
@@ -41,16 +43,17 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     const transportToken = headers["x-ponderosa-local-browser-token"];
     return typeof transportToken === "string" ? transportToken : headers.authorization?.replace(/^Bearer\s+/i, "") ?? "";
   };
-  const safe = async <T>(reply: import("fastify").FastifyReply, work: () => Promise<T> | T) => {
-    try { return await work(); }
+  const safe = async <T>(reply: import("fastify").FastifyReply, work: (hub: LocalBrowserHub) => Promise<T> | T) => {
+    if (!hub) return reply.code(503).send(managedBrowserDisabled);
+    try { return await work(hub); }
     catch (error) { if (error instanceof BrowserSessionError) return reply.code(error.statusCode).send({ error: error.message }); throw error; }
   };
-  app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, () => {
+  app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => !enabled ? { enabled: false } : safe(reply, () => {
     check(request.params.projectId);
     const chat = context.projectBrowserScope(request.params.projectId).owner?.kind === "chat";
     return { enabled: Boolean((key || singleTab) && chat), ...(wholeChromeOrigin && chat ? { wholeChrome: true } : {}), ...(desktop && key ? { desktop: "macos" } : {}), ...(singleTab ? { singleTab: true } : {}) };
   }));
-  app.post<{ Params: { projectId: string }; Body: { tabUrl?: unknown; mode?: unknown } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, () => {
+  app.post<{ Params: { projectId: string }; Body: { tabUrl?: unknown; mode?: unknown } }>("/api/projects/:projectId/local-browser/pair", (request, reply) => safe(reply, hub => {
     check(request.params.projectId);
     const scope = context.projectBrowserScope(request.params.projectId);
     if (request.body?.mode === "chrome") {
@@ -70,10 +73,10 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     if (key && scope?.owner?.kind === "chat") return hub.pairing(scope.agentId, desktop ? origin : undefined);
     return reply.code(409).send({ code: "browser_profile_isolation_required", error: "Local window pairing cannot verify a separate sign-in profile for this Chat. Use its hosted browser, or the explicitly shared saved browser." });
   }));
-  app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/local-browser", (request, reply) => safe(reply, () => {
+  app.get<{ Params: { projectId: string } }>("/api/projects/:projectId/local-browser", (request, reply) => safe(reply, hub => {
     check(request.params.projectId); return hub.list(context.projectBrowserScope(request.params.projectId).agentId);
   }));
-  app.post<{ Params: { projectId: string; connectionId: string } }>("/api/projects/:projectId/local-browser/:connectionId/connect", (request, reply) => safe(reply, async () => {
+  app.post<{ Params: { projectId: string; connectionId: string } }>("/api/projects/:projectId/local-browser/:connectionId/connect", (request, reply) => safe(reply, async hub => {
     const { projectId, connectionId } = request.params;
     check(projectId);
     const scope = context.projectBrowserScope(projectId);
@@ -82,7 +85,7 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     await context.projectBrowserSessions.open(scope, undefined, "operator", hub.factory(scope.agentId, connectionId));
     return { ok: true };
   }));
-  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; proof?: unknown; desktopChat?: unknown; singleTab?: boolean; submissionClick?: unknown; boundSubmissionClick?: unknown; exactSubmissionTarget?: unknown; networkObservation?: unknown; instanceId?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, () => {
+  app.post<{ Body: { code?: unknown; url?: unknown; title?: unknown; protocolVersion?: unknown; paused?: unknown; proof?: unknown; desktopChat?: unknown; singleTab?: boolean; submissionClick?: unknown; boundSubmissionClick?: unknown; exactSubmissionTarget?: unknown; networkObservation?: unknown; instanceId?: unknown } }>("/api/local-browser/claim", (request, reply) => safe(reply, hub => {
     const body = request.body;
     if (body?.protocolVersion !== 5 || typeof body.paused !== "boolean") throw new BrowserSessionError("Use the isolated-profile Ponderosa browser extension.", 409);
     if (typeof body?.code !== "string" || body.code.length !== 32 || typeof body.url !== "string" || body.url.length > 4096 || typeof body.title !== "string" || body.title.length > 512) throw new BrowserSessionError("Invalid pairing request.");
@@ -121,25 +124,25 @@ export function registerLocalBrowserRoutes(app: FastifyInstance, context: {
     // The extension uses the opaque grant. The Chat-owned connection list serves metadata.
     return { token: issued.token, connection: { id: issued.connection.id } };
   }));
-  app.post<{ Params: { id: string }; Body: { paused?: unknown; epoch?: unknown; shareAllWindows?: boolean } }>("/api/local-browser/connections/:id/state", (request, reply) => safe(reply, () => {
+  app.post<{ Params: { id: string }; Body: { paused?: unknown; epoch?: unknown; shareAllWindows?: boolean } }>("/api/local-browser/connections/:id/state", (request, reply) => safe(reply, hub => {
     if (typeof request.body?.paused !== "boolean" || typeof request.body.epoch !== "number") throw new BrowserSessionError("Invalid browser state.");
     const owner = hub.state(request.params.id, token(request.headers), request.body.paused, request.body.epoch, request.body.shareAllWindows);
     if (owner) context.deleteProjectBrowserGrant(owner);
     return { ok: true };
   }));
-  app.post<{ Params: { id: string } }>("/api/local-browser/connections/:id/poll", (request, reply) => safe(reply, async () => {
+  app.post<{ Params: { id: string } }>("/api/local-browser/connections/:id/poll", (request, reply) => safe(reply, async hub => {
     const abort = new AbortController();
     const closed = () => abort.abort();
     reply.raw.once("close", closed);
     try { return await hub.poll(request.params.id, token(request.headers), abort.signal); }
     finally { reply.raw.removeListener("close", closed); }
   }));
-  app.post<{ Params: { id: string }; Body: { id?: unknown; value?: unknown; failed?: unknown; reinspect?: boolean } }>("/api/local-browser/connections/:id/result", { bodyLimit: 24 * 1024 * 1024 }, (request, reply) => safe(reply, () => {
+  app.post<{ Params: { id: string }; Body: { id?: unknown; value?: unknown; failed?: unknown; reinspect?: boolean } }>("/api/local-browser/connections/:id/result", { bodyLimit: 24 * 1024 * 1024 }, (request, reply) => safe(reply, hub => {
     if (typeof request.body?.id !== "string" || typeof request.body.failed !== "boolean") throw new BrowserSessionError("Invalid browser result.");
     hub.result(request.params.id, token(request.headers), request.body.id, request.body.value, request.body.failed, request.body.reinspect === true);
     return { ok: true };
   }));
-  app.post<{ Params: { id: string }; Body: { reason?: "offline" | "stopped" } }>("/api/local-browser/connections/:id/detached", (request, reply) => safe(reply, () => {
+  app.post<{ Params: { id: string }; Body: { reason?: "offline" | "stopped" } }>("/api/local-browser/connections/:id/detached", (request, reply) => safe(reply, hub => {
     const reason = request.body?.reason;
     if (reason !== undefined && reason !== "offline" && reason !== "stopped") throw new BrowserSessionError("Invalid Chrome disconnect reason.");
     hub.detached(request.params.id, token(request.headers), reason);

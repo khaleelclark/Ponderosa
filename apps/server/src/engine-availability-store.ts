@@ -6,6 +6,8 @@ import {
   type ProviderFailureCategory,
 } from "@ponderosa/core";
 
+const TRANSIENT_PROVIDER_REFUSALS = new Set(["unavailable", "capacity", "rate_limit", "throttled", "unknown"]);
+
 export type EngineAvailabilityEvidenceSource = "provider_run" | "operator_probe";
 
 export interface EngineAvailabilityEvidence {
@@ -18,6 +20,12 @@ export interface EngineAvailabilityEvidence {
   /** Legacy records have no provenance and cannot qualify a new artifact. */
   buildRevision?: string;
   instanceId?: string;
+}
+
+export function providerRefusalRetryAt(evidence: EngineAvailabilityEvidence): number | undefined {
+  const retryAt = Date.parse(evidence.observedAt) + 60_000;
+  return Number.isFinite(new Date(retryAt).getTime()) && TRANSIENT_PROVIDER_REFUSALS.has(evidence.failureCategory ?? "unknown")
+    ? retryAt : undefined;
 }
 
 /**
@@ -76,8 +84,8 @@ export class EngineAvailabilityStore {
     if(!evidence||evidence.available)return undefined;
     // Inconclusive/transient access failures may be revalidated by a new owned
     // operation after a bounded hold. Polling never spends provider tokens.
-    const transient=['unavailable','capacity','rate_limit','throttled','unknown'].includes(evidence.failureCategory??'unknown');
-    if(transient&&Date.now()-Date.parse(evidence.observedAt)>=60_000)return undefined;
+    const retryAt = providerRefusalRetryAt(evidence);
+    if (retryAt !== undefined && Date.now() >= retryAt) return undefined;
     return evidence;
   }
 

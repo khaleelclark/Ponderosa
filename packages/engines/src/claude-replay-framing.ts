@@ -27,14 +27,14 @@ function digest(value: unknown): string {
 
 /** Only exact expected user media echoes may exceed the ordinary output limit. */
 export class ClaudeReplayFraming {
-  private readonly pending = new Map<string, { digest: string; limit: number }>();
+  private readonly pending = new Map<string, { digest: string; limit: number; ignoreMismatch: boolean }>();
   constructor(private readonly sessionId: string, private readonly onAccepted?: (id:string)=>void) {}
 
-  expect(id: string, message: unknown, frameBytes: number): void {
+  expect(id: string, message: unknown, frameBytes: number, ignoreMismatch = false): void {
     if (this.pending.has(id) || this.pending.size >= 32) throw new Error("Claude media replay window is full or duplicated");
     const limit = Math.max(JSONL_MAX_RECORD_BYTES, frameBytes + ENVELOPE_HEADROOM);
     if (limit > MAX_MEDIA_RECORD_BYTES) throw new Error("Claude media frame exceeds its bounded replay budget");
-    this.pending.set(id, { digest: digest(message), limit });
+    this.pending.set(id, { digest: digest(message), limit, ignoreMismatch });
   }
   forget(id: string): void { this.pending.delete(id); }
   clear(): void { this.pending.clear(); }
@@ -58,6 +58,7 @@ export class ClaudeReplayFraming {
         message: { role: "user", content: [] } };
     }
     if (expected && event?.type === "user" && event.isReplay === true) {
+      if (expected.ignoreMismatch && size <= JSONL_MAX_RECORD_BYTES) return undefined;
       throw new Error("Claude media replay did not match the submitted input");
     }
     if (size > JSONL_MAX_RECORD_BYTES) throw new JsonlRecordLimitError(JSONL_MAX_RECORD_BYTES);

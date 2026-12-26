@@ -4,7 +4,7 @@ import { CapabilityPolicyStore, type AgentStore, type WorkspaceStore } from "@po
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ActiveRun, AgentMessageCapability } from "../app-contracts.js";
 import type { BrowserProfileAuthority } from "../browser-profile-authority.js";
-import { validateBrowserUrl } from "../browser-security.js";
+import { managedBrowserDisabled, validateBrowserUrl } from "../browser-security.js";
 import { linuxBrowserBrokerAvailable, startLinuxBrokeredBrowser } from "../computer-use/linux-browser-client.js";
 import { startMacBrowserComputerUse } from "../computer-use/mac-browser-driver.js";
 import { discoverMacDesktopWindows, macDesktopAvailable, macDesktopDiagnostics, requestMacDesktopPermission, startMacDesktop } from "../computer-use/mac-desktop-driver.js";
@@ -19,6 +19,7 @@ interface Context {
   sessions: ComputerUseSessions;
   browserProfiles: BrowserProfileAuthority;
   browserProfileRoot: string;
+  managedBrowserEnabled?: boolean;
   available(): boolean;
   ownsRun(capability: AgentMessageCapability, run: ActiveRun | undefined): boolean;
   liveOwner(projectId: string, agentId: string, conversationId: string): boolean;
@@ -106,6 +107,11 @@ async function measure<T>(
 export function registerComputerUseRoutes(app: FastifyInstance, context: Context): void {
   const { store, workspace, sessions } = context;
   const policies = new CapabilityPolicyStore(store.sqlite);
+  const assertManagedTarget = (target: ComputerUseApp) => {
+    if (target === "browser" && context.managedBrowserEnabled === false) {
+      throw new ComputerUseError(503, managedBrowserDisabled.code, managedBrowserDisabled.error);
+    }
+  };
   const enabled = () => workspace.getPreferences().computerUseEnabled === true;
   const macDesktopAllowed = () => workspace.getPreferences().computerUseMacDesktopAllowed === true;
   const status = (): ComputerUseStatus => {
@@ -156,6 +162,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
   app.get<{ Querystring: { sessionId?: string } }>("/api/computer-use/frame", async (request, reply) => {
     try {
       const session = sessions.byOperator(request.query.sessionId);
+      assertManagedTarget(session.app);
       const { png, view, epoch, viewerProof } = await measure(request, { stage: "viewer_preview", sessionId: session.id, revision: session.revision },
         () => sessions.frame(session, true));
       if (viewerProof) reply.header("x-ponderosa-frame-proof", viewerProof);
@@ -168,6 +175,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
   app.get<{ Querystring: { sessionId?: string; stream?: string } }>("/api/computer-use/cursor", async (request, reply) => {
     try {
       const session = sessions.byOperator(request.query.sessionId);
+      assertManagedTarget(session.app);
       reply.header("cache-control", "private, no-store");
       if (request.query.stream !== "1") return reply.send(sessions.cursor(session));
       let pending: ComputerUseCursorState | undefined;
@@ -210,7 +218,9 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
 
   app.post<{ Body: { sessionId?: unknown; epoch?: unknown } }>("/api/computer-use/foreground", async (request, reply) => {
     try {
-      await sessions.approveForeground(sessions.byOperator(request.body?.sessionId), request.body?.epoch);
+      const session = sessions.byOperator(request.body?.sessionId);
+      assertManagedTarget(session.app);
+      await sessions.approveForeground(session, request.body?.epoch);
       return status();
     } catch (error) { return handleError(error, reply); }
   });
@@ -218,6 +228,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
   app.post<{ Body: { sessionId?: unknown; input?: unknown; revision?: unknown; viewerProof?: unknown } }>("/api/computer-use/input", { bodyLimit: 8 * 1024 }, async (request, reply) => {
     try {
       const session = sessions.byOperator(request.body?.sessionId);
+      assertManagedTarget(session.app);
       return await measure(request, { stage: "operator_input", sessionId: session.id, revision: session.revision },
         () => sessions.input(session, true, request.body?.input, request.body?.revision, request.body?.viewerProof));
     } catch (error) { return handleError(error, reply); }
@@ -248,6 +259,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
             context.activeRuns.get(agent.id) !== run || !context.ownsRun(capability, run) ||
             run.runtimeEngineId !== "codex" || !capability.availableToolNames.includes(PONDEROSA_COMPUTER_USE_TOOL.name)) return false;
         if (target === "desktop" && !macDesktopAllowed()) return false;
+        if (target === "browser" && context.managedBrowserEnabled === false) return false;
         const current = store.getAgent(agent.id);
         const chat = store.getConversation(agent.conversationId);
         if (current?.conversationId !== agent.conversationId || current.projectId !== agent.projectId ||
@@ -268,6 +280,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
       };
       try {
         const { operation, app: target, input, revision, url, bundleId, windowId, observe, foreground, waitFor } = request.body ?? {};
+        if (target === "browser" && operation !== "close") assertManagedTarget(target);
         const observeCompleted = async (view: NonNullable<ComputerUseStatus["session"]>, before?: Buffer) => {
           if (observe !== true) return view;
           try {
@@ -348,6 +361,7 @@ export function registerComputerUseRoutes(app: FastifyInstance, context: Context
           target === "desktop" ? { foreground: foreground === true, windowId: windowId as string | undefined } : undefined));
         }
         const session = sessions.byAgent(run);
+        if (operation !== "close") assertManagedTarget(session.app);
         if (operation === "select_window") {
           if (!isMacWindowId(windowId)) return reply.code(400).send({ code: "invalid_window", error: "Select a window ID from the Mac window list." });
           return await observeCompleted(await sessions.selectWindow(session, windowId));

@@ -1,3 +1,4 @@
+import { unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
 import { failedSettingsHandoffUnsubmittedSql, transitionUnsubmittedActivationSql } from "./coordination-v3-transition-unsubmitted.js";
 import type Database from "better-sqlite3";
 
@@ -25,7 +26,15 @@ export function settingsTransitionActivationHoldSql(activation:string):string {
           WHERE released.activation_id=${activation}.id AND released.source_kind='settings_transition_release'
             AND released.source_id=rollover.id)
     )
-    OR (${activation}.kind='required_reply_recovery' AND EXISTS (
+    OR (${activation}.kind='required_reply_recovery' AND (EXISTS (
+      SELECT 1 FROM scheduler_runs original
+      JOIN activation_sources history ON history.source_kind='interrupted_provider_switch' AND history.source_id=original.id
+      JOIN agent_activations successor ON successor.id=history.activation_id
+        AND successor.agent_id=original.agent_id AND successor.project_id=original.project_id AND successor.scope_key=original.scope_key
+      WHERE original.id=json_extract(${activation}.payload_json,'$.requiredReplyRecovery.sourceRunId')
+        AND original.agent_id=${activation}.agent_id AND original.project_id=${activation}.project_id AND original.scope_key=${activation}.scope_key
+        AND successor.state<>'cancelled'
+    ) OR EXISTS (
       SELECT 1 FROM provider_context_recovery_requests recovery
       WHERE recovery.agent_id=${activation}.agent_id AND recovery.project_id=${activation}.project_id
         AND recovery.scope_key=${activation}.scope_key
@@ -41,7 +50,7 @@ export function settingsTransitionActivationHoldSql(activation:string):string {
                   AND predecessor.agent_id=recovery.agent_id AND predecessor.project_id=recovery.project_id
                   AND predecessor.scope_key=recovery.scope_key AND predecessor.provider_session_generation=recovery.provider_session_id
                   AND predecessor.replacement_run_id=original.id)))))
-    ) AND NOT EXISTS (
+    )) AND NOT EXISTS (
       SELECT 1 FROM activation_sources reviewed JOIN coordination_idempotency proof
         ON proof.project_id=${activation}.project_id AND proof.operation='reviewed_steering_continue'
         AND json_extract(proof.result_json,'$.activationId')=${activation}.id
@@ -55,6 +64,11 @@ export function settingsTransitionActivationHoldSql(activation:string):string {
         AND json_extract(recovery.progress_json,'$.reconstructionRolloverId') IS NOT NULL
         AND (( ${activation}.kind IN ('context_rollover_handoff','context_rollover_continuation')
           AND json_extract(${activation}.payload_json,'$.rolloverId')=json_extract(recovery.progress_json,'$.reconstructionPredecessorRolloverId'))
+          OR EXISTS(SELECT 1 FROM context_rollovers predecessor
+            WHERE predecessor.id=json_extract(recovery.progress_json,'$.reconstructionPredecessorRolloverId')
+              AND predecessor.agent_id=recovery.agent_id AND predecessor.project_id=recovery.project_id
+              AND predecessor.scope_key=recovery.scope_key AND predecessor.provider_session_generation=recovery.provider_session_id
+              AND predecessor.continuation_activation_id=${activation}.id)
           OR EXISTS(SELECT 1 FROM activation_sources old
             WHERE old.activation_id=${activation}.id AND old.source_kind='context_rollover_recovery'
               AND old.source_id=json_extract(recovery.progress_json,'$.reconstructionPredecessorRolloverId'))))
@@ -102,6 +116,8 @@ export function unsettledSettingsTransitionPredecessor(
       AND json_type(handoff.payload_json,'$.settingsTransition')='object'
       AND coalesce(json_extract(handoff.payload_json,'$.settingsTransition.engineId'),ag.active_engine)=ag.active_engine
       AND json_extract(handoff.payload_json,'$.settingsTransition.activationId')<>?
+      AND NOT EXISTS(SELECT 1 FROM activation_sources restored WHERE restored.source_kind='restored_settings_unsubmitted'
+        AND restored.source_id=prior.id AND restored.activation_id=json_extract(handoff.payload_json,'$.settingsTransition.activationId'))
       AND (prior.state='outcome_unknown' OR prior.state='failed' AND NOT ${failedSettingsHandoffUnsubmittedSql('prior')})
       AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery
         WHERE recovery.agent_id=prior.agent_id AND recovery.project_id=prior.project_id AND recovery.scope_key=prior.scope_key
@@ -123,14 +139,20 @@ export type SettingsTransitionDeliveryHold = {
  * exists. This query is batched across receipts. */
 export function settingsTransitionDeliveryHolds(
   db:Database.Database, projectId:string, activationIds:string[], mode:"human"|"request"="human",
+  unresolvedDelivery?: ReadonlySet<string>,
 ):Map<string,SettingsTransitionDeliveryHold> {
   const result=new Map<string,SettingsTransitionDeliveryHold>();
   if (!activationIds.length) return result;
+  const deliveryHold = unresolvedDelivery
+    ? 'a.id IN (SELECT value FROM json_each(@unresolvedDelivery))'
+    : unresolvedSteeringForActivationSql('a.id', true);
   const rows=db.prepare(`SELECT a.id,a.state,a.kind,a.prompt_class,
       EXISTS(SELECT 1 FROM activation_sources x JOIN runtime_communications m ON m.id=x.source_id
         WHERE x.activation_id=a.id AND x.source_kind='communication' AND m.project_id=a.project_id
           AND json_extract(m.sender_json,'$.kind')='user' AND json_extract(m.sender_json,'$.userId')='local-operator') AS operator_authored,
-      ${transitionUnsubmittedActivationSql('a')} AS unsubmitted,
+      CASE WHEN r.id IS NOT NULL OR EXISTS (SELECT 1 FROM activation_sources hold
+        WHERE hold.activation_id=a.id AND hold.source_kind='settings_transition_reservation_wait')
+        THEN ${transitionUnsubmittedActivationSql('a')} AND NOT (${deliveryHold}) ELSE 0 END AS unsubmitted,
       (SELECT x.source_id FROM activation_sources x WHERE x.activation_id=a.id
         AND x.source_kind='settings_transition_reservation_wait' ORDER BY x.source_id LIMIT 1) AS reservation,
       ag.active_session_id,ag.active_session_contract_hash,
@@ -154,9 +176,10 @@ export function settingsTransitionDeliveryHolds(
         AND json_extract(h.payload_json,'$.settingsTransition.activationId')=a.id)
     LEFT JOIN agent_activations handoff ON handoff.id=source.activation_id AND handoff.kind='context_rollover_handoff'
       AND json_extract(handoff.payload_json,'$.settingsTransition.activationId')=a.id
-    WHERE a.project_id=? AND a.id IN (SELECT value FROM json_each(?))
+    WHERE a.project_id=@projectId AND a.id IN (SELECT value FROM json_each(@activationIds))
     ORDER BY a.id,r.created_at,r.id,handoff.created_at,handoff.id`)
-    .all(projectId,JSON.stringify([...new Set(activationIds)])) as Array<{
+    .all({projectId,activationIds:JSON.stringify([...new Set(activationIds)]),
+      unresolvedDelivery:JSON.stringify([...(unresolvedDelivery ?? [])])}) as Array<{
       id:string;state:string;kind:string;prompt_class:string;operator_authored:number;unsubmitted:number;reservation:string|null;active_session_id:string|null;active_session_contract_hash:string|null;
       rollover_id:string|null;rollover_state:string|null;handoff_event_id:string|null;replacement_run_id:string|null;
       handoff_id:string|null;handoff_state:string|null;old_session_id:string|null;old_contract_hash:string|null;rollover_attached:number;rollover_unsubmitted:number;
@@ -204,5 +227,5 @@ export function retrySettingsTransitionHold(db:Database.Database,activationId:st
     if(changed.changes!==1||handoff.changes!==1) throw Error('Settings transition changed before retry');
   }
   if (hold.reprepare || deferSteering && !hold.rolloverId) db.prepare("INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id) VALUES(?,'settings_transition_retry_pending','preflight')").run(activationId);
-  db.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'").run(activationId);
+  db.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind IN ('settings_transition_reservation_wait','settings_transition_reservation_config')").run(activationId);
 }

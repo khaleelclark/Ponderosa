@@ -30,13 +30,13 @@ export function PrimaryHeaderActionsProvider({
   onOpenProviderSettings,
   suppressChrome = false,
   children,
-  workspaceStatus,
+  creationRecovery,
 }: {
   preferredProvider?: string;
   suppressChrome?: boolean;
   onOpenProviderSettings(): void;
   children: ReactNode;
-  workspaceStatus?: ReactNode;
+  creationRecovery?: ReactNode;
 }): JSX.Element {
   const theme = useTheme();
   const narrow = useMediaQuery(theme.breakpoints.down("sm"));
@@ -58,12 +58,12 @@ export function PrimaryHeaderActionsProvider({
   if (suppressChrome) return (
     <PrimaryHeaderActionsContext.Provider value={value}>
       {children}
-      <Box ref={setFallbackOutlet} data-core-workspace-status sx={{
+      <Box ref={setFallbackOutlet} data-chat-creation-recovery sx={{
         position: "fixed", top: { xs: 76, sm: 76 }, right: 12,
         zIndex: theme.zIndex.snackbar, display: "flex", alignItems: "center", gap: 1,
         "&:empty": { display: "none" },
       }} />
-      {workspaceStatus && fallbackOutlet ? createPortal(workspaceStatus, fallbackOutlet) : null}
+      {creationRecovery && fallbackOutlet ? createPortal(creationRecovery, fallbackOutlet) : null}
     </PrimaryHeaderActionsContext.Provider>
   );
 
@@ -96,7 +96,7 @@ export function PrimaryHeaderActionsProvider({
           {children}
         </Box>
       </Box>
-      {workspaceStatus && (activeOutlet ?? fallbackOutlet) ? createPortal(workspaceStatus, (activeOutlet ?? fallbackOutlet)!) : null}
+      {creationRecovery && (activeOutlet ?? fallbackOutlet) ? createPortal(creationRecovery, (activeOutlet ?? fallbackOutlet)!) : null}
       <ProviderQuotaIndicator
         renderTrigger={activeRegistration?.renderTrigger}
         preferredProvider={preferredProvider}

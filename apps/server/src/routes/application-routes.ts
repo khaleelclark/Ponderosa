@@ -13,12 +13,14 @@ import type {
   AssetDto,
   ResolveDecisionRequest,
   GlobalChatSearchResponseDto,
+  UpdateWorkspacePreferencesRequest,
 } from "@ponderosa/core";
 import type { FastifyInstance } from "fastify";
 import {
   BrowserSessionError,
   type BrowserScope,
 } from "../browser-session-manager.js";
+import { managedBrowserDisabled } from "../browser-security.js";
 import { BrowserProfileError } from "../browser-profile-authority.js";
 import { decisionPayloadError } from "../decision-payload.js";
 import { withDecisionAttachments } from "../decision-attachments.js";
@@ -104,11 +106,11 @@ type ApplicationRoutesContext =
     "attachmentDeletionInProgress" | "conversationDeletionInProgress" |
     "deploymentDraining" | "assetMetadata" |
     "assetReconciliationInProgress" | "workingCopies"> &
-  Parameters<typeof registerWorkspacePreferenceRoutes>[1] &
+  Omit<Parameters<typeof registerWorkspacePreferenceRoutes>[1], "updateWorkspacePreferences" | "managedBrowserEnabled"> &
   Parameters<typeof registerNotificationListRoute>[1] &
   Omit<Parameters<typeof registerPushRoutes>[1], "configuration"> &
   Omit<Parameters<typeof registerStreamRoutes>[1],
-    "serverClosed" | "maxSubscribersPerStream" | "agentSubscriberCount"> &
+    "serverClosed" | "maxSubscribersPerStream" | "agentSubscriberCount" | "managedBrowserEnabled"> &
   Omit<Parameters<typeof registerBrowserRoutes>[1],
     "projectExists" | "agentExists" | "projectDeletionInProgress" | "agentDeletionInProgress" | "operatorBrowserScope" | "browserOwnerForAgent" |
     "getProjectBrowserGrant" | "setProjectBrowserGrant" |
@@ -119,7 +121,7 @@ type ApplicationRoutesContext =
   Omit<Parameters<typeof registerEngineRoutes>[1],
     "authStatuses" | "availability" | "projectDeletionInProgress" |
     "discoverModelCatalog" | "validateModel" | "discoverCapabilities" |
-    "readCapabilities"> & {
+    "readCapabilities" | "updateWorkspacePreferences" | "managedBrowserEnabled"> & {
     serverContext: ServerContext;
     registerLinkPreviewRoutes(app: FastifyInstance): void;
     agentWorkProjection: Parameters<typeof registerAgentWorkRoutes>[1]["projection"];
@@ -152,14 +154,15 @@ type ApplicationRoutesContext =
     isDeploymentDraining(): boolean;
     notifyScheduler(): void;
     runtimeElicitations: RuntimeElicitationBroker;
-    setMaxConcurrentRuns: Parameters<typeof registerWorkspacePreferenceRoutes>[1]["setMaxConcurrentRuns"];
+    setMaxConcurrentRuns(maxConcurrentRuns: number): boolean;
+    providerAvailabilityChanged(id: string, enabled: boolean): void;
     pocketVoice: Parameters<typeof registerWorkspacePreferenceRoutes>[1]["pocketVoice"];
   };
 
 export function registerApplicationRoutes(
   app: PonderosaServer,
   context: ApplicationRoutesContext,
-): {createChat: ReturnType<typeof registerProjectRoutes>["createChat"];packageEngine: ReturnType<typeof registerAgentPackageRoutes>["packageEngine"];deleteConversation:ReturnType<typeof registerConversationRoutes>["deleteConversation"];chatDeletionBatches: ReturnType<typeof registerConversationRoutes>["chatDeletionBatches"];refreshAppApproval(decision: DecisionDto): Promise<DecisionDto>} {
+): {createChat: ReturnType<typeof registerProjectRoutes>["createChat"];packageEngine: ReturnType<typeof registerAgentPackageRoutes>["packageEngine"];drainBackgroundImports():Promise<void>;deleteConversation:ReturnType<typeof registerConversationRoutes>["deleteConversation"];chatDeletionBatches: ReturnType<typeof registerConversationRoutes>["chatDeletionBatches"];refreshAppApproval(decision: DecisionDto): Promise<DecisionDto>} {
   const {
     opts,
     store,
@@ -200,6 +203,7 @@ export function registerApplicationRoutes(
     engineAvailability,
     providerEnabled,
     resourceAdmissionHeld,
+    moderatorDispatchBlocked,
     agentWorkProjection,
     createOperationalNotification,
     reconcileProjectWorkspace,
@@ -296,6 +300,8 @@ export function registerApplicationRoutes(
     markEngineModelUnavailable,
     providerUsageCenter,
     providerUsageState,
+    captureProviderAvailability,
+    providerAvailabilityChanged,
     readEngineCapabilities,
     refreshProviderUsageAfterRun,
     reportProviderAccountChanged,
@@ -604,6 +610,7 @@ app.get<{ Params: { id: string; seq: string } }>(
 );
 
 const agentPackages=registerAgentPackageRoutes(app, {
+  isClosed,
   custodyOwner:context.custodyOwner,
   destinationRuntimeIdle:context.destinationRuntimeIdle,
   assertLifecycleEffectsSettled:context.assertLifecycleEffectsSettled,
@@ -632,7 +639,7 @@ const agentPackages=registerAgentPackageRoutes(app, {
 registerAgentUsageRoute(app, serverContext);
 
 registerAgentMaintenanceRoutes(app, {
-  store, workspace, engineAuthStatuses, coordinationV3, engines, deletingAgentIds,
+  opts, store, workspace, engineAuthStatuses, coordinationV3, engines, deletingAgentIds,
   cachedModelOptions, commitAgentDeletion,
   activeRuns, workingCopies, clearAgentResumeSession,
   drainRuntime: async (agentId, projectId) => {
@@ -719,9 +726,10 @@ registerAgentMessageRunRoute(app, {
     deletingAttachmentKeys.has(attachmentDeletionKey(agentId, attachmentId)),
   conversationDeliveryLeases,
   agentDeliveryLeases,
+  onAssetMaintenanceWait: context.onAssetMaintenanceWait,
   assetReconciliationInProgress: agentId => reconcilingAssetAgentIds.has(agentId),
   coordinationV3WorkerId, v3DispatchKey, deploymentDraining: isDeploymentDraining,
-  isClosed: isClosed, providerEnabled, resourceAdmissionHeld, leaseExpiry, reusableRuntime, openingRuntime,
+  isClosed: isClosed, providerEnabled, resourceAdmissionHeld, moderatorDispatchBlocked, leaseExpiry, reusableRuntime, openingRuntime,
   closingRuntime, oneShotRuntime, runtimeAuthority, pruneRuntimeAuthority, clearAgentResumeSession,
   assetMetadata, recordCommunication, reconcileRuntimeCommunicationProjections,
   notifyManagerOfChildFailure, notifyScheduler: notifyScheduler,
@@ -744,12 +752,35 @@ registerAgentMessageRunRoute(app, {
   workingCopies,
 });
 
+const updateWorkspacePreferences = (patch: UpdateWorkspacePreferencesRequest) => {
+  const previous = workspace.getPreferences();
+  const cursor = workspace.cursor();
+  const updated = workspace.updatePreferences(patch);
+  // Publish the saved preferences before a derived credit cutoff advances the stream.
+  publishWorkspaceSince(cursor);
+  let providerReenabled = false;
+  if (patch.providerAvailability !== undefined) {
+    for (const id of engines.keys()) {
+      const enabled = updated.providerAvailability[id] !== false;
+      if (enabled === (previous.providerAvailability[id] !== false)) continue;
+      providerAvailabilityChanged(id, enabled);
+      providerReenabled ||= enabled;
+    }
+  }
+  const capacityWokeScheduler = updated.maxConcurrentAgentRuns !== previous.maxConcurrentAgentRuns &&
+    setMaxConcurrentRuns(updated.maxConcurrentAgentRuns);
+  if (providerReenabled && !capacityWokeScheduler) notifyScheduler();
+  return updated;
+};
+
+const managedBrowserEnabled = opts.managedBrowserPolicy?.mode === "on";
 registerWorkspacePreferenceRoutes(app, {
+  managedBrowserEnabled,
   pocketVoice: context.pocketVoice,
   opts, store, coordinationV3, workspace, engines, activeRuns, scheduledSessionRollovers,
   organizationEnvelopeStates, engineModelCatalogCache, cachedModelOptions,
   applyOperatorModelOptions, publishWorkspaceSince,
-  setMaxConcurrentRuns: setMaxConcurrentRuns,
+  updateWorkspacePreferences,
   clearAgentResumeSession, persistentRuntimeForTermination, teardownPersistentRuntime,
 });
 
@@ -868,6 +899,11 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
   if (request.body?.skip && current.status === "resolved") {
     return reply.code(409).send({ error: "This question has already been answered" });
   }
+  const optionId = body.optionId?.trim();
+  if (browserSessions.managedBrowserEnabled === false && current.approvalScope?.kind === "saved_browser" &&
+      (current.status === "pending" ? optionId === "approve" : current.response?.optionId === "approve")) {
+    return reply.code(503).send(managedBrowserDisabled);
+  }
   if (current.status !== "pending") {
     if (current.status === "resolved" || (current.status === "cancelled" && current.response?.skipped)) {
       if (current.approvalScope?.kind === "saved_browser" && current.response?.optionId === "approve") {
@@ -885,7 +921,6 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
     }
     return current;
   }
-  const optionId = request.body?.optionId?.trim();
   const text = request.body?.text?.trim();
   if (request.body?.skip !== undefined) {
     if (deletingAgentIds.has(current.agentId) ||
@@ -925,11 +960,17 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
         return reply.code(400).send({ error: "Confirm the connection, choose Not Now, or send another response to the Agent" });
       }
       if (current.runtimeAction.mode !== "url" &&
-          optionId !== "submit" && optionId !== "allow_run" && optionId !== "decline") {
+          optionId !== "submit" && optionId !== "allow_run" && optionId !== "allow_chat_browsing" && optionId !== "decline") {
         return reply.code(400).send({ error: "Submit the requested information, choose Not Now, or send another response to the Agent" });
       }
       if (optionId === "submit" && request.body?.content === undefined) {
         return reply.code(400).send({ error: "The requested form is incomplete" });
+      }
+      if (optionId === "allow_chat_browsing" && (!current.conversationId || text ||
+          !current.options.some(option => option.id === optionId) ||
+          current.conversationId !== store.getAgent(current.agentId)?.conversationId ||
+          !runtimeElicitations.canApproveBrowsing(liveRuntimeAction))) {
+        return reply.code(400).send({ error: "Browsing approval requires a live Playwright confirmation for this Chat." });
       }
       if (optionId === "allow_run" && !runtimeElicitations.canRememberForRun(liveRuntimeAction)) {
         return reply.code(400).send({ error: "Only confirmation requests can be allowed for the rest of this run" });
@@ -977,6 +1018,9 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
     }
   }
   const complete = async (attachments: AssetDto[]) => {
+    if (optionId === "allow_chat_browsing" && (!current.runtimeAction || !runtimeElicitations.action(current.id))) {
+      return reply.code(410).send({ error: "This browser request expired." });
+    }
     const latest = workspace.getDecision(current.id);
     if (!latest) throw new AssetError(404, "Decision no longer exists");
     if (latest.status !== "pending") { ensureDecisionResponseActivation(latest); notifyScheduler(); return latest; }
@@ -1011,6 +1055,11 @@ app.post<{ Params: { id: string }; Body: ResolveDecisionRequest }>("/api/decisio
         runtimeElicitations.respond(current.id, { action: "decline" });
         ensureDecisionResponseActivation(decision);
         notifyScheduler();
+      } else if (optionId === "allow_chat_browsing") {
+        const approvalCursor = workspace.cursor();
+        workspace.setPlaywrightBrowsing(current.conversationId!, true);
+        publishWorkspaceSince(approvalCursor);
+        runtimeElicitations.respond(current.id, { action: "accept", content: {} });
       } else if (optionId === "allow_run") {
         runtimeElicitations.rememberForRun(current.runId, liveRuntimeAction!);
         runtimeElicitations.respond(current.id, { action: "accept", content: {} });
@@ -1051,6 +1100,7 @@ registerPushRoutes(app, {
 });
 
 registerStreamRoutes(app, {
+  managedBrowserEnabled,
   shareWorkspaceActivity: opts.shareWorkspaceActivity,
   store,
   workspace,
@@ -1128,7 +1178,7 @@ registerBrowserRoutes(app, {
 });
 
 const providerCommands = registerProviderCommandRoutes(app, {
-  engineAuthStatuses,
+  opts, engineAuthStatuses,
   store,
   coordinationV3,
   workspace,
@@ -1209,7 +1259,8 @@ registerEngineRoutes(app, {
   resourceAdmissionHeld,
   providerUsageCenter,
   providerUsageState,
-  publishWorkspaceSince,
+  captureProviderAvailability,
+  updateWorkspacePreferences,
   notifyScheduler: notifyScheduler,
   authStatuses: engineAuthStatuses,
   availability: engineAvailability,
@@ -1266,5 +1317,5 @@ if (opts.webDist) {
     }
   });
 }
-  return { refreshAppApproval: decision => readAppApproval(appApprovals, decision),createChat:managedProjectFolders.createChat,packageEngine:agentPackages.packageEngine,deleteConversation:conversations.deleteConversation,chatDeletionBatches:conversations.chatDeletionBatches};
+  return { refreshAppApproval: decision => readAppApproval(appApprovals, decision),createChat:managedProjectFolders.createChat,packageEngine:agentPackages.packageEngine,drainBackgroundImports:agentPackages.drainBackgroundImports,deleteConversation:conversations.deleteConversation,chatDeletionBatches:conversations.chatDeletionBatches};
 }

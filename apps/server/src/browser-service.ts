@@ -7,7 +7,7 @@ import { createConnection } from "node:net";
 import path from "node:path";
 import type { BrowserActivityDto } from "@ponderosa/core";
 import type { BrowserDriver, BrowserDriverFactory, BrowserDriverLaunchOptions, BrowserPageEvent, BrowserTerminationHandle } from "./chrome-cdp-driver.js";
-import { BrowserDriverActionError } from "./chrome-cdp-driver.js";
+import { BrowserDriverActionError, BrowserLaunchNotStartedError } from "./chrome-cdp-driver.js";
 import { BrowserSessionError } from "./browser-security.js";
 import { prepareBrowserTermination } from "./browser-retained-inventory.js";
 
@@ -134,9 +134,10 @@ export async function startBrowserService(socketPath: string, dataDir: string, f
       // Native factories transfer spawn cleanup to this callback before CDP
       // readiness. Close known authority first to unblock that readiness.
       await drainHandles(entry, true);
-      await entry.openingTask?.catch(() => undefined);
+      const openingFailure = await entry.openingTask?.catch((error: unknown) => error);
       await drainHandles(entry, true);
-      if (!entry.observedAuthorities.size || (!entry.returnedDriver && !entry.publicationComplete)) {
+      const launchNeverStarted = openingFailure instanceof BrowserLaunchNotStartedError && !entry.observedAuthorities.size;
+      if (!launchNeverStarted && (!entry.observedAuthorities.size || (!entry.returnedDriver && !entry.publicationComplete))) {
         throw new Error("Browser opening termination authority remains unconfirmed.");
       }
       if (entry.openingToken) entry.cleanupReceipt = {
@@ -398,7 +399,7 @@ export class BrowserServiceClient {
     return new Promise((resolve, reject) => {
       // Admission must reach the current named socket, even if a displaced
       // supervisor's HTTP connection is still in the keep-alive pool.
-      const fresh = body.operation === "verify_application_lease" || body.operation === "check_custody";
+      const fresh = ["verify_application_lease", "check_custody", "open", "adopt", "call", "promote_owner"].includes(String(body.operation));
       const req = httpRequest({ socketPath: this.socketPath, method: "POST", path: "/rpc",
         agent: fresh ? false : undefined, headers: { "content-type": "application/json" } }, res => {
         let size = 0; const chunks: Buffer[] = [];
@@ -418,7 +419,14 @@ export class BrowserServiceClient {
         });
         res.on("error", reject);
       });
-      if (timeoutMs > 0) req.setTimeout(timeoutMs, () => req.destroy(new Error("Browser service did not respond. No replacement was opened.")));
+      const expire = () => req.destroy(new Error("Browser service did not respond. No replacement was opened."));
+      if (body.operation === "verify_application_lease" || body.operation === "check_custody") {
+        const deadline = setTimeout(expire, timeoutMs);
+        deadline.unref();
+        req.once("close", () => clearTimeout(deadline));
+      } else if (timeoutMs > 0) {
+        req.setTimeout(timeoutMs, expire);
+      }
       req.on("error", reject); req.end(JSON.stringify({ ...body, ownerProtocol: OWNER_PROTOCOL, lease: admittedLease }));
     });
   }

@@ -1,3 +1,4 @@
+import { desktopStartupDiagnostics } from "./desktop-startup-diagnostics.js";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, promises as fs } from "@ponderosa/native-host/fs";
@@ -6,10 +7,11 @@ import path from "node:path";
 import { processGroupAlive, runtimeProcessIdentity, terminateProcessGroup } from "@ponderosa/engines";
 import { ApprovedChromeConnection } from "./approved-chrome-connection.js";
 import { CHILD_BROWSER_PROFILE_PATH, openBrowserProfileDescriptor } from "./browser-profile-launch.js";
-import { ChromeCdpDriver, spawnHostedDisplay, type BrowserDriver, type BrowserDriverFactory, type BrowserDriverLaunchOptions, type BrowserPagesInfo } from "./chrome-cdp-driver.js";
+import { BrowserLaunchNotStartedError, ChromeCdpDriver, spawnHostedDisplay, type BrowserDriver, type BrowserDriverFactory, type BrowserDriverLaunchOptions, type BrowserPagesInfo } from "./chrome-cdp-driver.js";
 
 export async function createNativeHostedBrowser(executable: string, profileDir: string, onConsole: Parameters<BrowserDriverFactory>[1], publish: Parameters<BrowserDriverFactory>[2], onPageEvent: Parameters<BrowserDriverFactory>[3], launch: BrowserDriverLaunchOptions): Promise<BrowserDriver> {
   if (process.platform !== "linux") throw new Error("Native hosted desktop controls are available on Linux only; use the in-app browser on this host.");
+  const diagnostics = desktopStartupDiagnostics("native-browser");
   const containment = launch.containment;
   const spawnOwned = containment ? containment.spawn.bind(containment) : spawn;
   const run = containment ? containment.execFile.bind(containment) : promisify(execFile);
@@ -22,7 +24,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     launch.signal?.addEventListener("abort", cancel, { once: true });
   });
   launch.signal?.throwIfAborted();
-  if (!existsSync("/usr/bin/Xvfb") || !existsSync("/usr/bin/x11vnc")) throw new Error("Manual hosted browsing requires Xvfb and x11vnc on this host.");
+  if (!existsSync("/usr/bin/Xvfb") || !existsSync("/usr/bin/x11vnc")) throw new BrowserLaunchNotStartedError("Manual hosted browsing requires Xvfb and x11vnc on this host.");
   const root = await fs.mkdtemp(path.join(tmpdir(), "ponderosa-desktop-"));
   const socketPath = path.join(root, "desktop.sock");
   const readOnlySocketPath = path.join(root, "desktop-view.sock");
@@ -34,6 +36,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
   let approval: AbortController | undefined;
   let returnPage: ReturnType<ChromeCdpDriver["activePageIdentity"]>;
   let connectionFailure: string | undefined;
+  let fixtureSealedAtDisconnect = false;
   let pages: BrowserPagesInfo = { activePageId: "manual", pages: [{ pageId: "manual", url: "about:blank", title: "Manual browser", active: true, isNew: false, closable: false }] };
   let display: Awaited<ReturnType<typeof spawnHostedDisplay>> | undefined;
   const pause = async () => {
@@ -41,6 +44,8 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     const previousApproval = approval; approval = undefined; previousApproval?.abort();
     const previousDriver = driver, previousConnection = connection;
     returnPage = previousDriver?.activePageIdentity() ?? returnPage;
+    // The broker must still be able to check the seal while CDP is detached.
+    fixtureSealedAtDisconnect ||= previousDriver?.fixturePreparationSealed() === true;
     driver = undefined; connection = undefined;
     previousDriver?.detachMechanics(); previousConnection?.disconnect();
   };
@@ -52,6 +57,7 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     if (display) await fs.rm(display.reservationPath, { force: true });
     await fs.rm(root, { recursive: true, force: true });
     if (!launch.retainProfile) await fs.rm(profileDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    diagnostics?.phase("cleanup-complete");
   };
   const verifyContainedTermination = () => containment?.verifyContainedTermination() === true;
   const track = (child: ChildProcess, complete = false) => {
@@ -59,34 +65,47 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     publish?.({ terminationAuthority: authority, processIdentity: runtimeProcessIdentity(child), isAlive: () => children.some(child => processGroupAlive(child)), close, verifyContainedTermination }, { complete, coversReturnedDriver: complete });
     if (publish) published = true;
   };
+  let phase = "display-startup";
   try {
     await fs.mkdir(profileDir, { recursive: true, mode: 0o700 });
-    display = await spawnHostedDisplay("/usr/bin/Xvfb", value => { display = value; track(value.child); return published; }, { width: 2560, height: 2560 }, launch.signal, spawnOwned);
+    display = await spawnHostedDisplay("/usr/bin/Xvfb", value => { display = value; diagnostics?.observe(value.child, "display"); track(value.child); return published; }, { width: 2560, height: 2560 }, launch.signal, spawnOwned);
+    diagnostics?.phase("display-ready");
+    phase = "chrome-spawn";
     const env = Object.fromEntries(["PATH", "HOME", "TMPDIR", "XDG_RUNTIME_DIR", "LANG", "LC_ALL"].flatMap(name => process.env[name] === undefined ? [] : [[name, process.env[name]!]]));
     const profile = await openBrowserProfileDescriptor(profileDir);
     let chrome: ChildProcess;
     try {
-      chrome = spawnOwned(executable, [`--user-data-dir=${CHILD_BROWSER_PROFILE_PATH}`, "--no-first-run", "--no-default-browser-check", ...(launch.connectOnOpen ? ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"] : []), "--force-device-scale-factor=2", "--window-size=1280,720", "--window-position=0,0", launch.initialUrl ?? "about:blank"], { env: { ...env, DISPLAY: display.display }, stdio: ["ignore", "ignore", "ignore", "ignore", "ignore", profile!.fd], detached: true });
+      chrome = spawnOwned(executable, [`--user-data-dir=${CHILD_BROWSER_PROFILE_PATH}`, "--no-first-run", "--no-default-browser-check", ...(launch.connectOnOpen ? ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"] : []), "--force-device-scale-factor=2", "--window-size=1280,720", "--window-position=0,0", launch.initialUrl ?? "about:blank"], { env: { ...env, DISPLAY: display.display }, stdio: ["ignore", "ignore", diagnostics ? "pipe" : "ignore", "ignore", "ignore", profile!.fd], detached: true });
+      diagnostics?.observe(chrome, "chrome");
       track(chrome);
     } finally {
       await profile?.close();
     }
     const displayEnv = { ...env, DISPLAY: display.display };
+    phase = "window-search";
     let windowId = "";
+    let searchError: object | undefined;
     const windowDeadline = Date.now() + 10_000;
     while (!windowId) {
       launch.signal?.throwIfAborted();
-      const result = await run("/usr/bin/xdotool", ["search", "--onlyvisible", "--class", "google-chrome"], { env: displayEnv, timeout: 1000 }).catch(() => undefined);
+      const result = await run("/usr/bin/xdotool", ["search", "--onlyvisible", "--class", "google-chrome"], { env: displayEnv, timeout: 1000 }).catch(error => { searchError = diagnostics?.commandError(error); return undefined; });
       windowId = result?.stdout.trim().split(/\s+/)[0] ?? "";
       if (!/^\d+$/.test(windowId)) windowId = "";
-      if (Date.now() > windowDeadline) throw new Error("Native browser window did not appear.");
+      if (Date.now() > windowDeadline) {
+        diagnostics?.phase("window-search-expired", { chromeAlive: processGroupAlive(chrome), searchError });
+        throw new Error("Native browser window did not appear.");
+      }
       if (!windowId) await wait(50);
     }
+    diagnostics?.phase("window-found");
+    phase = "vnc-readiness";
     // Capture the screen region occupied by Chrome, including native menus and
     // permission dialogs, rather than only its drawable or the whole desktop.
     const vncArgs = ["-display", display.display, "-sid", windowId, "-rfbport", "0", "-nopw", "-forever", "-shared", "-nosel", "-noxdamage", "-quiet"];
-    const vnc = spawnOwned("/usr/bin/x11vnc", [...vncArgs, "-unixsock", socketPath], { env: displayEnv, stdio: "ignore", detached: true });
-    const viewer = spawnOwned("/usr/bin/x11vnc", [...vncArgs, "-viewonly", "-unixsock", readOnlySocketPath], { env: displayEnv, stdio: "ignore", detached: true });
+    const vnc = spawnOwned("/usr/bin/x11vnc", [...vncArgs, "-unixsock", socketPath], { env: displayEnv, stdio: diagnostics ? ["ignore", "ignore", "pipe"] : "ignore", detached: true });
+    const viewer = spawnOwned("/usr/bin/x11vnc", [...vncArgs, "-viewonly", "-unixsock", readOnlySocketPath], { env: displayEnv, stdio: diagnostics ? ["ignore", "ignore", "pipe"] : "ignore", detached: true });
+    diagnostics?.observe(vnc, "vnc");
+    diagnostics?.observe(viewer, "vnc");
     track(viewer);
     let spawnFailed = false;
     chrome.on("error", () => { spawnFailed = true; }); vnc.on("error", () => { spawnFailed = true; }); viewer.on("error", () => { spawnFailed = true; });
@@ -100,6 +119,8 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
     launch.signal?.throwIfAborted();
     await fs.chmod(socketPath, 0o600);
     await fs.chmod(readOnlySocketPath, 0o600);
+    diagnostics?.phase("vnc-ready");
+    phase = "browser-attachment";
     if (launch.connectOnOpen) {
       const endpointDeadline = Date.now() + 5_000;
       while (!existsSync(path.join(profileDir, "DevToolsActivePort"))) {
@@ -118,8 +139,10 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
         connected.onClose(() => { if (connection === connected && !closed) { connectionFailure = connected.failureReason(); void pause(); } });
       } catch (error) { attached?.detachMechanics(); connected.disconnect(); throw error; }
     }
+    diagnostics?.finish("startup-complete");
     const own: Partial<BrowserDriver> = {
       verifyContainedTermination,
+      fixturePreparationSealed: () => fixtureSealedAtDisconnect || driver?.fixturePreparationSealed() === true,
       terminationAuthority: authority, processIdentity: runtimeProcessIdentity(chrome),
       isAlive: () => processGroupAlive(chrome) && processGroupAlive(vnc) && processGroupAlive(viewer) && Boolean(display && processGroupAlive(display.child)), close,
       manualState: () => state,
@@ -178,5 +201,9 @@ export async function createNativeHostedBrowser(executable: string, profileDir: 
         return result instanceof Promise ? result.catch((error: unknown) => { throw connectionFailure ? new Error(connectionFailure) : error; }) : result;
       };
     } });
-  } catch (error) { if (!published) await close(); throw error; }
+  } catch (error) {
+    diagnostics?.finish("startup-failed", { phase, cleanupOwner: published ? "published" : "local" });
+    if (!published) await close();
+    throw error;
+  }
 }

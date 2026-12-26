@@ -61,9 +61,8 @@ try{
    await page.getByRole('dialog',{name:'Recover Earlier Chat'}).getByRole('button',{name:'Close'}).click();
    await page.route('**/api/workspace/stream*',route=>route.abort('failed'));
    await page.reload();await page.getByLabel('Message',{exact:true}).waitFor();
-   await page.getByRole('button',{name:'Updates delayed'}).waitFor();
-   await page.getByRole('button',{name:'Updates delayed'}).click();
-   await page.getByRole('dialog',{name:'Workspace Update Details'}).waitFor();
+   assert.equal(await page.getByRole('button',{name:/Updates delayed|Reconnecting|Offline/}).count(),0,'Assistant shows no routine connection action');
+   assert.equal(await page.getByRole('button',{name:'Recover Earlier Chat'}).count(),1,'Uncertain creation recovery remains available during interruption');
    await page.screenshot({path:path.join(output,'desktop-core-outage-assistant.png')});
    await page.unroute('**/api/workspace/stream*');
    await page.evaluate(()=>sessionStorage.removeItem('ponderosa.new-chat-attempts.v2'));

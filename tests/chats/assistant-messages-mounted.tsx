@@ -97,7 +97,7 @@ export async function assistantMessagesLayoutMountedRegression():Promise<void>{
    </Box>
   </MutationNotificationProvider></QueryClientProvider></ThemeProvider>));await settle();await settle();
    const composer=host.querySelector<HTMLElement>('.ponderosa-composer')!,shell=host.querySelector<HTMLElement>('[data-composer-input-shell]')!,plus=host.querySelector<HTMLElement>('[aria-label="Add Attachment Or Capability"]')!,wave=host.querySelector<HTMLButtonElement>('button[aria-label="Voice Options"]')!,runtime=host.querySelector<HTMLElement>('[data-composer-runtime]')!,editor=host.querySelector<HTMLElement>('[aria-label="Message"]')!;
-   assert(plus.getBoundingClientRect().right<=shell.getBoundingClientRect().left,'Plus is outside the pill');assert(runtime.getBoundingClientRect().right<=wave.getBoundingClientRect().left+1,'Real runtime selector is immediately before waveform');
+   assert(shell.contains(plus)&&plus.getBoundingClientRect().left>=shell.getBoundingClientRect().left&&plus.getBoundingClientRect().right<=shell.getBoundingClientRect().right,'Plus stays inside the pill');assert(runtime.getBoundingClientRect().right<=wave.getBoundingClientRect().left+1,'Real runtime selector is immediately before waveform');
    assert(wave&&host.querySelectorAll('button[aria-label="Voice Options"]').length===1&&!host.querySelector('[aria-label="Record Voice Message"]'),'One waveform replaces separate microphone');
    assert(!/Message Assistant directly|Ctrl\+Enter|New Agent|Reply To/.test(composer.textContent??''),'No helper, queue hint or recipient switching');
    assert(getComputedStyle(shell).borderRadius==='28px','Compact rounded input surface');assert(getComputedStyle(host.querySelector('#assistant-user .chat-message-body')!).backgroundColor!==getComputedStyle(host.querySelector('#assistant-incoming .chat-message-body')!).backgroundColor,'Green outgoing and muted incoming bubbles differ');
@@ -128,6 +128,7 @@ export async function assistantNameRefreshMountedRegression():Promise<void>{
  const previousBridge=bridge.__ponderosaAssistantMount;let props:import('../../apps/web/src/assistantMount').AssistantMountProps|undefined,release:(()=>void)|undefined,reads=0,posts=0,aborted=false;
  window.fetch=async(input,init)=>{
   const url=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url,location.href);
+  if(url.pathname==='/assistant-assets/manifest.json')return originalFetch(input,init);
   if(url.pathname!=='/api/branches/assistant')throw Error('Unexpected name refresh fixture request: '+url.pathname);
   if(init?.method==='POST'){posts++;return Response.json(oldStatus);}
   reads++;

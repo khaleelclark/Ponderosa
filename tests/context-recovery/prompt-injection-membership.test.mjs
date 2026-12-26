@@ -54,6 +54,12 @@ test('bounded membership backfill preserves legacy proof during restart and trac
   steer(db,'wrong-scope','cross-scope',1,'other-chat');
   steer(db,'mixed-refusal','previous',5,'mixed');
   steer(db,'mixed-unknown','previous',6,'mixed','outcome_unknown');
+  // A cancelled packet with a submission marker needs exact refusal evidence.
+  const refuse = (member, packet) => db.prepare(`INSERT INTO activation_sources(activation_id,source_kind,source_id)
+    VALUES (?,'steering_definitively_refused',?)`).run(member,packet);
+  refuse('detached','detached-packet');
+  refuse('attached','attached-packet');
+  refuse('mixed','mixed-refusal');
   for(let seq=10;seq<150;seq++) steer(db,`historical-${seq}`,'previous',seq,'unrelated');
 
   assert.equal(db.prepare("SELECT name FROM _schema_version ORDER BY name DESC LIMIT 1").pluck().get(),
@@ -73,6 +79,7 @@ test('bounded membership backfill preserves legacy proof during restart and trac
   store=new AgentStore(dir);
   db=store.sqlite;
   steer(db,'post-upgrade','previous',200,'only-new');
+  refuse('only-new','post-upgrade');
   assert.deepEqual(eligibility(),['attached','detached','only-new','pending','unsubmitted']);
   assert.ok(backfillPromptInjectionMembership(db)>0);
   assert.equal(db.prepare('SELECT complete FROM prompt_injection_backfill').pluck().get(),1);
@@ -81,6 +88,8 @@ test('bounded membership backfill preserves legacy proof during restart and trac
   db.prepare("UPDATE scheduler_prompt_injections SET activation_ids_json='[\"only-new\"]' WHERE id='detached-packet'").run();
   assert.deepEqual(eligibility(),['attached','pending','unsubmitted'],'late contradictory evidence uses the same proof');
   db.prepare("DELETE FROM scheduler_prompt_injections WHERE id='post-upgrade'").run();
+  assert.deepEqual(eligibility(),['attached','pending','unsubmitted'],'the previous member’s refusal cannot cover new membership');
+  refuse('only-new','detached-packet');
   assert.deepEqual(eligibility(),['attached','only-new','pending','unsubmitted']);
 });
 

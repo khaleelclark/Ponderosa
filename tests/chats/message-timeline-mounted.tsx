@@ -40,6 +40,14 @@ function saveJournal(current:ConversationDraftDto|undefined,conversationId:strin
 }
 
 export async function messageTimelineRecoveryMountedRegression():Promise<void>{
+ await messageTimelineRecovery(false);
+}
+
+export async function messageTimelineCanonicalClearsUncertaintyRegression():Promise<void>{
+ await messageTimelineRecovery(true);
+}
+
+async function messageTimelineRecovery(canonicalWhileUncertain: boolean):Promise<void>{
  const host=document.createElement('div');document.body.append(host);const root=createRoot(host),client=new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}});client.setQueryData(queryKeys.assetLimits.all,DEFAULT_ASSET_LIMITS);
  const original={get:api.getConversationDraft,put:api.putConversationDraft};let draft:ConversationDraftDto|undefined,retireFails=false,epoch=0;
  api.getConversationDraft=async(conversationId,ownerId)=>draft??{conversationId,ownerId,revision:0,text:'',attachmentIds:[],attachments:[],updatedAt:'2026-11-10T00:00:00Z'};
@@ -53,6 +61,24 @@ export async function messageTimelineRecoveryMountedRegression():Promise<void>{
  try{
   render();await until(()=>host.querySelector('[aria-label="Message"]')?.textContent?.includes('Original exact')===true,'Draft hydrates');await settle();await settle();press(host,'Send Message');await until(()=>attempts.length===1,'Preparation begins');
   const initial=readCapturedSubmissions(scope)[0],anchor=capturedMessageAnchor(initial.pending.idempotencyKey),node=host.querySelector('#'+anchor);assert(node&&node.textContent?.includes('Original exact captured text')&&node.textContent.includes('Sending'),'Immediate normal bubble renders before actual dispatch');assert(!host.querySelector('[aria-label="Queued Messages"]'),'No normal Send recovery tray');assert(node.querySelector('[aria-label="Copy Whole Message"]'),'Sending retains Copy Whole Message');
+  if(canonicalWhileUncertain){
+   await attempts[0].context.beforeDispatch?.({prefix:'timeline',seed:'exact-operation'});
+   attempts[0].reject(new ApiRequestError(503,'Lost response after actual dispatch'));
+   await until(()=>node.textContent?.includes('Delivery Not Confirmed')===true,'Message uncertainty is visible before canonical arrival');
+   const uncertaintyAlert=()=>[...document.querySelectorAll('[role="alert"]')].find(alert=>
+     alert.textContent?.includes('Delivery Not Confirmed'));
+   await until(()=>Boolean(uncertaintyAlert()),'Shared uncertainty is visible before canonical arrival');
+   const id='timeline-'+await sha256Bytes(new TextEncoder().encode('exact-operation'));
+   rows=[canonical(id,attempts[0].text)];
+   render();
+   await until(()=>host.querySelectorAll('article').length===1
+     && host.querySelector('#'+anchor)?.textContent?.includes('Delivery Not Confirmed')===false,
+     'One canonical row clears the visible uncertainty at the same anchor');
+   await until(()=>!uncertaintyAlert(),'Exact canonical arrival clears the Send alert');
+   assert(attempts.length===1,'Canonical arrival did not send again');
+   assert(!host.querySelector('#'+anchor+' button'),'Canonical row has no obsolete recovery action');
+   return;
+  }
   attempts[0].reject(Error('Controlled preparation failure'));await until(()=>host.textContent?.includes('Not Sent')===true,'Predispatch failure remains Not Sent');assert(host.querySelector('#'+anchor)===node,'Failure keeps the same timeline anchor');assert(node.querySelector('[aria-label="Copy Whole Message"]'),'Failed retains Copy Whole Message');assert(node.querySelector('time')?.dateTime===new Date(initial.createdAt).toISOString(),'Failure keeps original capture timestamp');await retryMessage(host);await until(()=>attempts.length===2,'Retry begins once');assert(attempts[1].context.pendingSubmission!.idempotencyKey===initial.pending.idempotencyKey&&attempts[1].text===attempts[0].text,'Retry retains exact identity and text');
   await attempts[1].context.beforeDispatch?.({prefix:'timeline',seed:'exact-operation'});attempts[1].reject(new ApiRequestError(503,'Lost response after actual dispatch'));await until(()=>host.textContent?.includes('Delivery Not Confirmed')===true,'Actual dispatch uncertainty is preserved');assert(![...host.querySelectorAll('button')].some(button=>button.textContent==='Remove'),'Unconfirmed input cannot be removed');
   epoch++;render();await until(()=>host.textContent?.includes('Delivery Not Confirmed')===true,'Reload/navigation projects the existing outbox');await retryMessage(host);await until(()=>attempts.length===3,'Exact retry begins after reload');await attempts[2].context.beforeDispatch?.({prefix:'timeline',seed:'exact-operation'});attempts[2].reject(new ApiRequestError(400,'Later definite rejection'));await until(()=>readCapturedSubmissions(scope)[0]?.error==='Later definite rejection','Later rejection settles');assert(readCapturedSubmissions(scope)[0].status==='unknown','Later rejection cannot erase earlier uncertainty');
@@ -80,8 +106,16 @@ export async function messageTimelineRejectedRemovalMountedRegression():Promise<
  const original={get:api.getConversationDraft,put:api.putConversationDraft,remove:api.deleteConversationAttachment};
  let draft:any={conversationId:scope,ownerId:later.ownerId,revision:1,clientId:later.clientId,text:'Newer editable draft stays exact',attachmentIds:[],attachments:[],pendingSubmissions:[earlier.pending],updatedAt:'2026-11-10T00:00:00Z'},retirementFails=true;
  const deletes:string[]=[],writes:any[]=[];
+ const releaseFailure=Promise.withResolvers<void>();
  api.getConversationDraft=async()=>draft;
- api.putConversationDraft=async(_scope,input)=>{writes.push(input);if(input.retirePendingSubmissionIds?.length&&retirementFails)throw new ApiRequestError(503,'Controlled retirement failure');draft=saveJournal(draft,_scope,input);return draft;};
+ api.putConversationDraft=async(_scope,input)=>{
+  writes.push(input);
+  if(input.retirePendingSubmissionIds?.length&&retirementFails){
+   await releaseFailure.promise;
+   throw new ApiRequestError(503,'Controlled retirement failure');
+  }
+  draft=saveJournal(draft,_scope,input);return draft;
+ };
  api.deleteConversationAttachment=async(_owner,id)=>{deletes.push(id);throw new ApiRequestError(503,'Garbage collection is unavailable');};
 
  try{
@@ -89,10 +123,19 @@ export async function messageTimelineRejectedRemovalMountedRegression():Promise<
   await until(()=>host.querySelector('[aria-label="Message"]')?.textContent?.includes('Newer editable')===true,'Original draft hydrates');
   const row=()=>host.querySelector<HTMLElement>('#'+capturedMessageAnchor('rejected-later'))!;
   assert(row().textContent?.includes('Waiting'),'Blocked later capture quietly shows waiting');assert(![...row().querySelectorAll('button')].some(button=>button.textContent==='Retry'),'Waiting has no permanently disabled Retry');assert(row().querySelector('a')?.getAttribute('href')==='#'+capturedMessageAnchor('blocked-earlier'),'Ordering points to exact predecessor');assert(row().querySelector('[aria-label="Copy Whole Message"]'),'Waiting retains Copy Whole Message');
-  press(row(),'Remove');await until(()=>readCapturedSubmissions(scope).find(item=>item.pending.idempotencyKey==='rejected-later')?.error==='Controlled retirement failure','Failed canonical retirement retains original row');assert(row(),'Retirement failure cannot hide row');
-  retirementFails=false;press(row(),'Remove');await until(()=>readCapturedSubmissions(scope).length===1&&!host.querySelector('#'+capturedMessageAnchor('rejected-later')),'Browser-only rejected capture retires atomically');assert(readCapturedSubmissions(scope)[0].pending.idempotencyKey==='blocked-earlier','Earlier uncertainty stays protected');assert(draft.text==='Newer editable draft stays exact','Removal preserves newer editable text');assert(draft.pendingSubmissions.length===1&&draft.pendingSubmissions[0].idempotencyKey==='blocked-earlier','Retirement preserves canonical sibling');assert(deletes.length===0,'Logical removal never awaits recipient asset garbage collection');assert(writes.at(-1).pendingSubmissions.some((item:any)=>item.idempotencyKey==='rejected-later'),'Browser-only identity is registered with exact retirement');
+  const removeButton=()=>[...row().querySelectorAll<HTMLButtonElement>('button')].find(button=>button.textContent==='Remove');
+  const retirementWrites=()=>writes.filter(input=>input.retirePendingSubmissionIds?.includes('rejected-later'));
+  press(row(),'Remove');
+  await until(()=>retirementWrites().length>0&&removeButton()?.disabled===true,'First retirement reached the exact draft journal and Remove became disabled');
+  assert(retirementWrites().length===1,'Exactly one retirement write while Remove is held');
+  assert(readCapturedSubmissions(scope).length===2,'In-flight retirement retains both captures');
+  releaseFailure.resolve();
+  await until(()=>readCapturedSubmissions(scope).find(item=>item.pending.idempotencyKey==='rejected-later')?.error==='Controlled retirement failure','Failed canonical retirement retains original row');
+  assert(row(),'Retirement failure cannot hide row');
+  await until(()=>removeButton()?.disabled===false,'Retirement notification re-enables Remove on the retained row');
+  retirementFails=false;press(row(),'Remove');await until(()=>readCapturedSubmissions(scope).length===1&&!host.querySelector('#'+capturedMessageAnchor('rejected-later')),'Browser-only rejected capture retires atomically');assert(retirementWrites().length===2,'Exactly two retirement writes after explicit retry');assert(readCapturedSubmissions(scope)[0].pending.idempotencyKey==='blocked-earlier','Earlier uncertainty stays protected');assert(draft.text==='Newer editable draft stays exact','Removal preserves newer editable text');assert(draft.pendingSubmissions.length===1&&draft.pendingSubmissions[0].idempotencyKey==='blocked-earlier','Retirement preserves canonical sibling');assert(deletes.length===0,'Logical removal never awaits recipient asset garbage collection');assert(writes.at(-1).pendingSubmissions.some((item:any)=>item.idempotencyKey==='rejected-later'),'Browser-only identity is registered with exact retirement');
 
- }finally{root.unmount();client.clear();host.remove();api.getConversationDraft=original.get;api.putConversationDraft=original.put;api.deleteConversationAttachment=original.remove;for(const item of readCapturedSubmissions(scope))removeCapturedSubmission(item.pending.idempotencyKey);}
+ }finally{releaseFailure.resolve();root.unmount();client.clear();host.remove();api.getConversationDraft=original.get;api.putConversationDraft=original.put;api.deleteConversationAttachment=original.remove;for(const item of readCapturedSubmissions(scope))removeCapturedSubmission(item.pending.idempotencyKey);}
 }
 
 

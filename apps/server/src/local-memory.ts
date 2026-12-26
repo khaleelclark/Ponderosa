@@ -487,10 +487,12 @@ export class LocalMemoryService{
  // normal host fence. Any unclassified/missing/changing custody stays held.
  checkpointMutationHoldWitness():string|undefined{
   this.policyCustodyCheck();this.assertProvisioningSettled();
-  const before=sourceMutationState();if(before.activeWriters||this.core.database.hasUnidentifiedMutationHold())return;
+  // This proves a retained memory hold, not a quiescent checkpoint source.
+  // Asset maintenance drains separately and remains fenced by source capture.
+  const before=sourceMutationState();if(this.core.database.hasActiveMutation()||this.core.database.hasUnidentifiedMutationHold())return;
   const holds=this.core.database.listMutationHolds();if(!holds.length)return;
   const after=sourceMutationState();
-  if(after.activeWriters||before.epoch!==after.epoch||before.uncertainWriters!==after.uncertainWriters)return;
+  if(this.core.database.hasActiveMutation()||before.epoch!==after.epoch||before.uncertainWriters!==after.uncertainWriters)return;
   return createHash('sha256').update(JSON.stringify({holds})).digest('hex');
  }
  provisioningHolds():import('@ponderosa/core').MemoryProvisioningHoldDto[]{

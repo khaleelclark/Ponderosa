@@ -91,6 +91,8 @@ export class ClaudeStreamSession implements RuntimeSession {
   private usageInvalidated = false;
   private sessionInitialization?: unknown;
   private verifiedInput?: { id:string; echoed:boolean; ready:boolean; allowed:boolean; resolve:()=>void; reject:(error:Error)=>void; release:()=>void; released:Promise<void>; timer:ReturnType<typeof setTimeout> };
+  private steeringInput?: { id: string; confirm: () => void; expire: () => void };
+  private unconfirmedSteering = false;
   private modelChangedSinceOpen = false;
   private sessionInitializationReady!: () => void;
   private sessionInitializationWait = new Promise<void>(resolve => { this.sessionInitializationReady = resolve; });
@@ -488,20 +490,71 @@ export class ClaudeStreamSession implements RuntimeSession {
     }
   }
 
+  activeSteeringTurn(): string | undefined {
+    return this.active && this.isAlive() && !this.unconfirmedSteering && !this.verifiedInput && !this.liveControlActive &&
+      !this.controls.uncertain && !this.historyActive && !this.fileHistory.uncertain && !this.nativeCommand &&
+      this.attestedInputId === this.activeInputId ? this.activeInputId : undefined;
+  }
+
   async steer(input: RuntimeTurnInput): Promise<RuntimeSteerResult> {
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
-    if (input.nativeAction) return { status: "not_steerable", reason: "Native actions require a supported scheduler-owned turn" };
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
+    if (input.nativeAction) return { status: "not_steerable", deliveryEvidence: "not_written", reason: "Native actions require a supported scheduler-owned turn" };
     if (this.liveControlActive || this.controls.uncertain) throw new Error("Claude native control is active or uncertain");
     if (input.model && input.model !== this.selectedModel) throw new Error("Change model at a turn boundary");
     if (input.effort && input.effort !== this.opts.effort) throw new Error("Claude effort change requires reopening the retained session");
-    if (this.closed || this.historyActive || this.fileHistory.uncertain || this.nativeCommand || !this.active) return { status: "not_active" };
+    if (this.closed || this.historyActive || this.fileHistory.uncertain || this.nativeCommand || !this.active || this.steeringInput || this.unconfirmedSteering) return { status: "not_active", deliveryEvidence: "not_written" };
     const turnId = input.clientMessageId ?? randomUUID();
     const frame = this.inputFrame(input.prompt, turnId, input.inputFiles);
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
-    this.contextObservations.submit(turnId);
-    this.finalAttestationSuppressed = true;
-    await this.writeInputFrame(frame);
-    return { status: "accepted", turnId };
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
+    if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "The acknowledged opening is no longer active" };
+    const openingInputId = this.activeInputId;
+    let confirm!: () => void;
+    let rejectReceipt!: (error: unknown) => void;
+    const receipt = new Promise<void>((resolve, reject) => {
+      confirm = resolve;
+      rejectReceipt = reject;
+    });
+    const expire = () => {
+      this.replayFraming?.forget(turnId);
+      rejectReceipt(new Error("Claude steering confirmation ended without an exact echo"));
+    };
+    const pending = this.steeringInput = {
+      id: turnId,
+      confirm: () => {
+        // Only the synchronous exact-echo check may see the opening before the host commits.
+        this.unconfirmedSteering = false;
+        try {
+          input.assertCurrent?.();
+          input.onVerifiedInput?.();
+          confirm();
+        } catch (error) {
+          this.unconfirmedSteering = true;
+          rejectReceipt(error);
+        }
+      },
+      expire,
+    };
+    void this.writeInputFrame(frame, true, () => {
+      input.beforeSubmit?.();
+      // The marker may already be durable, so propagate a failed recheck as uncertain.
+      input.assertCurrent?.();
+      if (this.closed || !this.active || this.activeInputId !== openingInputId ||
+          (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId))
+        throw new Error("The acknowledged opening ended before steering submission");
+      this.unconfirmedSteering = true;
+      this.contextObservations.submit(turnId);
+      this.finalAttestationSuppressed = true;
+    }).catch(rejectReceipt);
+    const timer = setTimeout(expire, 45_000);
+    try {
+      await receipt;
+      return { status: "accepted", turnId };
+    } finally {
+      clearTimeout(timer);
+      if (this.steeringInput === pending) this.steeringInput = undefined;
+      this.replayFraming?.forget(turnId);
+    }
   }
 
   async listNativeTasks() {
@@ -613,6 +666,7 @@ export class ClaudeStreamSession implements RuntimeSession {
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
+    this.steeringInput?.expire();
     this.failVerifiedInput("Claude session closed before its input was confirmed");
     this.fileHistory.close();
     this.controls.close();
@@ -647,24 +701,31 @@ export class ClaudeStreamSession implements RuntimeSession {
     return this.writeInputFrame(this.inputFrame(prompt, id, inputFiles));
   }
 
-  private async writeInputFrame(frame: ReturnType<ClaudeStreamSession["inputFrame"]>, requireReceipt=false): Promise<void> {
+  private async writeInputFrame(
+    frame: ReturnType<ClaudeStreamSession["inputFrame"]>,
+    requireReceipt = false,
+    beforeWrite?: () => void,
+  ): Promise<void> {
     if (this.closed || !this.child.stdin || this.child.stdin.destroyed) throw new Error("Claude runtime is unavailable");
     const media = frame.message.content.some(block => block.type === "image" || block.type === "document");
-    if (media || requireReceipt) this.mediaReplayFraming().expect(frame.uuid, frame.message, Buffer.byteLength(JSON.stringify(frame), "utf8"));
-    try { await this.writeFrame(frame); }
+    if (media || requireReceipt) this.mediaReplayFraming().expect(frame.uuid, frame.message, Buffer.byteLength(JSON.stringify(frame), "utf8"), Boolean(beforeWrite));
+    try { await this.writeFrame(frame, beforeWrite); }
     catch (error) { this.replayFraming?.forget(frame.uuid); throw error; }
   }
 
   private mediaReplayFraming(): ClaudeReplayFraming {
     return this.replayFraming ??= new ClaudeReplayFraming(this.engineAgentId,id=>{
       if(this.verifiedInput?.id===id){this.verifiedInput.echoed=true;this.settleVerifiedInput();}
+      if (this.steeringInput?.id === id) this.steeringInput.confirm();
     });
   }
 
-  private async writeFrame(frame: unknown): Promise<void> {
+  private async writeFrame(frame: unknown, beforeWrite?: () => void): Promise<void> {
     if (this.closed || !this.child.stdin || this.child.stdin.destroyed) throw new Error("Claude runtime is unavailable");
+    const line = `${JSON.stringify(frame)}\n`;
     await new Promise<void>((resolve, reject) => {
-      this.child.stdin!.write(`${JSON.stringify(frame)}\n`, (error) => error ? reject(error) : resolve());
+      beforeWrite?.();
+      this.child.stdin!.write(line, (error) => error ? reject(error) : resolve());
     });
   }
 
@@ -679,7 +740,16 @@ export class ClaudeStreamSession implements RuntimeSession {
       for await (const raw of this.mediaReplayFraming().parse(stdout as AsyncIterable<Buffer>)) {
         if (this.taskStop.observe(raw)) continue;
         if (this.controls.observe(raw)) continue;
-        const frame=raw && typeof raw==='object'?raw as {type?:unknown;request?:{subtype?:unknown}}:undefined;
+        const frame=raw && typeof raw==='object'?raw as {type?:unknown;isReplay?:unknown;request?:{subtype?:unknown}}:undefined;
+        if (this.unconfirmedSteering && frame?.type !== "result") {
+          // Exact echoes commit in the framer. Other replays cannot enter work projection.
+          if (frame?.type === "user" && frame.isReplay === true) continue;
+          const closing = this.close();
+          void closing.catch(() => undefined);
+          yield { type: "error", message: "Claude produced work before steering delivery was confirmed" };
+          await closing;
+          return;
+        }
         const pending=this.verifiedInput;
         if(pending && (frame?.type==='assistant'||frame?.type==='result'||frame?.type==='stream_event'||
            frame?.type==='control_request' && (frame.request?.subtype==='can_use_tool'||frame.request?.subtype==='hook_callback'))){
@@ -742,15 +812,19 @@ export class ClaudeStreamSession implements RuntimeSession {
         const projected = substitution ? [substitution] : map(raw, { cwd: this.opts.cwd }).flatMap(event =>
           this.taskLifetime.project(event, raw, this.attestedInputId));
         for (const event of [...lifetimeEvents, ...projected]) {
+          const terminal = event.type === "turn_done" || event.type === "error";
           if(event.type==='error'){this.terminalEvent=event;if(!this.initialized){this.initializationFailure=new Error(event.message);this.initializationReady();}}
-          if (event.type === "turn_done" || event.type === "error") {
+          if (terminal) {
+            this.steeringInput?.expire();
             this.active = false;
             this.activeInputId = undefined;
             this.attestedInputId = undefined;
             this.cancelApprovals();
             this.contextObservations.endTurn();
           }
-          if (event.type === "error" && (event.code === "quota_exhausted" || event === substitution || this.taskLifetime.ownsRun)) {
+          if (event.type === "turn_done" && this.finalAttestationSuppressed) delete event.nativeFinalResult;
+          if ((terminal && this.unconfirmedSteering) ||
+              (event.type === "error" && (event.code === "quota_exhausted" || event === substitution || this.taskLifetime.ownsRun))) {
             // A terminal failure cannot leave accepted native work running
             // after its managed Run loses authority. Quota failures likewise
             // drain the provider's own retry watchdog before host recovery.
@@ -763,7 +837,6 @@ export class ClaudeStreamSession implements RuntimeSession {
             await closing;
             return;
           }
-          if (event.type === "turn_done" && this.finalAttestationSuppressed) delete event.nativeFinalResult;
           yield event;
         }
       }
@@ -778,6 +851,7 @@ export class ClaudeStreamSession implements RuntimeSession {
       await this.close();
       return;
     } finally {
+      this.steeringInput?.expire();
       this.failVerifiedInput("Claude stream ended before its input was confirmed");
       // Parser completion, not the stream close event, proves buffered JSONL
       // was consumed. The root timer remains the bounded fallback.

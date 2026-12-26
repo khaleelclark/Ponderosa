@@ -1,3 +1,4 @@
+import { assistantTaskTitle } from '@ponderosa/core';
 import type {AssistantTaskListDto, AssistantTaskAction as TaskAction, AssistantTaskState as TaskState, AssistantTaskSummary as TaskSummary} from '@ponderosa/core';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import ChecklistIcon from '@mui/icons-material/Checklist';
@@ -24,6 +25,7 @@ const phaseLabels: Record<NonNullable<TaskSummary['phase']>, string> = {
 };
 
 export function assistantTaskStatus(task: TaskSummary): string {
+  if (task.phase === 'delivered' && task.publishedAt && task.state !== 'completed') return 'Result published';
   if (task.phase) return phaseLabels[task.phase];
   if (task.dispatch === 'working') return phaseLabels.running;
   if (task.dispatch === 'queued') return phaseLabels.saved;
@@ -39,13 +41,6 @@ function evidenceHref(href: string): string | undefined {
   }
 }
 
-export function assistantTaskTitle(outcome: string): string {
-  const line = outcome.trim().split(/\r?\n/, 1)[0]!.replace(/^#+\s+/, '');
-  if (line.length <= 72) return line;
-  const boundary = line.lastIndexOf(' ', 72);
-  return line.slice(0, boundary >= 40 ? boundary : 72) + '…';
-}
-
 function TaskCard({task, expanded, environment, disabled, onToggle, onAction, onCorrect}: {
   task: TaskSummary;
   expanded: boolean;
@@ -56,10 +51,11 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
   onCorrect(): void;
 }): JSX.Element {
   const outcomeId = useId();
+  const historical = task.state === 'completed' || Boolean(task.publishedAt);
   const fields = [
-    ['Progress', task.progress],
-    ['Waiting on', task.waitingOn],
-    ['Next action', task.nextAction],
+    [historical ? 'Earlier progress' : 'Progress', task.progress],
+    [historical ? 'Earlier blocker' : 'Waiting on', task.waitingOn],
+    [historical ? 'Earlier next action' : 'Next action', task.nextAction],
     [task.resultRevision === undefined ? 'Result' : `Result · Revision ${task.resultRevision}`, task.result],
   ] as const;
   const correction = task.corrections?.at(-1);
@@ -87,7 +83,7 @@ function TaskCard({task, expanded, environment, disabled, onToggle, onAction, on
         sx={{width: '100%', minHeight: 48, display: 'flex', px: 1.25, py: .5, gap: 1, textAlign: 'left', borderRadius: 1,
           '&.Mui-focusVisible': {outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2}}}>
         <Box component="span" sx={{minWidth: 0, flex: 1}}>
-          <Typography component="span" variant="body2" fontWeight={650} noWrap sx={{display: 'block'}}>{title}</Typography>
+          <Typography component="span" variant="body2" fontWeight={650} dir="auto" sx={{display: 'block'}}>{title}</Typography>
           {(task.projectStatus || description) && <Typography component="span" variant="caption" color="text.secondary" noWrap sx={{display: 'block'}}>{task.projectStatus || description?.trim()}</Typography>}
         </Box>
         <Chip size="small" component="span" label={assistantTaskStatus(task)} sx={{maxWidth: '46%', height:'auto', minHeight:24, '& .MuiChip-label':{whiteSpace:'normal', textAlign:'center', py:.25}}} />

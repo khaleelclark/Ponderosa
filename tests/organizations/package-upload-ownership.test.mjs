@@ -87,6 +87,24 @@ test('a lost import response is looked up by exact request and retried only with
  });
 });
 
+const ownedImportTitle = 'Owned import fixture';
+function ownedImportWire(conversationId) {
+ const pkg={schema:'ponderosa.agent-package.v1',mode:'template',kind:'agent',exportedAt:new Date().toISOString(),sourceLabel:ownedImportTitle,rootRef:'root',agents:[{
+  ref:'root',title:ownedImportTitle,engine:'codex',managementPermissions:{allowAutomaticDescendantDeletion:false,allowAutomaticDescendantReorganization:false}
+ }]};
+ return Buffer.from(JSON.stringify({conversationId,engineMapping:{codex:'codex'}})+'\n'+JSON.stringify(pkg));
+}
+
+function failOwnedImportCreation(t, store, chat) {
+ const createAgent=store.createAgent;
+ const failure='Controlled fixture import creation failure';
+ t.mock.method(store,'createAgent',function(projectId,params,...args){
+  if(projectId===chat.projectId&&params.conversationId===chat.id&&params.title===ownedImportTitle)throw Error(failure);
+  return createAgent.call(this,projectId,params,...args);
+ });
+ return failure;
+}
+
 test('same Project Chat cannot recover another Chat import',{timeout:30000},async t=>{
  let store;
  await withFixture(t,async f=>{
@@ -96,7 +114,7 @@ test('same Project Chat cannot recover another Chat import',{timeout:30000},asyn
   const other=store.createConversation(project.id,{title:'Other Chat'});
   assert.equal(chat.projectId,other.projectId);assert.notEqual(chat.id,other.id);
   const requestId=randomUUID(),endpoint=`/api/projects/${project.id}/agent-import-operations`;
-  const wire=Buffer.from(JSON.stringify({conversationId:chat.id,engineMapping:{codex:'codex'}})+'\n{}');
+  const wire=ownedImportWire(chat.id);
   const headers={'content-type':'application/vnd.ponderosa.agent-import','idempotency-key':requestId,'x-ponderosa-agent-package-fingerprint':importRequestFingerprint(wire)};
   const admitted=f.ok(await f.api('POST',endpoint,wire,headers));
   const lookup=id=>`${endpoint}/by-request/${requestId}?conversationId=${id}`;
@@ -282,7 +300,7 @@ test('copy ledger created first prevents a same-key async import admission',{tim
   const chat=await f.createChat('Copy owns request'),requestId=randomUUID();
   const source=await f.createIdleAgent(chat,'Copy source');
   const endpoint=`/api/projects/${chat.projectId}/agent-import-operations`;
-  const wire=Buffer.from(JSON.stringify({conversationId:chat.id,engineMapping:{codex:'codex'}})+'\n{}');
+  const wire=ownedImportWire(chat.id);
   const headers={'content-type':'application/vnd.ponderosa.agent-import','idempotency-key':requestId,'x-ponderosa-agent-package-fingerprint':importRequestFingerprint(wire)};
   const directory=await realpath(path.join(f.dataDir,'agent-import-operations')),originalAccess=hostFs.access;
   let release,entered;const reached=new Promise(resolve=>{entered=resolve;}),gate=new Promise(resolve=>{release=resolve;});
@@ -303,12 +321,15 @@ test('copy ledger created first prevents a same-key async import admission',{tim
  });
 });
 test('an exact deleted-owner status never returns a stale full import receipt',{timeout:30000},async t=>{
+ let store;
  await withFixture(t,async f=>{
   const {promises:hostFs}=await import('@ponderosa/native-host/fs');
   const chat=await f.createChat('Deleted owner read race'),other=await f.createChat('Other Chat'),requestId=randomUUID(),endpoint='/api/projects/'+chat.projectId+'/agent-import-operations';
-  const wire=Buffer.from(JSON.stringify({conversationId:chat.id,engineMapping:{codex:'codex'}})+'\n{}'),fingerprint=importRequestFingerprint(wire);
+  const wire=ownedImportWire(chat.id),fingerprint=importRequestFingerprint(wire);
+  const failure=failOwnedImportCreation(t,store,chat);
   const op=f.ok(await f.api('POST',endpoint,wire,{'content-type':'application/vnd.ponderosa.agent-import','idempotency-key':requestId,'x-ponderosa-agent-package-fingerprint':fingerprint}));
-  await until(async()=>{const response=await f.api('GET',endpoint+'/'+op.id);return response.status===200&&response.body.status==='failed';},'terminal read-race import');
+  const failed=await until(async()=>{const response=await f.api('GET',endpoint+'/'+op.id);return response.status===200&&response.body.status==='failed'&&response.body;},'terminal read-race import');
+  assert.equal(failed.error,failure);
   const directory=await realpath(path.join(f.dataDir,'agent-import-operations')),original=hostFs.readFile;
   let release,entered;const reached=new Promise(resolve=>{entered=resolve;}),gate=new Promise(resolve=>{release=resolve;});
   hostFs.readFile=async function(name,...args){
@@ -325,7 +346,7 @@ test('an exact deleted-owner status never returns a stale full import receipt',{
    assert.equal((await f.api('GET',endpoint+'/by-request/'+requestId+'?conversationId='+other.id)).status,404);
    assert.equal((await f.api('GET',(endpoint+'/by-request/'+requestId+'?conversationId='+chat.id).replace('/api/','/api/branches/engine/'))).status,404);
   }finally{release();hostFs.readFile=original;}
- });
+ },{storeFactory:dataDir=>(store=new AgentStore(dataDir))});
 });
 
 test('worker holds its Chat lease and preserves journal and payload if owner is deleted',{timeout:30000},async t=>{
@@ -362,11 +383,14 @@ test('worker holds its Chat lease and preserves journal and payload if owner is 
 });
 
 test('committed Project deletion exposes only exact content-free import status',{timeout:30000},async t=>{
+ let store;
  await withFixture(t,async f=>{
   const chat=await f.createChat('Deleted project import'),requestId=randomUUID(),endpoint='/api/projects/'+chat.projectId+'/agent-import-operations';
-  const wire=Buffer.from(JSON.stringify({conversationId:chat.id,engineMapping:{codex:'codex'}})+'\n{}'),fingerprint=importRequestFingerprint(wire);
+  const wire=ownedImportWire(chat.id),fingerprint=importRequestFingerprint(wire);
+  const failure=failOwnedImportCreation(t,store,chat);
   const op=f.ok(await f.api('POST',endpoint,wire,{'content-type':'application/vnd.ponderosa.agent-import','idempotency-key':requestId,'x-ponderosa-agent-package-fingerprint':fingerprint}));
-  await until(async()=>{const response=await f.api('GET',endpoint+'/'+op.id);return response.status===200&&response.body.status==='failed';},'terminal import before Project deletion');
+  const failed=await until(async()=>{const response=await f.api('GET',endpoint+'/'+op.id);return response.status===200&&response.body.status==='failed'&&response.body;},'terminal import before Project deletion');
+  assert.equal(failed.error,failure);
   const deletion=await until(async()=>{const result=await f.api('DELETE','/api/projects/'+chat.projectId);return result.status===409?undefined:result;},'worker lease release before Project deletion');
   assert.equal(f.ok(deletion).deleted,true);
   await f.reopen();
@@ -374,7 +398,7 @@ test('committed Project deletion exposes only exact content-free import status',
   assert.equal(response.status,409);assert.equal(response.body.state,'destination_deleted');assert.equal(response.body.operationId,op.id);assert.equal(response.body.requestFingerprint,fingerprint);
   assert.equal('result' in response.body,false);assert.equal('payloadHash' in response.body,false);
   assert.equal((await f.api('GET',lookup.replace('/api/','/api/branches/engine/'))).status,404);
- });
+ },{storeFactory:dataDir=>(store=new AgentStore(dataDir))});
 });
 
 test('hydration and direct lookup hold valid journals that differ from their exact intent',{timeout:30000},async t=>{

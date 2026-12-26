@@ -26,6 +26,12 @@ function CapabilityPolicyEditorContent({endpoint,scopeKind,title="Tool permissio
   const client=useQueryClient(),notify=useMutationNotification();
   const restrictionId=useId();
   const query=useQuery({queryKey:["capability-policy",endpoint],queryFn:({signal})=>requestJson<CapabilityPolicyResponse>(endpoint,{signal})});
+  const browsing=useMutation({
+    mutationFn:(allow:boolean)=>requestJson<{playwrightBrowsing:boolean}>(endpoint+"/playwright-browsing",{
+      method:"PUT",body:JSON.stringify({allow}),
+    }),
+    onSuccess:data=>client.setQueryData<CapabilityPolicyResponse>(["capability-policy",endpoint],prev=>prev&&({...prev,...data})),
+  });
   const [connectedOpen,setConnectedOpen]=useState(false);
   const approvals=useQuery({queryKey:["connected-tool-approvals"],enabled:connectedOpen,
     queryFn:({signal})=>requestJson<ToolApprovals>(toolApprovalsPath,{signal})});
@@ -115,6 +121,10 @@ function CapabilityPolicyEditorContent({endpoint,scopeKind,title="Tool permissio
   const toggle=(id:string,allow:boolean)=>{if(writing.current||save.isPending||(immediateSave&&dirty))return;const policy=query.data!.policy,base=immediateSave||!draft?{restricted:policy.restrictedCapabilityIds,baseline:policy.restrictedCapabilityIds,revision:policy.revision}:draft,restricted=new Set(base.restricted);if(allow)restricted.delete(id);else restricted.add(id);const next={...base,restricted:[...restricted].sort()};setDraft(next);if(immediateSave){writing.current=true;save.mutate(next)}};
   const connectedRows=new Map(query.data.catalog.filter(item=>parseConnectorCapabilityId(item.id)).map(item=>[item.id,item]));
   for(const item of connected.data?.catalog??[])connectedRows.set(item.id,item);
+  const playwright=[...connectedRows.values()].find(item=>{
+    const connector=parseConnectorCapabilityId(item.id);
+    return connector?.engineId==="codex"&&connector.connectorName==="playwright";
+  });
   const discoveryError=connected.error?.message??(connected.data?.discoveryFailed?"Some connected tools could not be loaded.":undefined);
   const failedDraft=immediateSave&&save.error?save.variables:undefined;
   const failedConnector=failedDraft&&[...connectedRows.keys()].find(id=>
@@ -143,7 +153,7 @@ function CapabilityPolicyEditorContent({endpoint,scopeKind,title="Tool permissio
               sx={{overflowWrap:"anywhere",textAlign:"right"}}>{inheritedLabel}</Typography>}
           </Stack>
         </Stack>{failedConnector===item.id&&saveError}<Box component="details" sx={{mt:1,"& summary":{cursor:"pointer",fontSize:"0.875rem",color:"text.secondary"},"& summary:focus-visible":{outline:"2px solid",outlineColor:"primary.main",outlineOffset:2}}}><summary>Included Tools{item.includedTools?.length?` (${item.includedTools.length})`:""}</summary><Stack spacing={1} sx={{pt:1}}>{item.includedTools?.map(tool=><Box key={tool.name} sx={{minWidth:0,overflowWrap:"anywhere"}}><Typography variant="body2" fontWeight={650}>{tool.name}</Typography><Typography variant="body2" color="text.secondary">{tool.description??"The provider did not report a description for this tool."}</Typography>
-          {connector?.engineId==="codex"&&approvals.data&&validConnectedToolApproval({server:connector.connectorName,tool:tool.name})&&(()=>{
+          {(scopeKind!=="chat"||connector?.connectorName!=="playwright")&&connector?.engineId==="codex"&&approvals.data&&validConnectedToolApproval({server:connector.connectorName,tool:tool.name})&&(()=>{
             const rule={server:connector.connectorName,tool:tool.name};
             const allowed=hasApproval(rule);
             const effective=effectiveRestricted?"Restricted":allowed?"Always Allow · installation-wide":"Provider default";
@@ -174,6 +184,15 @@ function CapabilityPolicyEditorContent({endpoint,scopeKind,title="Tool permissio
       <AccordionSummary expandIcon={<ExpandMoreIcon/>}>Connected tools</AccordionSummary>
       <AccordionDetails>
         <Stack spacing={1}>
+          {scopeKind==="chat" && query.data.playwrightBrowsing!==undefined && (playwright || query.data.playwrightBrowsing)&&<Box>
+            <FormControlLabel label="Always allow Playwright browsing in this Chat" control={<Switch
+              checked={query.data.playwrightBrowsing}
+              disabled={browsing.isPending || (!query.data.playwrightBrowsing &&
+                (!playwright?.available || query.data.effective.restrictedCapabilityIds.includes(playwright.id)))}
+              onChange={(_,allow)=>browsing.mutate(allow)}/>}/>
+            <Typography variant="body2" color="text.secondary">Applies to Codex Agents using the playwright connector on any site. Covers navigation, snapshots, typing without Enter and closing pages. Clicks, submissions and uploads keep their normal permissions.</Typography>
+            {browsing.error&&<Alert severity="error">{browsing.error.message}</Alert>}
+          </Box>}
           {connected.isFetching&&<Typography role="status">{connected.data?"Refreshing connected tools…":"Loading connected tools…"}</Typography>}
           {discoveryError&&<Alert severity="error">{discoveryError}</Alert>}
           {(approvals.error||saveApproval.error)&&<Alert severity="error">{(saveApproval.error??approvals.error)?.message} <Button onClick={()=>void approvals.refetch()}>Reload approvals</Button></Alert>}

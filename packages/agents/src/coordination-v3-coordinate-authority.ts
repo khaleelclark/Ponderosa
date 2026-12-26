@@ -172,10 +172,24 @@ export class CoordinationV3CoordinateAuthority {
         if (request.workflowQueue !== undefined && (request.workflowQueue !== true || !input.actorScope.startsWith("branch:") || input.runAuthorization)) throw new Error("workflow queue requires server-owned Branch coordination");
         if (request.assistantTaskQueue !== undefined) {
           const taskId = (request.payload as {assistantTaskId?:unknown} | undefined)?.assistantTaskId;
-          if (request.assistantTaskQueue !== true || typeof taskId !== "string" ||
-              (input.runAuthorization ? input.actorScope !== `agent:${input.requesterAgentId}` : input.actorScope !== "user:local-operator") ||
-              !this.sqlite.prepare("SELECT 1 FROM assistant_tasks WHERE id=? AND project_id=? AND conversation_id=? AND agent_id=?")
-                .get(taskId,input.projectId,input.conversationId??null,input.requesterAgentId??null)) {
+          if (request.assistantTaskQueue !== true || typeof taskId !== "string") {
+            throw new Error("Assistant task queue requires an exact server-owned task");
+          }
+          const predecessor = (request.payload as {assistantWorkspacePredecessor?:unknown} | undefined)?.assistantWorkspacePredecessor;
+          const workspaceTask = !input.runAuthorization && !input.requesterAgentId && typeof predecessor === "string" &&
+            input.actorScope.startsWith("assistant-workspace-task:") &&
+            this.sqlite.prepare(`SELECT 1 FROM assistant_tasks t,json_each(t.details_json,'$.assignments') a
+              WHERE t.id=? AND t.agent_id=? AND t.state IN ('open','waiting','completed')
+                AND json_extract(a.value,'$.role') IN ('builder','reviewer')
+                AND json_extract(a.value,'$.requestId')=? AND json_extract(a.value,'$.workerAgentId')=?
+                AND json_extract(a.value,'$.destinationProjectId')=? AND json_extract(a.value,'$.destinationChatId')=?`)
+              .get(taskId,input.actorScope.slice("assistant-workspace-task:".length),predecessor,
+                request.recipientAgentId,input.projectId,input.conversationId??null);
+          const localTask = (input.runAuthorization
+            ? input.actorScope === `agent:${input.requesterAgentId}` : input.actorScope === "user:local-operator") &&
+              this.sqlite.prepare("SELECT 1 FROM assistant_tasks WHERE id=? AND project_id=? AND conversation_id=? AND agent_id=?")
+                .get(taskId,input.projectId,input.conversationId??null,input.requesterAgentId??null);
+          if (!workspaceTask && !localTask) {
             throw new Error("Assistant task queue requires an exact server-owned task");
           }
         }

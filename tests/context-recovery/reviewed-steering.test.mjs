@@ -93,21 +93,90 @@ test('opening review can retire only the exact idle source and leaves its uncert
  },{storeFactory:p=>(store=new AgentStore(p)),steeringResponse:async()=>{throw Error('Controlled unknown delivery');}});
 });
 
-test('a later public instruction stays queued before preparation while the earlier steering is unknown',{timeout:30000},async t=>{
+for(const missingSource of [false,true]) test(missingSource
+ ? 'a later public instruction stays queued when its canonical source link is missing'
+ : 'a later independent public instruction completes once in a fresh session while earlier steering stays unknown',
+{timeout:30000},async t=>{
  let store;
  await withFixture(t,async f=>{
-  const chat=await f.createChat('Queued after unknown steering'),agent=await f.createIdleAgent(chat,'Worker');
+  const chat=await f.createChat('Independent input after unknown steering'),agent=await f.createIdleAgent(chat,'Worker');
   const old=await f.hold(agent.id),run=(await f.detail(agent.id)).runs[0].id;
-  await f.send(agent.id,'An unconfirmed correction',{activeRunDelivery:'steer'});
-  const injection=await until(()=>store.sqlite.prepare("SELECT id FROM scheduler_prompt_injections WHERE run_id=? AND kind='steer' AND state='outcome_unknown'").get(run),'unknown steering');
-  old.finish();await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE id=? AND status='completed'").get(run),'source complete');
-  const turns=f.turns.length,runs=store.sqlite.prepare('SELECT COUNT(*) n FROM scheduler_runs WHERE agent_id=?').get(agent.id).n;
-  await f.send(agent.id,'A later separate instruction');
-  const held=await until(()=>store.sqlite.prepare("SELECT a.id,a.state,a.payload_json FROM agent_activations a JOIN activation_sources held ON held.activation_id=a.id WHERE a.agent_id=? AND held.source_kind='settings_transition_reservation_wait'").get(agent.id),'later instruction held before lease');
-  assert.equal(held.state,'pending');assert.ok(held.payload_json.includes('A later separate instruction'));
-  assert.equal(store.sqlite.prepare('SELECT COUNT(*) n FROM scheduler_runs WHERE agent_id=?').get(agent.id).n,runs,'Public intake must not invent a failed preparation Run');
-  assert.equal(f.turns.length,turns,'No later provider input may be sent');
-  assert.equal(store.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(injection.id).state,'outcome_unknown');
+  const correction='An unconfirmed correction',instruction='A later separate instruction',replyText='Independent instruction complete';
+  const originalSteer=await f.send(agent.id,correction,{activeRunDelivery:'steer'});
+  const steer=await until(()=>store.sqlite.prepare("SELECT * FROM scheduler_prompt_injections WHERE run_id=? AND kind='steer' AND state='outcome_unknown'").get(run),'unknown steering');
+  const readRun=()=>store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(run);
+  old.finish();
+  const before=await until(()=>{const row=readRun();return row?.status==='completed'&&row;},'source complete');
+  assert.equal(store.uncertainProviderContextRecoveryBoundary(agent.id)?.sourceRunId,run);
+  const turns=f.turns.length,countRuns=()=>store.sqlite.prepare('SELECT COUNT(*) n FROM scheduler_runs WHERE agent_id=?').get(agent.id).n;
+  const runs=countRuns();
+  if(missingSource) {
+   // Leave the authored Communication and activation intact, with no trusted linkage between them.
+   store.sqlite.exec(`CREATE TEMP TRIGGER omit_independent_fixture_source AFTER INSERT ON activation_sources
+    WHEN NEW.source_kind='communication' AND EXISTS (SELECT 1 FROM runtime_communications
+      WHERE id=NEW.source_id AND json_extract(payload_json,'$.communication.text')='A later separate instruction')
+    BEGIN DELETE FROM activation_sources WHERE activation_id=NEW.activation_id AND source_kind=NEW.source_kind AND source_id=NEW.source_id; END`);
+  }
+  f.plans.set(agent.id,[{run:async session=>{
+   const reply=await session.tool('ponderosa_message',{text:replyText});
+   assert.equal(reply.success,true);
+  }}]);
+  const sent=await f.send(agent.id,instruction);
+  const saved=store.sqlite.prepare("SELECT id FROM agent_activations WHERE json_extract(payload_json,'$.communication.eventId')=?").get(sent.communicationEventId);
+  assert.ok(saved,'Public intake must save the exact later Communication');
+  const links=store.sqlite.prepare("SELECT source_id FROM activation_sources WHERE activation_id=? AND source_kind='communication'").all(saved.id);
+  const attachments=()=>store.sqlite.prepare('SELECT COUNT(*) n FROM scheduler_run_activations WHERE activation_id=?').get(saved.id).n;
+  const published=()=>store.readCommunicationEvents(chat.projectId).filter(event=>
+   event.conversationId===chat.id&&event.sender.kind==='agent'&&event.sender.agentId===agent.id&&event.text===replyText);
+  const dispatchId=`dispatch:${sent.communicationEventId}:${agent.id}`;
+  if(missingSource) {
+   assert.deepEqual(links,[]);
+   assert.ok(store.getCommunicationEvent(chat.projectId,sent.communicationEventId));
+   assert.ok(store.sqlite.prepare('SELECT 1 FROM runtime_communications WHERE id=?').get(dispatchId));
+   const held=await until(()=>store.sqlite.prepare(`SELECT a.state FROM agent_activations a JOIN activation_sources s ON s.activation_id=a.id
+    WHERE a.id=? AND s.source_kind='settings_transition_reservation_wait'`).get(saved.id),'exact unproven input durably held before lease');
+   assert.equal(held.state,'pending');
+   assert.equal(attachments(),0);
+   assert.equal(countRuns(),runs);
+   assert.equal(f.turns.length,turns);
+   assert.deepEqual(published(),[]);
+   const separate=await f.send(agent.id,'A source-verified task after the missing link');
+   const completed=await until(()=>store.sqlite.prepare(`SELECT r.provider_session_id
+    FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id
+    JOIN scheduler_runs r ON r.id=attached.run_id
+    WHERE json_extract(a.payload_json,'$.communication.eventId')=? AND r.status='completed'`).get(separate.communicationEventId),'only the verified input progresses');
+   assert.notEqual(completed.provider_session_id,before.provider_session_id);
+   assert.equal(attachments(),0);
+   assert.equal(f.turns.length,turns+1);
+   assert.ok(!f.turns.at(-1).input.prompt.includes(instruction),'The unlinked input stays out of the fresh packet');
+  } else {
+   assert.deepEqual(links,[{source_id:dispatchId}]);
+   const fresh=await until(()=>store.sqlite.prepare(`SELECT r.id,r.provider_session_id FROM scheduler_runs r JOIN scheduler_run_activations a ON a.run_id=r.id
+    WHERE a.activation_id=? AND a.consumed_at IS NOT NULL AND r.status='completed' AND r.prompt_injection_state='injected'`).get(saved.id),'exact independent input completed after native acknowledgement');
+   assert.notEqual(fresh.provider_session_id,before.provider_session_id);
+   assert.equal(attachments(),1);
+   const acknowledged=store.sqlite.prepare(`SELECT COUNT(*) n FROM scheduler_prompt_injections
+    WHERE run_id=? AND kind='turn' AND state='acknowledged'`).get(fresh.id);
+   assert.equal(acknowledged.n,1);
+   assert.equal(countRuns(),runs+1);
+   assert.equal(f.turns.length,turns+1);
+   assert.equal(f.turns.at(-1).sessionId,fresh.provider_session_id);
+   const packet=store.getProviderInput(fresh.id,true);
+   assert.ok(packet.exactPrompt.split('[CURRENT REQUEST | USER CONTENT]').at(-1).includes(instruction),'Current input contains the independent instruction marker');
+   assert.ok(!packet.exactPrompt.includes(correction),'Provider packet excludes the unknown correction marker');
+   assert.ok(!f.turns.at(-1).input.prompt.includes(correction),'Native turn excludes the unknown correction marker');
+   assert.ok(!JSON.stringify(f.turns.at(-1).history).includes(correction),'Fresh provider history excludes the unknown correction marker');
+   assert.ok(!packet.sourceManifest.sources.some(source=>source.ref===originalSteer.communicationEventId),'Manifest excludes the exact old correction source');
+   const replies=store.sqlite.prepare('SELECT run_id,state,satisfied_communication_id FROM required_reply_obligations WHERE source_activation_id=?').all(saved.id);
+   assert.equal(replies.length,1);
+   assert.equal(replies[0].run_id,fresh.id);
+   assert.equal(replies[0].state,'satisfied');
+   assert.ok(replies[0].satisfied_communication_id);
+   assert.deepEqual(published().map(event=>event.eventId),[replies[0].satisfied_communication_id]);
+  }
+  assert.ok(store.getCommunicationEvent(chat.projectId,originalSteer.communicationEventId)?.text===correction,'The original correction remains in the canonical transcript');
+  assert.deepEqual(readRun(),before);
+  assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_prompt_injections WHERE id=?').get(steer.id),steer);
  },{storeFactory:p=>(store=new AgentStore(p)),steeringResponse:async()=>{throw Error('Controlled unknown delivery');}});
 });
 
@@ -130,10 +199,8 @@ for(const laterFailure of [false,true]) test(`qualified Codex continues the save
   let failed,failedActivations;
   if(laterFailure){
    const priorTurns=f.turns.length;
-   // This is a canonical scheduler-authority fixture, not an attainable public
-   // send path: public intake now holds uncertain context before leasing.
-   // Preserve support for an already-recorded, truly unsubmitted preparation
-   // and the rejection matrix below without weakening that admission guard.
+   // Seed an already-recorded preparation refusal with proof that its provider input was never sent.
+   // The public path for a verified independent instruction is exercised above.
    const event={schemaVersion:2,eventId:randomUUID(),projectId:chat.projectId,conversationId:chat.id,sender:{kind:'user',userId:'local-operator'},intent:'user_dm',audience:{kind:'user_agent',userId:'local-operator',agentId:agent.id},text:'A later separate instruction',createdAt:new Date().toISOString()};
    store.appendCommunicationEvent(event);store.appendEvent(agent.id,{type:'communication_projection',communicationEventId:event.eventId,text:event.text,role:'user'});
    const coordination=new CoordinationV3Store(store.sqlite),workerId='direct-later-preparation-fixture';
@@ -193,8 +260,8 @@ for(const laterFailure of [false,true]) test(`qualified Codex continues the save
    assert.equal(held(),1,'Payload review metadata alone never authorizes original-task replay');
   }finally{store.sqlite.exec('ROLLBACK TO context_recovery_review_guard; RELEASE context_recovery_review_guard');}
   const call=await until(async()=> (await native.requests()).find(r=>r.method==='turn/start'),'qualified provider turn');
-  assert.match(JSON.stringify(call),/The complete original task/);assert.match(JSON.stringify(call),/Apply the correction/);
-  assert.match(JSON.stringify(call),/external effects occurred remain unknown/);
+  assert.ok(/The complete original task/.test(JSON.stringify(call)), 'Provider context contains the expected marker /The complete original task/');assert.ok(/Apply the correction/.test(JSON.stringify(call)), 'Provider context contains the expected marker /Apply the correction/');
+  assert.ok(/external effects occurred remain unknown/.test(JSON.stringify(call)), 'Provider context contains the expected marker /external effects occurred remain unknown/');
   assert.equal(handoffReads,0,'reviewed continuation must not adopt an unrelated generic handoff');
   const bytes=await Promise.all(runtimeAttachmentPaths(call).map(path=>readFile(path,'utf8')));
   assert.ok(bytes.includes('original fixture bytes'));assert.ok(bytes.includes('correction fixture bytes'));
@@ -365,9 +432,9 @@ test('qualified Claude continues the original task and correction without replay
   useNative=true;
   const receipt=f.ok(await f.api('POST',url,{reviewSha256:review.reviewSha256,effectsReviewed:true,reviewNote:'Inspected known effects',idempotencyKey:randomUUID()})).receipt;
   const input=await until(async()=>(await native.frames()).find(frame=>frame.type==='user'),'Claude user input');
-  assert.match(JSON.stringify(input),/The full original Claude task/);
-  assert.match(JSON.stringify(input),/Apply the Claude correction/);
-  assert.match(JSON.stringify(input),/external effects occurred remain unknown/);
+  assert.ok(/The full original Claude task/.test(JSON.stringify(input)), 'Provider context contains the expected marker /The full original Claude task/');
+  assert.ok(/Apply the Claude correction/.test(JSON.stringify(input)), 'Provider context contains the expected marker /Apply the Claude correction/');
+  assert.ok(/external effects occurred remain unknown/.test(JSON.stringify(input)), 'Provider context contains the expected marker /external effects occurred remain unknown/');
   const bytes=await Promise.all(runtimeAttachmentPaths(input).map(p=>readFile(p,'utf8')));
   assert.ok(bytes.includes('original Claude fixture bytes'));assert.ok(bytes.includes('correction Claude fixture bytes'));
   await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_run_activations a JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=? AND r.prompt_injection_state='injected'").get(receipt.activationId),'Claude input acknowledged');
@@ -463,9 +530,9 @@ for(const initialReply of [false,true]) test(`reviewed continuation preserves ${
   const receipt=f.ok(await f.api('POST',path,body)).receipt;
   assert.equal(f.ok(await f.api('POST',path,body)).receipt.activationId,receipt.activationId);
   const call=await until(async()=> (await native.requests()).find(x=>x.method==='turn/start'),'reviewed successor turn');
-  assert.match(JSON.stringify(call),/Finish the complete original task/);
-  assert.match(JSON.stringify(call),/Apply the saved correction/);
-  assert.match(JSON.stringify(call),/external effects occurred remain unknown/);
+  assert.ok(/Finish the complete original task/.test(JSON.stringify(call)), 'Provider context contains the expected marker /Finish the complete original task/');
+  assert.ok(/Apply the saved correction/.test(JSON.stringify(call)), 'Provider context contains the expected marker /Apply the saved correction/');
+  assert.ok(/external effects occurred remain unknown/.test(JSON.stringify(call)), 'Provider context contains the expected marker /external effects occurred remain unknown/');
   const files=await Promise.all(runtimeAttachmentPaths(call).map(file=>readFile(file,'utf8')));
   assert.ok(files.includes('orphan task bytes'));assert.ok(files.includes('orphan steer bytes'));
   await native.sendTool('ponderosa_message',{text:'Reviewed task complete',...(initialReply?{taskDelivery:'final'}:{})});

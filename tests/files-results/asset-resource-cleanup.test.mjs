@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { randomUUID, createHash } from 'node:crypto';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import vm from 'node:vm';
 import { AssetStore } from '../../apps/server/dist/assets.js';
-import { AgentStore, withSourceMutation } from '../../packages/agents/dist/index.js';
+import { AgentStore, WorkspaceStore, beginSourceCapture, commitSourceCapture, releaseSourceCapture, assertSourceCapture, SourceCaptureChangedError, withSourceMutation } from '../../packages/agents/dist/index.js';
 import { createServer } from '../../apps/server/dist/app.js';
 import { CoordinationV3Scheduler } from '../../apps/server/dist/coordination-v3-scheduler.js';
 import { deriveCommunicationBehavior } from '../../packages/core/dist/index.js';
@@ -30,13 +30,13 @@ function probe(fault, close = async () => {}) {
     lstat: async () => info, mkdir: async () => {},
     realpath: async name => { if (name.startsWith('/proc/')) { hit('realpath'); return fault === 'mismatch' ? '/replaced' : '/owned/projects/project/agents/agent/attachments'; } return name; },
     open: async () => { calls.open++; return handle; },
-    readdir: async () => { hit('readdir'); return fault === 'reconcile-rm' ? [id + '.tmp'] : fault === 'reconcile-read' ? [id + '.json'] : fault.startsWith('stat') ? [id + '.bin'] : []; },
+    readdir: async () => { hit('readdir'); return fault === 'reconcile-rm' ? [id + '.tmp'] : ['reconcile-read', 'runtime-ids'].includes(fault) ? [id + '.json'] : fault.startsWith('stat') ? [id + '.bin'] : []; },
     stat: async () => { calls.stat++; hit('stat' + calls.stat); return fault === 'stat-mismatch' && calls.stat === 2 ? { ...info, ino: 3 } : info; },
     prepareAssetUpload: async () => ({ name: 'owned.txt', mediaType: 'text/plain' }),
     canonicalFiles: () => ({ originalFile: id + '.bin' }), assetUrls: () => ({}), publicDto: asset => asset,
     writeAtomic: async () => { hit('write'); }, unlink: async () => {}, rm: async () => { hit('reconcile-rm'); },
   };
-  vm.runInNewContext(ts.transpileModule('class Probe {' + ['safeDirectory', 'syncDirectory', 'stage', 'stageUntracked', 'reconcile', 'reconcileUntracked', 'reconcileDeletionReceipts', 'withAssetReconciliationLease'].map(method).join('\n') + '} exports.Probe=Probe;', { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, { ...context, exports: context });
+  vm.runInNewContext(ts.transpileModule('class Probe {' + ['safeDirectory', 'syncDirectory', 'stage', 'stageUntracked', 'reconcile', 'reconcileDeletionReceipts', 'withAssetReconciliationLease'].map(method).join('\n') + '} exports.Probe=Probe;', { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, { ...context, exports: context });
   const value = new context.Probe(); value.dataDir = '/owned'; value.dir = () => '/owned/projects/project/agents/agent/attachments'; value.portableFiles = false;
   value.authority = {
     syncAgent() { hit('quota-sync'); }, reserve() { calls.reserve++; hit('reserve'); return 'owned-reservation'; },
@@ -129,67 +129,102 @@ for (const operation of ['claim', 'reserve']) test('Q07 hosted ' + operation + '
   await assert.rejects(p[operation](operation === 'claim' ? '/owned-claim' : 123), error => error === failure); assert.equal(p.calls.close, 1);
 });
 
-test('startup serves health during attachment maintenance and keeps historical recovery ordered', fixtureTestOptions, t => withFixture(t, async f => {
-  const chat = await f.createChat('Startup maintenance order');
-  await f.createIdleAgent(chat, 'Retained owner');
-  let reconcilingAssets = false, assetPasses = 0, overlappingHistoryReads = 0, laterHistoryReads = 0;
-  let releaseSweep;
-  const sweepGate = new Promise(resolve => { releaseSweep = resolve; });
-  const reconcile = AssetStore.prototype.reconcile, read = AgentStore.prototype.readCommunicationEvents;
-  AssetStore.prototype.reconcile = async function (...args) {
-    reconcilingAssets = true;
-    try { await sweepGate; return await reconcile.apply(this, args); }
-    finally { reconcilingAssets = false; assetPasses++; }
-  };
-  AgentStore.prototype.readCommunicationEvents = function (...args) {
-    if (reconcilingAssets) overlappingHistoryReads++;
-    if (assetPasses > 0 && !reconcilingAssets) laterHistoryReads++;
-    return read.apply(this, args);
-  };
-  try {
-    await f.reopen();
-    await until(() => reconcilingAssets, 'background attachment sweep');
-    assert.equal((await f.api('GET', '/api/health')).status, 200);
-    assert.equal(assetPasses, 0);
-    releaseSweep();
-    await until(() => laterHistoryReads > 0, 'historical recovery after startup asset work');
-    assert.equal(overlappingHistoryReads, 0);
-  } finally {
-    releaseSweep();
-    AssetStore.prototype.reconcile = reconcile;
-    AgentStore.prototype.readCommunicationEvents = read;
-  }
-}));
+test('startup serves health during attachment maintenance and keeps historical recovery ordered', fixtureTestOptions, async t => {
+  let store;
+  await withFixture(t, async f => {
+    const chat = await f.createChat('Startup maintenance order');
+    await f.createIdleAgent(chat, 'Retained owner');
+    const owners = new Set([...store.listAgents(chat.projectId), ...store.listConversations(chat.projectId)].map(owner => owner.id));
+    assert.ok(owners.size > 1, 'The project sweep covers the Chat and its Agent');
+    await f.shutdownProduct();
+
+    const completedOwners = new Set();
+    let sweepStarted = false, prematureVerifications = 0, laterVerifications = 0;
+    let releaseSweep;
+    const sweepGate = new Promise(resolve => { releaseSweep = resolve; });
+    const reconcile = AssetStore.prototype.reconcile;
+    const verify = AgentStore.prototype.reconcileCommunicationEventsCooperatively;
+    AssetStore.prototype.reconcile = async function (projectId, ownerId, ...args) {
+      if (projectId !== chat.projectId || !owners.has(ownerId)) return reconcile.call(this, projectId, ownerId, ...args);
+      sweepStarted = true;
+      await sweepGate;
+      const result = await reconcile.call(this, projectId, ownerId, ...args);
+      completedOwners.add(ownerId);
+      return result;
+    };
+    AgentStore.prototype.reconcileCommunicationEventsCooperatively = function (projectId, ...args) {
+      if (this === store && projectId === chat.projectId) {
+        if (completedOwners.size < owners.size) prematureVerifications++;
+        else laterVerifications++;
+      }
+      return verify.call(this, projectId, ...args);
+    };
+    try {
+      await f.restartAfterProductShutdown();
+      await until(() => sweepStarted, 'background attachment sweep');
+      assert.equal((await f.api('GET', '/api/health')).status, 200);
+      assert.equal(completedOwners.size, 0);
+      releaseSweep();
+      await until(() => laterVerifications > 0, 'historical recovery after startup asset work');
+      assert.deepEqual(completedOwners, owners);
+      assert.equal(prematureVerifications, 0, 'Verification began before the first project attachment sweep completed');
+    } finally {
+      releaseSweep();
+      AssetStore.prototype.reconcile = reconcile;
+      AgentStore.prototype.reconcileCommunicationEventsCooperatively = verify;
+    }
+  }, { storeFactory: root => (store = new AgentStore(root)) });
+});
 
 test('historical recovery waits for later startup hooks before scanning any project', fixtureTestOptions, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-late-startup-hook-'));
   const store = new AgentStore(root);
-  store.createProject({ label: 'Later startup owner', hostPath: root, defaultEngine: 'codex' });
-  let app, laterHookCompleted = false, prematureScans = 0, completedScans = 0;
-  const reconcile = AgentStore.prototype.reconcileCommunicationEvents;
+  const project = store.createProject({ label: 'Later startup owner', hostPath: root, defaultEngine: 'codex' });
+  const sqlite = store.sqlite;
+  let app, laterHookCompleted = false;
+  let prematureReads = 0, laterReads = 0, prematureVerifications = 0, laterVerifications = 0;
+  let prematureSchedulerPasses = 0, laterSchedulerPasses = 0;
+  const read = AgentStore.prototype.readCommunicationEvents;
+  const reconcile = AgentStore.prototype.reconcileCommunicationEventsCooperatively;
   const drain = CoordinationV3Scheduler.prototype.drainOnce;
-  let prematureSchedulerPasses = 0;
-  CoordinationV3Scheduler.prototype.drainOnce = function (...args) {
-    if (!laterHookCompleted) prematureSchedulerPasses++;
-    return drain.apply(this, args);
-  };
-  AgentStore.prototype.reconcileCommunicationEvents = function (...args) {
-    if (!laterHookCompleted) prematureScans++; else completedScans++;
-    return reconcile.apply(this, args);
-  };
   try {
     app = createServer({ dataDir: root, store, engines: [], logger: false, allowedBrowseRoots: [root] });
     app.addHook('onReady', async () => {
-      await new Promise(resolve => setTimeout(resolve, 35));
+      await new Promise(resolve => setTimeout(resolve, 150));
       laterHookCompleted = true;
     });
+    AgentStore.prototype.readCommunicationEvents = function (projectId, ...args) {
+      if (this === store && projectId === project.id) {
+        if (!laterHookCompleted) prematureReads++;
+        else laterReads++;
+      }
+      return read.call(this, projectId, ...args);
+    };
+    AgentStore.prototype.reconcileCommunicationEventsCooperatively = function (projectId, ...args) {
+      if (this === store && projectId === project.id) {
+        if (!laterHookCompleted) prematureVerifications++;
+        else laterVerifications++;
+      }
+      return reconcile.call(this, projectId, ...args);
+    };
+    CoordinationV3Scheduler.prototype.drainOnce = async function (...args) {
+      if (this.store.sqlite !== sqlite) return drain.apply(this, args);
+      const readyAtStart = laterHookCompleted;
+      if (!readyAtStart) prematureSchedulerPasses++;
+      const result = await drain.apply(this, args);
+      if (readyAtStart) laterSchedulerPasses++;
+      return result;
+    };
     await app.ready();
-    await until(() => completedScans > 0, 'historical repair after all startup hooks');
-    assert.equal(prematureScans, 0, 'Another startup owner was still inside its readiness barrier');
+    await until(() => laterReads > 0 && laterVerifications > 0, 'historical read and verification after all startup hooks');
+    await until(() => laterSchedulerPasses > 0, 'completed scheduler pass after all startup hooks');
+    assert.equal(prematureVerifications, 0, 'Project verification crossed the startup barrier');
+    assert.equal(prematureReads, 0, 'Historical Communication reads crossed the startup barrier');
     assert.equal(prematureSchedulerPasses, 0, 'Scheduler polling crossed the startup barrier');
   } finally {
     if (app) { app.prepareForShutdown(); await app.close(); } else store.close();
-    AgentStore.prototype.reconcileCommunicationEvents = reconcile;
+    AgentStore.prototype.readCommunicationEvents = read;
+    AgentStore.prototype.reconcileCommunicationEventsCooperatively = reconcile;
     CoordinationV3Scheduler.prototype.drainOnce = drain;
     await rm(root, { recursive: true, force: true });
   }
@@ -290,3 +325,163 @@ test('attachment maintenance rechecks retention after acquiring the mutation lea
   assert.equal(await assets.reconcile(projectId, agentId, new Set(), expiredAt), 0);
   assert.equal(await assets.content(projectId, agentId, staged.id, false), undefined);
 });
+
+
+test('routine status and attachment maintenance preserve an in-flight source cut', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-attachment-capture-'));
+  const store = new AgentStore(root);
+  const workspace = new WorkspaceStore(root);
+  const sqlite = store.sqlite;
+  const assetStores = [new AssetStore(root), new AssetStore(root, { portableFiles: true })];
+  try {
+    const project = store.createProject({ label: 'Captured history', hostPath: root, defaultEngine: 'codex' });
+    const chat = store.createConversation(project.id, { title: 'Original title' });
+    const status = { type: 'provider_status_changed', engineId: 'codex' };
+    const retained = new Set();
+    for (const assets of assetStores) {
+      const staged = await assets.stage({ projectId: project.id, agentId: chat.id, body: Buffer.from('Retained'), name: 'retained.txt' });
+      retained.add(staged.id);
+    }
+    const expiredAt = Date.now() + 600_000;
+    const cut = beginSourceCapture(store.sqlite);
+    try {
+      for (let sweep = 0; sweep < 3; sweep++) {
+        const event = workspace.append(status);
+        assert.equal(workspace.readSince(event.id - 1).at(-1).event.type, status.type);
+        for (const assets of assetStores) {
+          assert.equal(await assets.reconcile(project.id, chat.id, new Set(), expiredAt, retained), 0);
+          assert.equal(await assets.reconcileDeletionReceipts(project.id, chat.id, () => false), 0);
+        }
+      }
+      commitSourceCapture(cut, () => assert.equal(store.getConversation(chat.id).title, 'Original title'));
+      const reopened = new WorkspaceStore(root);
+      try { assert.equal(reopened.readSince(0).filter(record => record.event.type === status.type).length, 3); }
+      finally { reopened.close(); }
+    } finally { releaseSourceCapture(cut); }
+
+    for (const mutate of [
+      () => workspace.append({ type: 'conversation_changed', projectId: project.id, conversationId: chat.id, action: 'updated' }),
+      () => workspace.append({ ...status, usageCreditsInvalidated: true }),
+      () => store.sqlite.prepare('UPDATE conversations SET title=? WHERE id=?').run('Changed title', chat.id),
+    ]) {
+      const stale = beginSourceCapture(store.sqlite);
+      try {
+        mutate();
+        assert.throws(() => commitSourceCapture(stale, () => assert.fail('stale metadata was certified')), SourceCaptureChangedError);
+      } finally { releaseSourceCapture(stale); }
+    }
+
+    const assets = assetStores[0];
+    const staged = await assets.stage({ projectId: project.id, agentId: chat.id, body: Buffer.from('Expired'), name: 'expired.txt' });
+    const deleting = beginSourceCapture(store.sqlite);
+    try {
+      assert.equal(await assets.reconcile(project.id, chat.id, new Set(), expiredAt, retained), 1);
+      assert.throws(() => assertSourceCapture(deleting), SourceCaptureChangedError);
+      assert.equal(await assets.content(project.id, chat.id, staged.id, false), undefined);
+    } finally { releaseSourceCapture(deleting); }
+  } finally {
+    for (const assets of assetStores) assets.close();
+    workspace.close();
+    store.close();
+    assert.equal(sqlite.open, false);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+for (const portableFiles of [false, true]) {
+  test(`protected attachment reconciliation preserves source capture (portable=${portableFiles})`, async t => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ponderosa-protected-attachment-'));
+    const store = new AgentStore(root);
+    const assets = new AssetStore(root, { portableFiles });
+    t.after(async () => {
+      assets.close();
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    const project = store.createProject({ label: 'Attachment capture', hostPath: root, defaultEngine: 'codex' });
+    const chat = store.createConversation(project.id, { title: 'Source' });
+    const body = Buffer.from('Retained attachment bytes');
+    const stage = name => assets.stage({ projectId: project.id, agentId: chat.id, body, name });
+    const pending = await stage('pending.txt');
+    const orphan = await stage('orphan.txt');
+    const staged = await stage('staged.txt');
+    const directory = path.join(root, 'projects', project.id, 'agents', chat.id, 'attachments');
+    await rm(path.join(directory, orphan.id + '.json'));
+    assert.equal(await assets.enqueueRemoval(project.id, chat.id, pending.id), true);
+    const changes = () => store.sqlite.prepare('SELECT total_changes() AS n').get().n;
+    const before = changes();
+    const expiredAt = Date.now() + 600_000;
+    const checked = new Set();
+    let leases = 0;
+    const guard = {
+      acquire() {
+        assert.equal(leases++, 0);
+        return () => { leases--; };
+      },
+      protectedNow(id) {
+        assert.equal(leases, 1);
+        checked.add(id);
+        return true;
+      },
+      shouldContinue: () => true,
+    };
+    const sweep = () => assets.reconcile(project.id, chat.id, new Set(), expiredAt, new Set(), guard);
+    const cut = beginSourceCapture(store.sqlite);
+    try {
+      for (let pass = 0; pass < 3; pass++) {
+        assert.equal(await sweep(), 0);
+        assert.equal(leases, 0);
+        assert.equal(changes(), before);
+        assert.equal(assets.pendingDeletionOwners().length, 1);
+        assertSourceCapture(cut);
+      }
+      assert.deepEqual(checked, new Set([pending.id, orphan.id, staged.id]));
+      for (const asset of [pending, orphan, staged]) {
+        assert.deepEqual(await readFile(path.join(directory, asset.id + '.bin')), body);
+      }
+      commitSourceCapture(cut, () => {});
+    } finally { releaseSourceCapture(cut); }
+
+    const auditMethod = portableFiles ? 'recordSecureAudit' : 'recordAudit';
+    const recordAudit = assets.authority[auditMethod].bind(assets.authority);
+    const retrying = beginSourceCapture(store.sqlite);
+    assets.authority[auditMethod] = (...args) => {
+      assert.equal(leases, 1);
+      assert.throws(() => beginSourceCapture(store.sqlite), SourceCaptureChangedError);
+      recordAudit(...args);
+      throw Error('synthetic interruption before deletion receipt completion');
+    };
+    try {
+      await assert.rejects(assets.reconcileDeletionReceipts(project.id, chat.id, () => false, guard),
+        /synthetic interruption/);
+      assert.equal(leases, 0);
+      assert.equal(assets.pendingDeletionOwners().length, 1);
+      assert.throws(() => commitSourceCapture(retrying, () => assert.fail('stale bytes certified')), SourceCaptureChangedError);
+    } finally {
+      assets.authority[auditMethod] = recordAudit;
+      releaseSourceCapture(retrying);
+    }
+
+    const deleting = beginSourceCapture(store.sqlite);
+    try {
+      assert.equal(await assets.reconcileDeletionReceipts(project.id, chat.id, () => false, guard), 1);
+      assert.equal(assets.pendingDeletionOwners().length, 0);
+      assert.throws(() => assertSourceCapture(deleting), SourceCaptureChangedError);
+    } finally { releaseSourceCapture(deleting); }
+    guard.protectedNow = () => false;
+    const beginDelete = assets.authority.beginDelete.bind(assets.authority);
+    assets.authority.beginDelete = (...args) => {
+      assert.equal(leases, 1);
+      assert.throws(() => beginSourceCapture(store.sqlite), SourceCaptureChangedError);
+      return beginDelete(...args);
+    };
+    const removing = beginSourceCapture(store.sqlite);
+    try {
+      assert.equal(await sweep(), 2);
+      for (const asset of [pending, orphan, staged]) {
+        await assert.rejects(readFile(path.join(directory, asset.id + '.bin')), { code: 'ENOENT' });
+      }
+      assert.throws(() => assertSourceCapture(removing), SourceCaptureChangedError);
+    } finally { releaseSourceCapture(removing); }
+  });
+}

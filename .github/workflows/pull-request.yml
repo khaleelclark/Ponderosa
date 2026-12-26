@@ -2,14 +2,23 @@ name: Pull request checks
 
 on:
   pull_request:
+  workflow_dispatch:
+
+# A manual run owns the scale lane until all five shards settle.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'pr-qualification-scale' || format('pr-qualification-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  inventory:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      scale: ${{ steps.plan.outputs.scale }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -22,31 +31,282 @@ jobs:
         with:
           node-version: 24.16.0
           cache: pnpm
-      - run: node tests/shared/run-tests.mjs --list
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm -r typecheck
-      - name: Run prerequisite-free provider and memory checks
-        run: >-
-          node --import ./tests/shared/workspace-resolution.mjs --test
-          tests/providers/claude-model-fidelity.test.mjs
-          tests/providers/terminal-tool-result.test.mjs
-          tests/memory/startup-config.test.mjs
-          tests/memory/explicit-reconciliation.test.mjs
-      - name: Verify provider exit and workspace compaction recovery
-        run: >-
-          node --import ./tests/shared/workspace-resolution.mjs --test
-          --test-name-pattern='two-phase root exit|workspace pulse compaction'
-          tests/providers/provider-access.test.mjs
-          tests/workspace-navigation/folder-directory.test.mjs
-      - name: Verify Chat archive and storage custody
+      - id: plan
         run: |
-          node --import ./tests/shared/workspace-resolution.mjs --test tests/chats/creation.test.mjs tests/providers/native-control-routes.test.mjs
-          node --import ./tests/shared/workspace-resolution.mjs --test \
-            --test-name-pattern='scopes Chat counts and user-published files' tests/branches/product-scope.test.mjs
+          set -euo pipefail
+          shards=$(node tests/shared/qualify-tests.mjs --matrix)
+          scale=$(node tests/shared/qualify-tests.mjs --matrix --scale)
+          node -e 'for (const raw of process.argv.slice(1)) { const matrix = JSON.parse(raw); if (!Array.isArray(matrix) || !matrix.length || !matrix.every(name => typeof name === "string" && /^[a-z]+(-[0-9]+)?$/.test(name)) || new Set(matrix).size !== matrix.length) throw new Error("Invalid qualification matrix"); }' "$shards" "$scale"
+          printf 'shards=%s\nscale=%s\n' "$shards" "$scale" >> "$GITHUB_OUTPUT"
 
-      - name: Verify Branch waits, recovery, and manual runs
+  functional:
+    if: github.event_name == 'pull_request'
+    needs: inventory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: ${{ fromJSON(needs.inventory.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.10.0
+          run_install: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+      - name: Record exact checkout
         run: |
-          node --import ./tests/shared/workspace-resolution.mjs --test \
-            --test-name-pattern='held overdue retry|held report can record|unacknowledged provider send|Codex proactive refresh|Branch provider admission rechecks|schedule/once|new repeating schedules|Run input stays raw' \
-            tests/branches/operations.test.mjs tests/branches/api.test.mjs tests/branches/ui-state.test.mjs tests/providers/provider-access.test.mjs
+          mkdir -p "$RUNNER_TEMP/qualification"
+          {
+            git rev-parse HEAD HEAD^{tree}
+            node --version
+            pnpm --version
+            uname -a
+            free -b
+            df -B1 "$RUNNER_TEMP"
+          } > "$RUNNER_TEMP/qualification/provenance.txt"
+      - name: Provision disposable Server prerequisites
+        if: startsWith(matrix.shard, 'server-')
+        env:
+          QUALIFICATION_SHARD: ${{ matrix.shard }}
+        run: |
+          packages=(acl attr)
+          case "$QUALIFICATION_SHARD" in
+            server-2) packages+=(xvfb x11vnc xdotool) ;;
+            server-7) packages+=(bubblewrap xvfb x11-xserver-utils xdotool python3 python3-tk) ;;
+          esac
+          sudo apt-get update
+          sudo apt-get install -y "${packages[@]}"
+          git lfs install --skip-repo
+          command -v google-chrome
+          echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Verify sandboxed Chrome for Server 3
+        if: matrix.shard == 'server-3'
+        run: |
+          set -o pipefail
+          chrome=$(command -v google-chrome)
+          profile=$(mktemp -d /tmp/ponderosa-chrome-ci.XXXXXX)
+          trap 'rm -r -- "$profile"' EXIT
+          {
+            id
+            readlink -f "$chrome"
+            "$chrome" --version
+            dpkg-query -W google-chrome-stable apparmor || true
+            stat -c '%U:%G %a %n' /opt/google/chrome/chrome-sandbox /etc/apparmor.d/chrome || true
+            cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true
+            findmnt -no OPTIONS -T "$chrome" || true
+            sudo -n aa-status || true
+            timeout --kill-after=5s 20s "$chrome" --headless --no-first-run \
+              --disable-background-networking --user-data-dir="$profile" --dump-dom \
+              'data:text/html,<title>ponderosa-sandbox-smoke</title>' | tee "$profile/smoke.html" || exit $?
+            grep -Fq '<title>ponderosa-sandbox-smoke</title>' "$profile/smoke.html"
+          } 2>&1 | tee "$RUNNER_TEMP/qualification/chrome-sandbox.log"
+          echo "PONDEROSA_BROWSER_EXECUTABLE=$chrome" >> "$GITHUB_ENV"
+      - name: Install and build
+        id: build
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/qualification/install.log"
+          pnpm build 2>&1 | tee "$RUNNER_TEMP/qualification/build.log"
+      - name: Verify native desktop startup
+        if: matrix.shard == 'server-2' || matrix.shard == 'server-7'
+        timeout-minutes: 2
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d /tmp/ponderosa-ci.XXXXXX)
+          log="$RUNNER_TEMP/qualification/desktop-preflight.log"
+          mkdir -m 700 "$work/home"
+          {
+            printf 'image=%s version=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            uname -srmo
+            id -u
+            dpkg-query -W -f='${Package} ${Version}\n' \
+              xvfb x11vnc xdotool x11-xserver-utils bubblewrap python3 python3-tk google-chrome-stable apparmor 2>/dev/null || true
+            awk '/^(NoNewPrivs|Seccomp):/' /proc/self/status
+            if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+              printf 'apparmor_restrict_unprivileged_userns=%s\n' "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+            fi
+          } > "$log"
+          cc -std=c11 -Wall -Wextra -Werror tests/shared/qualification-process.c -o "$work/supervisor"
+          status=0
+          env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work" LANG=C.UTF-8 \
+            PONDEROSA_TEST_DESKTOP_STARTUP_DIAGNOSTICS=1 \
+            timeout --kill-after=10s 40s bash -c '"$1" "$$" "${@:2}"; status=$?; exit "$status"' \
+              preflight "$work/supervisor" "$(command -v node)" tests/shared/qualify-desktop-startup.mjs "$SHARD" \
+              >> "$log" 2>&1 || status=$?
+          printf 'preflight_exit=%s\n' "$status" >> "$log"
+          case "$status" in
+            0|1)
+              printf 'owned_processes=verified\n' >> "$log"
+              rm -r -- "$work"
+              ;;
+            *) printf 'owned_processes=unverified\n' >> "$log" ;;
+          esac
+          cat "$log"
+          exit "$status"
+      - name: Provision disposable test memory
+        if: startsWith(matrix.shard, 'server-')
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          bash tests/shared/provision-qualification-memory.sh 2>&1 | tee "$RUNNER_TEMP/qualification/memory-prerequisites.log"
+      - name: Typecheck
+        if: matrix.shard == 'tooling'
+        run: |
+          set -o pipefail
+          pnpm -r typecheck 2>&1 | tee "$RUNNER_TEMP/qualification/typecheck.log"
+      - name: Run complete shard
+        if: success() || (failure() && matrix.shard == 'tooling' && steps.build.outcome == 'success')
+        timeout-minutes: 30
+        env:
+          PONDEROSA_QUALIFICATION_SHARD_MS: 1680000
+          PONDEROSA_QUALIFICATION_DESKTOP_DIAGNOSTICS: "1"
+          SHARD: ${{ matrix.shard }}
+        run: node tests/shared/qualify-tests.mjs "$SHARD" "$RUNNER_TEMP/qualification/tests"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: functional-${{ matrix.shard }}
+          path: ${{ runner.temp }}/qualification
+          if-no-files-found: error
+          retention-days: 14
+
+  mounted:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        browser: [chromium, webkit]
+        viewport: [desktop, phone]
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.10.0
+          run_install: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+      - name: Record exact checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/qualification"
+          {
+            git rev-parse HEAD HEAD^{tree}
+            node --version
+            pnpm --version
+            uname -a
+            free -b
+            df -B1 "$RUNNER_TEMP"
+          } > "$RUNNER_TEMP/qualification/provenance.txt"
+      - name: Install and build
+        id: build
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/qualification/install.log"
+          pnpm build 2>&1 | tee "$RUNNER_TEMP/qualification/build.log"
+      - name: Provision configured browsers
+        run: |
+          if [ "$BROWSER" = webkit ]; then
+            node apps/server/node_modules/playwright-core/cli.js install --with-deps webkit
+          else
+            echo "PONDEROSA_CHROME_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          fi
+        env:
+          BROWSER: ${{ matrix.browser }}
+      - name: Run complete mounted partition
+        timeout-minutes: 20
+        env:
+          PONDEROSA_MOUNTED_BROWSER: ${{ matrix.browser }}
+          PONDEROSA_MOUNTED_VIEWPORT: ${{ matrix.viewport }}
+          PONDEROSA_MOUNTED_SHARD: ${{ matrix.shard }}
+          PONDEROSA_MOUNTED_EVIDENCE: ${{ runner.temp }}/qualification/mounted
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/mounted-temp"
+          export TMPDIR="$RUNNER_TEMP/mounted-temp"
+          node tests/shared/run-mounted-regressions.mjs 2>&1 | tee "$RUNNER_TEMP/qualification/mounted.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: mounted-${{ matrix.browser }}-${{ matrix.viewport }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/qualification
+          if-no-files-found: error
+          retention-days: 14
+
+  scale:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ vars.PONDEROSA_SCALE_RUNNER || 'ubuntu-24.04' }}
+    needs: inventory
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        shard: ${{ fromJSON(needs.inventory.outputs.scale) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.10.0
+          run_install: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+      - name: Record exact checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/qualification"
+          {
+            git rev-parse HEAD HEAD^{tree}
+            node --version
+            pnpm --version
+            uname -a
+            free -b
+            df -B1 "$RUNNER_TEMP"
+          } > "$RUNNER_TEMP/qualification/provenance.txt"
+      - name: Install and build
+        id: build
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/qualification/install.log"
+          pnpm build 2>&1 | tee "$RUNNER_TEMP/qualification/build.log"
+      - name: Provision disposable test memory
+        if: matrix.shard == 'scale-2'
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          bash tests/shared/provision-qualification-memory.sh 2>&1 | tee "$RUNNER_TEMP/qualification/memory-prerequisites.log"
+      - name: Run resourced scale tests
+        timeout-minutes: 24
+        env:
+          PONDEROSA_TEST_AGENT_PACKAGE_SCALE: '1'
+          SHARD: ${{ matrix.shard }}
+        run: node tests/shared/qualify-tests.mjs "$SHARD" "$RUNNER_TEMP/qualification/tests"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ${{ matrix.shard }}
+          path: ${{ runner.temp }}/qualification
+          if-no-files-found: error
+          retention-days: 14

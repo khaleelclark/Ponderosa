@@ -48,7 +48,7 @@ import { CoordinationV3RequestRecoveryAuthority } from "./coordination-v3-reques
 import { CoordinationV3QuestionAuthority } from "./coordination-v3-question-authority.js";
 import { CoordinationV3SteeringAuthority } from "./coordination-v3-steering-authority.js";
 import { ReviewedSteeringAuthority } from "./coordination-v3-reviewed-steering.js";
-import { CoordinationV3SchedulerLeaseAuthority } from "./coordination-v3-scheduler-lease-authority.js";
+import { CoordinationV3SchedulerLeaseAuthority, readSchedulerDeliveryEligibility, type AssistantForegroundPreference, type AssistantForegroundCapacity } from "./coordination-v3-scheduler-lease-authority.js";
 import { CoordinationV3RequestAuthority } from "./coordination-v3-request-authority.js";
 import { CoordinationV3RunLifecycleAuthority } from "./coordination-v3-run-lifecycle-authority.js";
 import {
@@ -88,6 +88,7 @@ import type {
   SettleUnavailableActivationResult,
   CoordinationWaitCycleV3,
   SteeringLease,
+  SteeringOpening,
   CancellationResult,
   SteeringRecoveryDecisionResult,
   ProviderOperation,
@@ -135,6 +136,7 @@ export type {
   SettleUnavailableActivationResult,
   CoordinationWaitCycleV3,
   SteeringLease,
+  SteeringOpening,
   CancellationResult,
   SteeringRecoveryDecisionResult,
   ProviderOperation,
@@ -817,6 +819,30 @@ export class CoordinationV3Store {
     return this.coordinateAuthority.protectMessageAttachments(input);
   }
 
+  settleVerifiedAssistantReply(input: {
+    runAuthorization: RunAuthorizationV3; steeringInjectionId: string | null;
+    projectId: string; conversationId: string; sourceEventId: string; communicationId: string; currentRunOnly?: boolean;
+  }, now = new Date().toISOString()): boolean {
+    if (!this.sqlite.inTransaction) throw Error("Verified reply settlement requires the publication transaction");
+    const scopeKey = `conversation:${input.conversationId}`;
+    this.support.requireAuthorizedRun(input.runAuthorization, scopeKey);
+    this.requireCurrentPromptInjection(input.runAuthorization, input.steeringInjectionId);
+    const saved = this.runtimeCommunication(input.communicationId);
+    const communication = (saved?.payload as {communication?: CommunicationEvent} | undefined)?.communication;
+    const {agentId,runId} = input.runAuthorization;
+    if (saved?.projectId !== input.projectId || communication?.conversationId !== input.conversationId ||
+        communication.eventId !== input.communicationId || communication.projectId !== input.projectId ||
+        communication.sender.kind !== 'agent' || communication.sender.agentId !== agentId ||
+        communication.intent !== 'user_dm' || communication.audience.kind !== 'user_agent' ||
+        communication.audience.userId !== 'local-operator' || communication.audience.agentId !== agentId) {
+      throw Error("Verified reply publication has different communication authority");
+    }
+    return this.requiredReplyAuthority.settleVerifiedAssistantReply({
+      runId,agentId,scopeKey,projectId:input.projectId,sourceEventId:input.sourceEventId,
+      communicationId:input.communicationId,now,currentRunOnly:input.currentRunOnly,
+    });
+  }
+
   waitForTaskDecision(input: { runAuthorization: RunAuthorizationV3; decisionId: string; scopeKey: string }, now = new Date().toISOString()): void {
     this.sqlite.transaction(() => {
       this.support.requireAuthorizedRun(input.runAuthorization, input.scopeKey);
@@ -855,8 +881,12 @@ export class CoordinationV3Store {
     return this.schedulerStatusReadModel.isSchedulerRunCancelled(runId);
   }
 
-  getAgentAvailability(agentId: string): DerivedAgentAvailability {
-    return this.schedulerStatusReadModel.getAgentAvailability(agentId);
+  getAgentAvailability(agentId: string, hasReadyActivation?: boolean): DerivedAgentAvailability {
+    return this.schedulerStatusReadModel.getAgentAvailability(agentId, hasReadyActivation);
+  }
+
+  activationDeliveryEligibility(input: Parameters<typeof readSchedulerDeliveryEligibility>[1]) {
+    return readSchedulerDeliveryEligibility(this.sqlite, input);
   }
 
   /** Exact paired server clocks for voice latency; this read grants no authority. */
@@ -1225,7 +1255,19 @@ export class CoordinationV3Store {
     this.deletionAuthority.purgeCommunicationV4Conversation(conversationId);
   }
 
-  peekNextRunnable(input: { now?:string; excludedAgentIds?:readonly string[] } = {}) {
+  setAssistantForegroundPreference(preference: AssistantForegroundPreference): void {
+    this.schedulerLeaseAuthority.preferAssistantQuestion = preference;
+  }
+
+  setAssistantForegroundCapacity(capacity: AssistantForegroundCapacity): void {
+    this.schedulerLeaseAuthority.assistantForegroundCapacity = capacity;
+  }
+
+  assistantForegroundReservationOwner(): string | undefined {
+    return this.schedulerLeaseAuthority.foregroundCapacity().reservedFor?.agentId;
+  }
+
+  peekNextRunnable(input: Parameters<CoordinationV3SchedulerLeaseAuthority["peekNextRunnable"]>[0] = {}) {
     return this.schedulerLeaseAuthority.peekNextRunnable(input);
   }
 
@@ -1275,8 +1317,30 @@ export class CoordinationV3Store {
   branchScheduleUpdateStatus(occurrenceId:string,now?:string) { return this.steeringAuthority.branchScheduleUpdateStatus(occurrenceId,now); }
   cancelUndeliveredBranchScheduleUpdate(occurrenceId:string,now?:string):boolean { return this.steeringAuthority.cancelUndeliveredBranchScheduleUpdate(occurrenceId,now); }
 
-  leaseNextSteering(input: { workerId: string; now?: string; coalesceLimit?: number }): SteeringLease | undefined {
+  leaseNextSteering(input: { workerId: string; now?: string; coalesceLimit?: number; openings?: readonly SteeringOpening[] }): SteeringLease | undefined {
     return this.steeringAuthority.leaseNextSteering(input);
+  }
+
+  ownsSteeringOpening(lease: SteeringLease, workerId: string, now = new Date().toISOString()): boolean {
+    return this.steeringAuthority.ownsSteeringOpening(lease, workerId, now);
+  }
+
+  markSteeringSubmitted(lease: SteeringLease, workerId: string, now = new Date().toISOString()): void {
+    this.sqlite.transaction(() => {
+      if (!this.ownsSteeringOpening(lease, workerId, now)) throw new Error("Steering lost the exact opening");
+      this.markPromptSubmitted({ ...lease, now });
+    }).immediate();
+  }
+
+  acknowledgeSteering(lease: SteeringLease, workerId: string, receipt: {
+    turnId: string; kind: "opening_turn" | "stream_input";
+  }, now = new Date().toISOString()): void {
+    this.sqlite.transaction(() => {
+      const expected = receipt.kind === "stream_input" ? lease.injectionId : lease.openingTurnId;
+      if (!expected || receipt.turnId !== expected) throw new Error("Steering receipt does not match its claimed turn");
+      if (!this.ownsSteeringOpening(lease, workerId, now)) throw new Error("Steering receipt lost the exact opening");
+      this.acknowledgePromptInjection({ ...lease, providerTurnId: receipt.turnId, now });
+    }).immediate();
   }
 
   deferSteering(input: {
@@ -1284,6 +1348,7 @@ export class CoordinationV3Store {
     preserveSteering?: boolean; now?: string;
     activeTurnRefusedSteering?: boolean;
     providerTurnEnded?: boolean;
+    deliveryEvidence?: "not_written" | "rejected";
     waitReason?: "provider_not_ready" | "provider_unsupported" | "preparation_retry";
   }): void {
     this.steeringAuthority.deferSteering(input);
@@ -1387,8 +1452,20 @@ export class CoordinationV3Store {
     this.runLifecycleAuthority.deferUninjectedRun(runId, fence, now);
   }
 
+  deferAssetMaintenanceRun(input: Parameters<CoordinationV3RunLifecycleAuthority["deferAssetMaintenanceRun"]>[0]) {
+    return this.runLifecycleAuthority.deferAssetMaintenanceRun(input);
+  }
+
+  releaseAssetMaintenanceWaits(projectId: string, agentId: string, activationIds: ReadonlySet<string>): void {
+    this.runLifecycleAuthority.releaseAssetMaintenanceWaits(projectId, agentId, activationIds);
+  }
+
   deferUnsubmittedContinuation(runId: string, fence: number, workerId: string): void {
     this.runLifecycleAuthority.deferUninjectedRun(runId, fence, new Date().toISOString(), workerId);
+  }
+
+  deferUnsubmittedModeratorRun(runId: string, fence: number, workerId: string): void {
+    this.runLifecycleAuthority.deferUninjectedRun(runId, fence, new Date().toISOString(), workerId, true);
   }
 
   setRunContextDisposition(
@@ -1534,7 +1611,11 @@ export class CoordinationV3Store {
   }
 
   completeRun(runId: string, fence: number, now = new Date().toISOString()): void {
-    this.runLifecycleAuthority.completeRun(runId, fence, now);
+    this.sqlite.transaction(() => {
+      this.support.getFencedRun(runId, fence);
+      this.steeringAuthority.settleAtRunCompletion(runId, fence, now);
+      this.runLifecycleAuthority.completeRun(runId, fence, now);
+    }).immediate();
     this.notifyRunSettlement(runId);
   }
 

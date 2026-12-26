@@ -1,9 +1,9 @@
 import { AssistantIntakeCheck } from "../MessageDeliveryStatus";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
+import { useOptionalMutationNotification } from "../MutationNotifications";
 import {CopyMessageButton} from "../CopyMessageButton";
-import {reconcileAcceptedCapture} from "./capturedDraftSubmissions";
 import {ChatAttachments} from "./ChatAttachments";
-import {useQuery,useQueryClient} from "@tanstack/react-query";
+import {useQuery} from "@tanstack/react-query";
 import {api} from "../../api";
 import {queryKeys} from "../../queryKeys";
 import { ConversationChromeContext } from "../ConversationChromeContext";
@@ -14,7 +14,7 @@ import { createClientId } from "../../clientId";
 import { sha256Bytes } from "../idempotentAttempt";
 import { ChatMessageFrame } from "./ChatMessageFrame";
 import { ChatMessageBody } from "./ChatMessages";
-import { capturedSubmissionActivity, earlierCapturedSubmission, readCapturedSubmissions, saveCapturedSubmission, submissionOutboxEvent, type CapturedSubmission } from "./submissionOutbox";
+import { capturedSubmissionActivity, capturedSubmissionFeedbackKey, earlierCapturedSubmission, readCapturedSubmissions, saveCapturedSubmission, submissionOutboxEvent, type CapturedSubmission } from "./submissionOutbox";
 
 type OutgoingMessage = { id:string; scope:string; text:string; fileNames:string[]; createdAt:string; createdAgent?:AgentDto; communicationId?:string; accepted?:boolean; reconciled?:boolean; captured?:CapturedSubmission; files?:File[] };
 export interface OutgoingCanonicalRow {
@@ -61,20 +61,13 @@ function adoptionRow(message:OutgoingMessage,rows:readonly Pick<OutgoingCanonica
  * canonical query data or Agent context. Accepted anchors last only while their
  * exact canonical row is in this view; they contain no second message history. */
 export function OutgoingMessageProvider({children,profile,scope="new-chat",draftScope=scope,onOpenAgent}:{children:ReactNode;profile?:OperatorProfileDto;scope?:string;draftScope?:string;onOpenAgent?(agentId:string,projectId:string):void}) {
-  const queryClient=useQueryClient();
+  const notify = useOptionalMutationNotification();
   const [messages,setMessages]=useState<OutgoingMessage[]>([]),[outboxRevision,refresh]=useState(0);
   useEffect(()=>{
     const changed=()=>refresh(value=>value+1);
-    const resume=()=>{
-      const confirmed=new Map(readCapturedSubmissions(draftScope).filter(item=>item.status==="accepted").map(item=>[item.pending.idempotencyKey,item]));
-      for(const message of messages)if(message.captured?.status==="accepted")confirmed.set(message.id,message.captured);
-      for(const item of confirmed.values())void reconcileAcceptedCapture(queryClient,item,true).catch(()=>undefined);
-      changed();
-    };
-    window.addEventListener(submissionOutboxEvent,changed);window.addEventListener("storage",changed);window.addEventListener("online",resume);window.addEventListener("focus",resume);
-    return()=>{window.removeEventListener(submissionOutboxEvent,changed);window.removeEventListener("storage",changed);window.removeEventListener("online",resume);window.removeEventListener("focus",resume);};
-  },[draftScope,messages,queryClient]);
-  useEffect(()=>{for(const item of readCapturedSubmissions(draftScope))if(item.status==="accepted")void reconcileAcceptedCapture(queryClient,item).catch(()=>undefined);},[queryClient,draftScope,outboxRevision]);
+    window.addEventListener(submissionOutboxEvent,changed);window.addEventListener("storage",changed);
+    return()=>{window.removeEventListener(submissionOutboxEvent,changed);window.removeEventListener("storage",changed);};
+  },[]);
   const begin=useCallback((text:string,fileNames:string[],captured?:CapturedSubmission,files?:File[])=>{
     const id=captured?.pending.idempotencyKey??createClientId("sending-");
     setMessages(current=>current.some(message=>message.id===id)?current:[...current,captured?{...projection(captured,scope),files}: {id,scope,text,fileNames:[...fileNames],createdAt:new Date().toISOString()}]);return id;
@@ -90,10 +83,13 @@ export function OutgoingMessageProvider({children,profile,scope="new-chat",draft
       // A compound creation plus other recipients still needs its exact-key
       // reconciliation; an opening alone cannot settle the remaining work.
       const compound=item.newAgentRequested&&Boolean(item.pending.request?.recipientAgentIds.length);
-      if(item.status!=="accepted"&&!compound){
+      if (compound) continue;
+      notify?.({key:capturedSubmissionFeedbackKey(item),message:"",dismiss:true});
+      if(item.status!=="accepted"){
         const confirmed={...item,status:"accepted" as const,communicationId:row.communicationEventId};
         try{saveCapturedSubmission(confirmed);}catch{/* Exact canonical acceptance still owns this presentation. */}
-        void reconcileAcceptedCapture(queryClient,confirmed).catch(()=>undefined);
+        // Passive receipt observation leaves server journal retirement to
+        // an explicit action so reconnect cannot write a draft.
       }
     }
     setMessages(current=>{
@@ -106,7 +102,7 @@ export function OutgoingMessageProvider({children,profile,scope="new-chat",draft
       for(const {item,row} of observed)if(!next.some(message=>message.id===item.pending.idempotencyKey)){changed=true;next.push({...projection(item.newAgentRequested&&item.pending.request?.recipientAgentIds.length?item:{...item,status:"accepted"},scope),reconciled:true,accepted:true,communicationId:row.communicationEventId,text:"",fileNames:[]});}
       return changed?next:current;
     });
-  },[draftScope,scope,queryClient]);
+  },[draftScope,scope,notify]);
   const visibleMessages=useMemo(()=>{
     const captures=readCapturedSubmissions(draftScope).filter(isTimelineCapture),ids=new Set(captures.map(item=>item.pending.idempotencyKey));
     const byId=new Map(messages.filter(message=>message.scope===scope&&(!message.captured||ids.has(message.id)||message.accepted||message.reconciled)).map(message=>[message.id,message.captured&&!ids.has(message.id)?{...message,captured:undefined}:message]));

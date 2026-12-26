@@ -404,6 +404,13 @@ export interface CoordinationWaitCycleV3 {
   oldestRequestAt: string;
 }
 
+export interface SteeringOpening {
+  runId: string;
+  fencingToken: number;
+  providerSessionId: string;
+  providerTurnId: string;
+}
+
 export interface SteeringLease {
   runId: string;
   projectId: string;
@@ -412,6 +419,7 @@ export interface SteeringLease {
   fencingToken: number;
   injectionId: string;
   providerSessionId?: string;
+  openingTurnId?: string;
   activationIds: string[];
   activations: SchedulerLease["activations"];
 }

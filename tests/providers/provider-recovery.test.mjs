@@ -11,7 +11,8 @@ import { openCurrentMemoryDatabase } from '../../packages/agents/dist/state-admi
 import { CoordinationV3Store } from '../../packages/agents/dist/coordination-v3-store.js';
 import { CoordinationV3ActivationFactory } from '../../packages/agents/dist/coordination-v3-activation-factory.js';
 import { providerRecoveryAttempts } from '../../packages/agents/dist/coordination-v3-provider-recovery.js';
-import { runtimeSelectionError, chatCreationRuntimeSelection } from '../../apps/server/dist/runtime-selection.js';
+import { createServer } from '../../apps/server/dist/app.js';
+import { runtimeSelectionError, chatCreationRuntimeSelection, runtimeToolsRequireManagedBrowser } from '../../apps/server/dist/runtime-selection.js';
 
 const upgrade = JSON.stringify({ type: 'error', status: 400, error: { type: 'invalid_request_error',
   message: "The 'gpt-5.6-sol' model requires a newer version of Codex. Please upgrade to the latest app or CLI and try again." } });
@@ -620,8 +621,11 @@ test('explicit unsupported recovery holds exact unknown context durably without 
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true});
 });
 
-for (const reused of [false,true]) test(`completed Run with unknown steer automatically recovers the same session for independent input (reused=${reused})`,{timeout:30000},async t=>{
- let store,release;const resultGate=new Promise(resolve=>release=resolve);
+for (const {reused, oldSource} of [
+ {reused:false}, {reused:true},
+ ...['missing-payload','missing-link','mismatched-payload','mismatched-link','missing-opening'].map(oldSource=>({reused:false,oldSource})),
+]) test(`completed Run with unknown steer admits independent input in a fresh session (reused=${reused}${oldSource ? `, old source: ${oldSource}` : ''})`,{timeout:30000},async t=>{
+ let store, browserMode='on';
  await withFixture(t,async f=>{
   const chat=await f.createChat('Completed uncertain interruption');
   const agent=reused?await f.createAgent(chat,'Existing session'):await f.createIdleAgent(chat,'First session');
@@ -632,55 +636,146 @@ for (const reused of [false,true]) test(`completed Run with unknown steer automa
   const run=store.sqlite.prepare("SELECT * FROM scheduler_runs WHERE agent_id=? AND status='running' ORDER BY fencing_token DESC LIMIT 1").get(agent.id);
   const sessionState=store.resumeSessionState(agent.id);
   await f.send(agent.id,'Unconfirmed memory update',{activeRunDelivery:'steer'});
-  const injection=await until(()=>store.sqlite.prepare("SELECT * FROM scheduler_prompt_injections WHERE run_id=? AND kind='steer' AND state='outcome_unknown'").get(run.id),'uncertain steer');
+  const readSteers=()=>store.sqlite.prepare("SELECT * FROM scheduler_prompt_injections WHERE run_id=? AND kind='steer' AND state='outcome_unknown' ORDER BY sequence").all(run.id);
+  const injection=await until(()=>readSteers()[0],'uncertain steer');
+  await f.send(agent.id,'A second unconfirmed correction',{activeRunDelivery:'steer'});
+  const steers=await until(()=>{const rows=readSteers();return rows.length===2&&rows;},'second uncertain steer');
   session.finish();
-  const completed=await until(()=>store.sqlite.prepare("SELECT * FROM scheduler_runs WHERE id=? AND status='completed' AND prompt_injection_state='injecting'").get(run.id),'completed Run with uncertain steer');
-  const turnCount=f.turns.length, commandCount=f.commands.length;
+  const completed=await until(()=>store.sqlite.prepare("SELECT * FROM scheduler_runs WHERE id=? AND status='completed'").get(run.id),'completed Run with uncertain steer');
+  assert.equal(completed.prompt_injection_state,'injected','the aggregate preserves the acknowledged opening');
+  const agentTurns=()=>f.turns.filter(turn=>turn.agentId===agent.id);
+  const turnCount=agentTurns().length, commandCount=f.commands.length;
   const obligations=store.sqlite.prepare('SELECT * FROM required_reply_obligations WHERE run_id=? ORDER BY source_activation_id').all(run.id);
-  const originalInputs=store.sqlite.prepare('SELECT a.id,a.payload_json FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id WHERE attached.run_id=? ORDER BY a.id').all(run.id);
+  const readOriginalInputs=()=>store.sqlite.prepare('SELECT a.id,a.payload_json FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id WHERE attached.run_id=? ORDER BY a.id').all(run.id);
+  let originalInputs=readOriginalInputs();
   assert.ok(JSON.stringify(originalInputs).includes('Original objective must be preserved'));
   assert.ok(JSON.stringify(originalInputs).includes('Unconfirmed memory update'));
-  await f.send(agent.id,'Later independent request');
-  const queued=await until(()=>store.sqlite.prepare(`SELECT a.id,a.payload_json FROM agent_activations a
-   WHERE a.agent_id=? AND a.state IN ('pending','retry_pending')`).get(agent.id),'later independent input held before submission');
-  assert(JSON.stringify(queued.payload_json).includes('Later independent request'));
-  assert.equal(store.sqlite.prepare("SELECT count(*) n FROM scheduler_runs WHERE agent_id=? AND fencing_token>? AND prompt_injection_state<>'not_injected'").get(agent.id,run.fencing_token).n,0);
-  assert.equal(f.turns.length,turnCount,'Unmeasurable session receives no new provider input');
   const boundary=store.uncertainProviderContextRecoveryBoundary(agent.id);
   assert.ok(boundary,'The exact completed Run and unknown steer must expose explicit recovery');
   assert.equal(boundary.sourceRunId,run.id);assert.equal(boundary.providerSessionId,sessionState.sessionId);
   assert.equal(store.acceptedProviderSessionContextUsage(agent.id),undefined);
+  assert.equal(store.providerCommandContextBoundary(agent.id),undefined);
+  const oldPacket=store.getProviderInput(run.id,true);
+  assert.ok(runtimeToolsRequireManagedBrowser(oldPacket.sourceManifest.normalRuntimeContract.dynamicTools));
   for(const mutate of [
-   () => store.sqlite.prepare("UPDATE scheduler_prompt_injections SET state='submitted' WHERE id=?").run(injection.id),
+   () => store.sqlite.prepare("UPDATE scheduler_prompt_injections SET state='submitted' WHERE run_id=? AND kind='steer'").run(run.id),
+   () => store.sqlite.prepare("UPDATE scheduler_runs SET provider_session_id='foreign-session' WHERE id=?").run(run.id),
    () => store.sqlite.prepare("UPDATE scheduler_prompt_injections SET state='submitted' WHERE run_id=? AND kind='turn'").run(run.id),
   ]) assert.throws(()=>store.sqlite.transaction(()=>{
    mutate();assert.equal(store.uncertainProviderContextRecoveryBoundary(agent.id),undefined,'Recovery requires both exact unknown steer and acknowledged turn');
    throw Error('restore held evidence');
   })(),/restore held evidence/);
-  const maintenance=await until(()=>{const r=new CoordinationV3Store(store.sqlite).contextRecovery.active(agent.id);return r?.progress?.phase==='native_started'&&r},'automatic maintenance in flight');
-  const body={idempotencyKey:store.sqlite.prepare('SELECT idempotency_key FROM provider_context_recovery_requests WHERE id=?').get(maintenance.id).idempotency_key,expectedSessionId:boundary.providerSessionId,expectedSourceRunId:run.id,
-   expectedToolContractHash:boundary.toolContractHash,acknowledgeUnknownEffects:true};
-  release();
-  await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_run_activations a JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=? AND r.status='completed'").get(queued.id),'automatic maintenance admits the same saved input');
-  assert.equal(f.commands.length,commandCount+1);assert.equal(f.commands.at(-1).sessionId,sessionState.sessionId);
+  store.sqlite.transaction(()=>{
+    store.sqlite.prepare("UPDATE scheduler_runs SET prompt_injection_state='injecting' WHERE id=?").run(run.id);
+    assert.equal(store.uncertainProviderContextRecoveryBoundary(agent.id)?.sourceRunId,run.id,'legacy aggregate retains the same boundary');
+    store.sqlite.prepare("UPDATE scheduler_runs SET prompt_injection_state='injected' WHERE id=?").run(run.id);
+  })();
+  browserMode='off';
+  await f.reopen();
+  assert.deepEqual(store.uncertainProviderContextRecoveryBoundary(agent.id),boundary);
+  if (!oldSource) assert.throws(()=>store.sqlite.transaction(()=>{
+   store.sqlite.prepare("UPDATE scheduler_prompt_injections SET provider_turn_id=NULL WHERE run_id=? AND kind='turn'").run(run.id);
+   assert.equal(store.uncertainProviderContextRecoveryBoundary(agent.id),undefined);
+   assert.equal(store.providerCommandContextBoundary(agent.id),undefined,'Missing opening proof does not clear the native-command hold');
+   throw Error('restore opening evidence');
+  })(),/restore opening evidence/);
+  const [oldMember]=JSON.parse(injection.activation_ids_json);
+  if (oldSource==='missing-payload') store.sqlite.prepare("UPDATE agent_activations SET payload_json=json_remove(payload_json,'$.communication.eventId') WHERE id=?").run(oldMember);
+  if (oldSource==='missing-link') store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='communication'").run(oldMember);
+  if (oldSource==='mismatched-link') {
+   const [sibling]=JSON.parse(steers[1].activation_ids_json);
+   const siblingSource=store.sqlite.prepare("SELECT source_id FROM activation_sources WHERE activation_id=? AND source_kind='communication'").get(sibling);
+   store.sqlite.prepare("UPDATE activation_sources SET source_id=? WHERE activation_id=? AND source_kind='communication'").run(siblingSource.source_id,oldMember);
+   store.sqlite.prepare("UPDATE agent_activations SET payload_json=json_remove(payload_json,'$.communication.eventId') WHERE id=?").run(oldMember);
+  }
+  if (oldSource==='missing-opening') {
+   store.sqlite.prepare("UPDATE scheduler_prompt_injections SET provider_turn_id=NULL WHERE run_id=? AND kind='turn'").run(run.id);
+   assert.equal(store.uncertainProviderContextRecoveryBoundary(agent.id),undefined);
+   assert.equal(store.providerCommandContextBoundary(agent.id),undefined);
+  }
+  if (oldSource==='mismatched-payload') store.sqlite.prepare("UPDATE agent_activations SET payload_json=json_set(payload_json,'$.communication.eventId','wrong-event') WHERE id=?").run(oldMember);
+  originalInputs=readOriginalInputs();
+  const other=await f.createIdleAgent(reused?chat:await f.createChat('Independent Chat'),'Second Agent');
+  await f.send(other.id,'Independent other Agent task');
+  await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE agent_id=? AND status='completed'").get(other.id),'other Agent completes with source hold intact');
+  assert.equal(agentTurns().length,turnCount);
+  const sendOptions={idempotencyKey:randomUUID()};
+  const sent=await f.send(agent.id,'Later independent request',sendOptions);
+  const repeated=await f.send(agent.id,'Later independent request',sendOptions);
+  assert.equal(repeated.communicationEventId,sent.communicationEventId);
+  const queued=store.sqlite.prepare(`SELECT id,payload_json FROM agent_activations
+    WHERE agent_id=? AND json_extract(payload_json,'$.communication.eventId')=?`).get(agent.id,sent.communicationEventId);
+  assert.ok(queued);
+  if (oldSource && oldSource!=='missing-payload') {
+   const outcome=await until(()=>store.sqlite.prepare(`SELECT 'held' AS status FROM activation_sources
+     WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'
+     UNION ALL SELECT 'leased' FROM scheduler_run_activations WHERE activation_id=?`).get(queued.id,queued.id),
+     'unverifiable historical source stays on the review path');
+   assert.equal(outcome.status,'held');
+   assert.equal(agentTurns().length,turnCount);
+   assert.deepEqual(readSteers(),steers);
+   return;
+  }
+  const successor=await until(()=>store.sqlite.prepare(`SELECT r.id,r.provider_session_id
+    FROM scheduler_run_activations a JOIN scheduler_runs r ON r.id=a.run_id
+    WHERE a.activation_id=? AND r.status='completed' AND r.prompt_injection_state='injected'`).get(queued.id),'independent task completes in an accepted native generation');
+  assert.notEqual(successor.provider_session_id,sessionState.sessionId);
+  const packet=store.getProviderInput(successor.id,true);
+  assert.ok(packet.exactPrompt.includes('Later independent request'),'Fresh packet contains the independent instruction marker');
+  assert.ok(!packet.exactPrompt.includes('Unconfirmed memory update'),'Fresh provider packet excludes the unknown steer marker');
+  assert.ok(!packet.exactPrompt.includes('A second unconfirmed correction'),'No uncertain sibling becomes part of the independent input');
+  assert.equal(runtimeToolsRequireManagedBrowser(packet.sourceManifest.normalRuntimeContract.dynamicTools),false);
+  assert.ok(/Earlier work may have had uncertain effects and must not be resumed or replayed/.test(packet.exactPrompt), 'Fresh packet includes the independent-work guidance');
+  assert.equal(f.commands.length,commandCount,'The uncertain generation is not compacted automatically');
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(run.id),completed);
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_prompt_injections WHERE id=?').get(injection.id),injection);
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM required_reply_obligations WHERE run_id=? ORDER BY source_activation_id').all(run.id),obligations);
   assert.deepEqual(store.sqlite.prepare('SELECT a.id,a.payload_json FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id WHERE attached.run_id=? ORDER BY a.id').all(run.id),originalInputs);
-  const replay=await f.api('POST',`/api/agents/${agent.id}/context-recoveries`,body);
-  assert.equal(replay.body.replayed,true);assert.equal(f.commands.length,commandCount+1);
   await f.reopen();
   assert.equal(store.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(injection.id).state,'outcome_unknown');
-  const next=await until(()=>f.turns.find(turn=>turn.agentId===agent.id && /Later independent request/.test(turn.input.prompt)),'same queued task following explicit recovery');
+  const next=await until(()=>f.turns.find(turn=>turn.agentId===agent.id && /Later independent request/.test(turn.input.prompt)),'same independent task following fresh admission');
   await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_runs r JOIN scheduler_run_activations attached ON attached.run_id=r.id WHERE attached.activation_id=? AND r.status='completed'").get(queued.id),'queued task completed once after context repair');
   assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(queued.id).n,1);
-  assert.equal(next.sessionId,sessionState.sessionId,'The original provider context is retained');
-  assert.equal(f.turns.length,turnCount+1,'Only the explicit separate task may start');
-  assert.equal(store.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(injection.id).state,'outcome_unknown');
- },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
+  assert.equal(next.sessionId,successor.provider_session_id,'The exact fresh packet remains attributed after restart');
+  assert.equal((await f.send(agent.id,'Later independent request',sendOptions)).communicationEventId,sent.communicationEventId);
+  assert.equal(agentTurns().length,turnCount+1,'Only the explicit separate task may start');
+  assert.deepEqual(readSteers(),steers);
+  const v3=new CoordinationV3Store(store.sqlite);
+  const lateLease={runId:run.id,fencingToken:run.fencing_token,projectId:run.project_id,agentId:run.agent_id,
+    scopeKey:run.scope_key,providerSessionId:sessionState.sessionId,injectionId:injection.id,
+    openingTurnId:store.sqlite.prepare("SELECT provider_turn_id FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'").get(run.id).provider_turn_id,
+    activationIds:JSON.parse(injection.activation_ids_json)};
+  assert.throws(()=>v3.acknowledgeSteering(lateLease,run.lease_owner,{kind:'opening_turn',turnId:lateLease.openingTurnId}),/lost the exact opening/);
+  assert.deepEqual(readSteers(),steers);
+  if (oldSource==='missing-payload') {
+   assert.ok(store.clearResumeSession(agent.id,'tool_contract_changed'));
+   const freshSeed=await f.send(agent.id,'Later independently seeded task');
+   const seeded=await until(()=>store.sqlite.prepare(`SELECT r.id,r.provider_session_id FROM scheduler_runs r
+     JOIN scheduler_run_activations attached ON attached.run_id=r.id
+     JOIN agent_activations a ON a.id=attached.activation_id
+     WHERE r.status='completed' AND json_extract(a.payload_json,'$.communication.eventId')=?`).get(freshSeed.communicationEventId),
+     'later fresh seed completes');
+   assert.notEqual(seeded.provider_session_id,successor.provider_session_id);
+   const freshPacket=store.getProviderInput(seeded.id,true);
+   for(const marker of ['Unconfirmed memory update','A second unconfirmed correction']){
+    assert.ok(!freshPacket.exactPrompt.includes(marker),'Later fresh seed keeps unknown input separated');
+   }
+   assert.deepEqual(readSteers(),steers);
+   assert.ok(store.clearResumeSession(agent.id,'tool_contract_changed'));
+   store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='communication'").run(oldMember);
+   const blockedSeed=await f.send(agent.id,'Fresh seed with now incomplete source proof');
+   const held=await until(()=>store.sqlite.prepare(`SELECT s.source_kind FROM agent_activations a
+     JOIN activation_sources s ON s.activation_id=a.id
+     WHERE json_extract(a.payload_json,'$.communication.eventId')=? AND s.source_kind='settings_transition_reservation_wait'`)
+     .get(blockedSeed.communicationEventId),'later seed held when prior source proof is lost');
+   assert.ok(held);
+   assert.equal(agentTurns().length,turnCount+2);
+   assert.deepEqual(readSteers(),steers);
+  }
+ },{serverFactory:options=>createServer({...options,managedBrowserPolicy:{mode:browserMode,source:'environment'}}),
+  storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
   steeringResponse:async()=>{throw Error('Controlled unknown delivery');},
-  providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},
-  providerCommandResult:async({sessionId})=>{await resultGate;return {outcome:'completed',contextUsage:{usedTokens:1000,windowTokens:200000,providerSessionGeneration:sessionId}};}});
+  providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'}});
 });
 
 test('recovery refuses a completed or busy source rather than opening a proof turn',{timeout:30000},async t=>{
@@ -988,34 +1083,35 @@ test('Stop retains native context for one queued independent task without revivi
 });
 
 for(const engine of ['codex','claude'])test(`automatic recovery admits saved input once without repeating uncertain work (${engine})`,{timeout:45000},async t=>{
- let store,release;
- const resultGate=new Promise(resolve=>release=resolve);
+ let store;
  await withFixture(t,async f=>{
   const chat=await f.createChat('Automatic recovery'),agent=await f.createIdleAgent(chat,'Assistant recovery fixture');
   if(engine==='claude')f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{activeEngine:'claude'}));
+  await f.send(agent.id,'Authorized prior completed objective');
+  await f.settled(agent.id);
   f.plans.set(agent.id,[{output:false,run:session=>session.exitWithDetail({exitCode:9})},{}]);
   await f.send(agent.id,'Interrupted original work');
   const boundary=await until(()=>store.uncertainProviderContextRecoveryBoundary(agent.id),'interrupted exact session');
   const original=store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId);
   assert.equal(f.commands.length,0,'Uncertain work alone is not a recovery request');
-  await f.send(agent.id,'Saved later instruction');
-  const held=await until(()=>store.sqlite.prepare(`SELECT * FROM agent_activations WHERE agent_id=? AND state IN ('pending','retry_pending') AND kind='human_message'`).get(agent.id),'independent saved input');
-  const running=await until(()=>{const r=new CoordinationV3Store(store.sqlite).contextRecovery.active(agent.id);return r?.progress?.phase==='native_started'&&r},'server starts exact maintenance without browser recovery calls');
-  assert.equal(running.progress.automaticMaintenance,true);assert.equal(f.commands.length,1);
-  assert.equal(f.commands[0].sessionId,boundary.providerSessionId);
-  assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId),original);
-  const health=f.ok(await f.api('GET',`/api/projects/${agent.projectId}/agent-health`)).agents.find(row=>row.agentId===agent.id);
-  assert.equal(health.status,'preparing');assert.equal(health.reason,'context_recovery_running');
-  try { release();
-   await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_run_activations a JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=? AND r.status='completed'").get(held.id),'saved activation completes once after verified maintenance');
-  }finally{release();}
-  const result=store.sqlite.prepare('SELECT * FROM provider_context_recovery_requests WHERE id=?').get(running.id);
-  assert.equal(result.state,'dismissed');
-  const body={idempotencyKey:store.sqlite.prepare('SELECT idempotency_key FROM provider_context_recovery_requests WHERE id=?').get(running.id).idempotency_key,expectedSessionId:boundary.providerSessionId,expectedSourceRunId:boundary.sourceRunId,expectedToolContractHash:boundary.toolContractHash,expectedSourceFence:boundary.sourceFence,acknowledgeUnknownEffects:true,settleRecoveredContext:true};
+  const sent=await f.send(agent.id,'Saved later instruction');
+  const held=store.sqlite.prepare(`SELECT * FROM agent_activations WHERE agent_id=?
+    AND json_extract(payload_json,'$.communication.eventId')=?`).get(agent.id,sent.communicationEventId);
+  assert.ok(held);
+  const successor=await until(()=>store.sqlite.prepare(`SELECT r.* FROM scheduler_run_activations a
+    JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=? AND r.status='completed'`).get(held.id),'new input completes once');
+  assert.equal(successor.prompt_injection_state,'injected');
+  assert.notEqual(successor.provider_session_id,boundary.providerSessionId);
+  assert.ok(/Saved later instruction/.test(store.getProviderInput(successor.id,true).exactPrompt), 'Provider context contains the expected marker /Saved later instruction/');
+  assert.ok(/Authorized prior completed objective/.test(JSON.stringify(f.turns.at(-1).history)), 'Provider context contains the expected marker /Authorized prior completed objective/');
+  assert.equal(f.commands.length,0);
   assert.equal(store.sqlite.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(held.id).payload_json,held.payload_json);
   assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(held.id).n,1);
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId),original);
-  assert.equal(f.turns.length,2,'No replay of the original work');
+  assert.equal(f.turns.length,3,'The two completed inputs do not replay the original uncertain work');
+  const obligations=()=>store.sqlite.prepare('SELECT run_id,state FROM required_reply_obligations WHERE run_id IN (?,?) ORDER BY run_id').all(original.id,successor.id);
+  assert.deepEqual(Object.fromEntries(obligations().map(row=>[row.run_id,row.state])),{[original.id]:'recovery_pending',[successor.id]:'satisfied'});
+  const terminalObligations=obligations();
   const {settingsTransitionActivationHoldSql}=await import('../../packages/agents/dist/coordination-v3-settings-transition-hold.js');
   store.sqlite.exec('SAVEPOINT legacy_recovery_steering');
   try{
@@ -1027,13 +1123,11 @@ for(const engine of ['codex','claude'])test(`automatic recovery admits saved inp
   assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM agent_activations recovery JOIN scheduler_run_activations attached ON attached.activation_id=recovery.id
    WHERE recovery.kind='required_reply_recovery' AND json_extract(recovery.payload_json,'$.requiredReplyRecovery.sourceRunId')=?`).get(boundary.sourceRunId).n,0,'Original reply recovery is retained without leasing or coalescing into the independent Run');
   await f.reopen();
-  const restored=f.ok(await f.api('GET',`/api/agents/${agent.id}/context-recoveries?idempotencyKey=${body.idempotencyKey}`));
-  assert.equal(restored.request.id,running.id);assert.equal(restored.request.state,'dismissed');
-  assert.equal((await f.api('POST',`/api/agents/${agent.id}/context-recoveries`,body)).body.replayed,true);
-  assert.equal(f.commands.length,1);
+  assert.deepEqual(obligations(),terminalObligations);
+  assert.equal(f.turns.length,3);
+  assert.equal(f.commands.length,0);
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,diagnosticProvider:true,
-   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},
-   providerCommandResult:async({sessionId})=>{await resultGate;return {outcome:'completed',contextUsage:{usedTokens:1000,windowTokens:200000,providerSessionGeneration:sessionId}};}});
+   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'}});
 });
 
 import {restrictedInternalExceptionDiagnostic} from '../../apps/server/dist/provider-exception-properties.js';
@@ -1096,7 +1190,14 @@ for(const change of ['authentication','access'])test(`guided settlement refuses 
   providerCommandResult:({sessionId})=>({outcome:'completed',contextUsage:{usedTokens:1000,windowTokens:200000,providerSessionGeneration:sessionId}})});
 });
 
-for(const engine of ['codex','claude'])test(`completed automatic compaction without fresh usage reconstructs once (${engine})`,{timeout:30000},async t=>{
+function requestUncertainRecovery(f, agentId, boundary, idempotencyKey) {
+ return f.api('POST',`/api/agents/${agentId}/context-recoveries`,{
+  idempotencyKey,expectedSessionId:boundary.providerSessionId,expectedSourceRunId:boundary.sourceRunId,
+  expectedToolContractHash:boundary.toolContractHash,expectedSourceFence:boundary.sourceFence,acknowledgeUnknownEffects:true,
+ });
+}
+
+for(const engine of ['codex','claude'])test(`explicit native compaction without fresh usage reconstructs once (${engine})`,{timeout:30000},async t=>{
  let store;
  await withFixture(t,async f=>{
   const chat=await f.createChat('Missing occupancy'),agent=await f.createIdleAgent(chat,'Retained session');
@@ -1105,6 +1206,9 @@ for(const engine of ['codex','claude'])test(`completed automatic compaction with
   await f.send(agent.id,'Original uncertain work');
   const boundary=await until(()=>store.uncertainProviderContextRecoveryBoundary(agent.id),'uncertain retained source');
   const original=store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId);
+  const requested = await requestUncertainRecovery(f,agent.id,boundary,'unmeasured-authorized-recovery');
+  assert.equal(requested.status,409,'Missing measurement leaves the invoked operation held');
+  assert.equal(requested.body.request.progress.nativeInvoked,true);
   await f.send(agent.id,'Retained independent input');
   const recovery=await until(()=>store.sqlite.prepare("SELECT * FROM provider_context_recovery_requests WHERE agent_id=? AND state='dismissed'").get(agent.id),'automatic canonical reconstruction');
   const progress=JSON.parse(recovery.progress_json);
@@ -1132,21 +1236,32 @@ for(const persisted of [false,true])test(`maintenance waiting stays quiet and fa
  const gate=new Promise(resolve=>release=resolve);
  await withFixture(t,async f=>{
   const chat=await f.createChat('Maintenance contention'),agents=[];
-  for(const title of ['First','Unavailable read','Following']){
+  for(const title of ['First','Unavailable read']){
    const agent=await f.createIdleAgent(chat,title);agents.push(agent);
-   f.plans.set(agent.id,[{output:false,run:session=>session.exitWithDetail({exitCode:9})},{}]);
-   await f.send(agent.id,'Uncertain '+title);await until(()=>store.uncertainProviderContextRecoveryBoundary(agent.id),'retained source '+title);
+   f.plans.set(agent.id,[{hold:true}]);
+   await f.send(agent.id,'Task to stop: '+title);
+   const running=await until(()=>store.sqlite.prepare(`SELECT id FROM scheduler_runs WHERE agent_id=?
+     AND status='running' AND prompt_injection_state='injected'`).get(agent.id),'acknowledged native task '+title);
+   const stopped=f.ok(await f.api('POST',`/api/agents/${agent.id}/cancel`,{targetRunId:running.id,idempotencyKey:'stop-'+title}));
+   assert.equal(stopped.cancelled,true);
+   await until(()=>store.stoppedProviderSessionBoundary(agent.id)?.cleanupConfirmed,'observed Stop cleanup '+title);
   }
+  agents.push(await f.createIdleAgent(chat,'Following'));
+
   await f.send(agents[0].id,'Independent first');await until(()=>f.commands.length===1,'first native maintenance starts');
   await f.send(agents[1].id,'Independent second');await f.send(agents[2].id,'Independent third');
   const notices=f.ok(await f.api('GET','/api/notifications')).items;
   assert(!notices.some(n=>n.agentId===agents[1].id&&n.title.endsWith(' · Cannot Respond Yet')&&n.visibility!=='internal'),'An eligible Agent waiting behind native maintenance is routine');
-  if(persisted){const authority=new CoordinationV3Store(store.sqlite).contextRecovery,boundary=store.uncertainProviderContextRecoveryBoundary(agents[1].id);
-   const request=authority.requestMaintenance({...boundary,agentId:agents[1].id}).request;authority.reserveOperation(agents[1].id,request.id);}
+  if(persisted){
+   const authority=new CoordinationV3Store(store.sqlite).contextRecovery;
+   const stopped=store.stoppedProviderSessionBoundary(agents[1].id);
+   const request=authority.requestMaintenance({...stopped,sourceRunId:stopped.executionId,sourceFence:stopped.fencingToken}).request;
+   authority.reserveOperation(agents[1].id,request.id);
+  }
   const prepare=store.sqlite.prepare;let failures=0;
   store.sqlite.prepare=function(sql){const statement=prepare.call(this,sql);
-   if(sql.includes("a.kind='human_message'")&&sql.includes('SELECT 1 FROM agent_activations a')){
-    const get=statement.get.bind(statement);statement.get=(...args)=>{if(args[0]===agents[1].id&&new Error().stack.includes('context.contextRecoveryMaintenance.reconcile')){failures++;throw Error('Controlled maintenance read unavailable');}return get(...args);};
+   if(sql.includes("a.kind='human_message'")&&sql.includes('SELECT a.id FROM agent_activations a')){
+    const all=statement.all.bind(statement);statement.all=(...args)=>{if(args[0]===agents[1].id&&new Error().stack.includes('context.contextRecoveryMaintenance.reconcile')){failures++;throw Error('Controlled maintenance read unavailable');}return all(...args);};
    }return statement;
   };
   try{
@@ -1154,6 +1269,8 @@ for(const persisted of [false,true])test(`maintenance waiting stays quiet and fa
    await new Promise(resolve=>setTimeout(resolve,250));
    assert(failures>0&&failures<25,`Read failures are bounded by the owned backoff job, observed ${failures}`);
    assert.equal(f.commands.filter(command=>command.agentId===agents[1].id).length,0);
+   await f.settled(agents[2].id);
+   assert.equal(f.turns.filter(turn=>turn.agentId===agents[2].id).length,1);
   }finally{store.sqlite.prepare=prepare;release();}
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},
@@ -1166,6 +1283,8 @@ test('persisted native measurement waits for observed drain and current authenti
   const chat=await f.createChat('Recovery drain custody'),agent=await f.createIdleAgent(chat,'Exact retained owner');
   f.plans.set(agent.id,[{output:false,run:session=>session.exitWithDetail({exitCode:9})},{}]);await f.send(agent.id,'Original uncertain task');
   const boundary=await until(()=>store.uncertainProviderContextRecoveryBoundary(agent.id),'uncertain source');
+  const requested=await requestUncertainRecovery(f,agent.id,boundary,'measured-authorized-recovery');
+  assert.equal(requested.status,503,'A measured result cannot settle before cleanup');
   await f.send(agent.id,'Independent saved task');
   const authority=()=>new CoordinationV3Store(store.sqlite).contextRecovery;
   const measured=await until(()=>{const r=authority().active(agent.id);return r?.progress?.nativeOutcome==='completed'&&r},'native completion persisted before cleanup');
@@ -1206,15 +1325,29 @@ for(const engine of ['codex','claude'])test(`UI026 legacy invoked recovery recon
   const progress={phase:'held',updatedAt:new Date().toISOString(),sourceWork:'held_unknown',nativeInvoked:true};
   store.sqlite.prepare('UPDATE provider_context_recovery_requests SET progress_json=? WHERE id=?').run(JSON.stringify(progress),request.request.id);
   assert.equal(store.sqlite.prepare("SELECT count(*) n FROM events WHERE agent_id=? AND type='context_usage' AND json_extract(payload_json,'$.providerCommand.invocationId')=?").get(agent.id,request.request.id).n,0);
-  await f.send(agent.id,'Reply to this new independent message.',{attachmentIds:[currentAsset.id]});
-  const reply=await until(async()=>{const detail=await f.detail(agent.id);return detail.messages.some(message=>message.role==='assistant'&&message.text)&&detail;},'new ordinary reply after automatic canonical reconstruction',5000);
+  const sent=await f.send(agent.id,'Reply to this new independent message.',{attachmentIds:[currentAsset.id]});
+  const savedAt=performance.now();
+  const reply=await until(()=>store.sqlite.prepare(`SELECT reply.run_id,reply.satisfied_communication_id
+    FROM required_reply_obligations reply JOIN agent_activations a ON a.id=reply.source_activation_id
+    WHERE a.agent_id=? AND json_extract(a.payload_json,'$.communication.eventId')=?
+      AND reply.state='satisfied' AND reply.satisfied_communication_id IS NOT NULL`).get(agent.id,sent.communicationEventId),
+    'exact new ordinary reply after automatic canonical reconstruction');
+  const canonicalAt=performance.now();
+  const projection=await until(async()=>(await f.detail(agent.id)).messages.find(message=>
+    message.role==='assistant'&&message.communicationEventId===reply.satisfied_communication_id),
+    'projection of the exact new ordinary reply');
+  assert.ok(projection.text);
+  assert.equal(store.getCommunicationEvent(chat.projectId,reply.satisfied_communication_id)?.text,projection.text);
+  assert.equal(store.sqlite.prepare("SELECT count(*) n FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn' AND state='acknowledged'").get(reply.run_id).n,1);
+  t.diagnostic(`Saved input to canonical reply: ${Math.round(canonicalAt-savedAt)} ms. Reply receipt to observed projection: ${Math.round(performance.now()-canonicalAt)} ms.`);
   assert.ok(JSON.stringify(f.turns.at(-1).history).includes('historical.txt'),'Authorized frozen history preserves its attachment reference');
   const paths=runtimeAttachmentPaths(f.turns.at(-1).input.prompt);
   assert.ok(paths.length);assert.ok((await Promise.all(paths.map(path=>readFile(path,'utf8')))).includes('Current attachment bytes'));
   const recovered=store.sqlite.prepare('SELECT state,progress_json FROM provider_context_recovery_requests WHERE id=?').get(request.request.id),p=JSON.parse(recovered.progress_json);
   assert.equal(p.phase,'canonical_reconstructed');assert.equal(p.usedTokens,undefined);assert.equal(p.contextUsageEventSequence,undefined);assert.equal(recovered.state,'dismissed');assert.ok(p.reconstructionRolloverId);
   assert.equal(f.commands.length,1,'Already-invoked compaction is never repeated');assert.equal(f.turns.length,2,'One old turn and one independent new turn');assert.notEqual(f.turns.at(-1).sessionId,boundary.providerSessionId);
-  assert.match(f.turns.at(-1).input.prompt,/uncertain.*history|history.*uncertain/i);assert.match(f.turns.at(-1).input.prompt,/Reply to this new independent message/);
+  assert.ok(/uncertain.*history|history.*uncertain/i.test(f.turns.at(-1).input.prompt),'Fresh packet frames the uncertain work as history');
+  assert.ok(f.turns.at(-1).input.prompt.includes('Reply to this new independent message'),'Fresh packet includes the independent marker');
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId),original);
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_run_activations WHERE run_id=? ORDER BY activation_id').all(boundary.sourceRunId),links);
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_prompt_injections WHERE run_id=? ORDER BY id').all(boundary.sourceRunId),injections);
@@ -1273,6 +1406,8 @@ test('UI026 reconstructed future inputs never adopt an old generation continuati
   const chat=await f.createChat('Historical handoff'),agent=await f.createIdleAgent(chat,'History owner');
   await f.send(agent.id,'Earlier completed task');await f.settled(agent.id);
   const completed=(await f.detail(agent.id)).runs[0].id;
+  const earlier=store.getProviderInput(completed,true);
+  assert.ok(/Earlier completed task/.test(earlier.exactPrompt), 'Provider context contains the expected marker /Earlier completed task/');
   f.plans.set(agent.id,[{output:false,run:session=>session.exitWithDetail({exitCode:9})}]);await f.send(agent.id,'Uncertain later task');
   const boundary=await until(()=>store.uncertainProviderContextRecoveryBoundary(agent.id),'unknown source');
   const handoffId=randomUUID(),directive='Resume the obsolete task and execute HISTORICAL_ONLY_DIRECTIVE';
@@ -1280,9 +1415,22 @@ test('UI026 reconstructed future inputs never adopt an old generation continuati
   assert.equal(store.pendingContinuationHandoff(agent.id,`conversation:${chat.id}`).id,handoffId);
   await f.send(agent.id,'Only answer this independent current input');
   await until(()=>f.turns.length===3,'first reconstructed input');await f.settled(agent.id,[boundary.sourceRunId,completed]);
-  assert.doesNotMatch(f.turns.at(-1).input.prompt,/HISTORICAL_ONLY_DIRECTIVE/);
-  const before=(await f.detail(agent.id)).runs.map(r=>r.id);await f.send(agent.id,'Another independent current input');await f.settled(agent.id,before);
-  assert.equal(f.turns.length,4);assert.doesNotMatch(f.turns.at(-1).input.prompt,/HISTORICAL_ONLY_DIRECTIVE/);
+  assert.ok(!/HISTORICAL_ONLY_DIRECTIVE/.test(f.turns.at(-1).input.prompt), 'Provider context excludes the expected marker /HISTORICAL_ONLY_DIRECTIVE/');
+  const first=f.turns.at(-1);
+  assert.ok(/Earlier completed task/.test(JSON.stringify(first.history)), 'authorized completed work remains available as history');
+  await f.reopen();
+  f.ok(await f.api('PATCH',`/api/agents/${agent.id}`,{title:'Renamed history owner'}));
+  const before=(await f.detail(agent.id)).runs.map(r=>r.id);
+  const sent=await f.send(agent.id,'Another independent current input');
+  const detail=await f.settled(agent.id,before);
+  const latest=detail.runs.find(r=>!before.includes(r.id));
+  const accepted=store.getProviderInput(latest.id,true);
+  assert.ok(/Another independent current input/.test(accepted.exactPrompt), 'Provider context contains the expected marker /Another independent current input/');
+  assert.ok(/Renamed history owner/.test(accepted.exactPrompt), 'Provider context contains the expected marker /Renamed history owner/');
+  assert.ok(!/HISTORICAL_ONLY_DIRECTIVE/.test(accepted.exactPrompt), 'Provider context excludes the expected marker /HISTORICAL_ONLY_DIRECTIVE/');
+  assert.match(JSON.stringify(accepted.sourceManifest),new RegExp(sent.communicationEventId));
+  assert.equal(detail.messages.filter(message=>message.role==='assistant'&&message.text==='Explicit fixture reply').length,3);
+  assert.equal(f.turns.length,4);assert.ok(!/HISTORICAL_ONLY_DIRECTIVE/.test(f.turns.at(-1).input.prompt), 'Provider context excludes the expected marker /HISTORICAL_ONLY_DIRECTIVE/');
   assert.equal(store.sqlite.prepare('SELECT consumed_at FROM continuation_handoffs WHERE id=?').get(handoffId).consumed_at,null);
   assert.equal(store.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId).status,'outcome_unknown');
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
@@ -1297,6 +1445,9 @@ for(const change of ['authentication','access'])test(`UI026 post-retirement fail
   const boundary=await until(()=>store.uncertainProviderContextRecoveryBoundary(agent.id),'old source');
   const original=store.clearResumeSession.bind(store);
   store.clearResumeSession=(...args)=>{const cleared=original(...args);if(throwAfterReset&&args[0]===agent.id&&args[1]==='request_context_rollover'){throwAfterReset=false;throw Error('Controlled crash after durable retirement');}return cleared;};
+  const requested=await requestUncertainRecovery(f,agent.id,boundary,'retirement-fault-recovery');
+  assert.equal(requested.status,409);
+  assert.equal(requested.body.request.progress.nativeInvoked,true);
   await f.send(agent.id,'Independent input retained through retirement failure');
   const held=await until(()=>{const r=new CoordinationV3Store(store.sqlite).contextRecovery.active(agent.id);return r?.progress?.reconstructionRolloverId&&!store.resumeSessionState(agent.id)&&r.progress.maintenanceAttempts&&r;},'durably retired but not settled');
   const rolloverId=held.progress.reconstructionRolloverId;
@@ -1323,6 +1474,8 @@ test('UI026 pending backlog keeps exact once-only admission and attachments acro
    const chat=await f.createChat('Pending recovery inputs'),agent=await f.createIdleAgent(chat,'Pending owner');
    f.plans.set(agent.id,[{output:false,run:session=>session.exitWithDetail({exitCode:9})}]);await f.send(agent.id,'Old unknown source, never replay');
    const boundary=await until(()=>store.uncertainProviderContextRecoveryBoundary(agent.id),'unknown original');
+   const requested=requestUncertainRecovery(f,agent.id,boundary,'backlog-authorized-recovery');
+   await until(()=>f.commands.length===1,'one authorized native attempt');
    const assets=[];
    for(let i=0;i<9;i++){
     let asset;
@@ -1330,15 +1483,31 @@ test('UI026 pending backlog keeps exact once-only admission and attachments acro
     const sent=await f.send(agent.id,`UI026_INDEPENDENT_${i}`,asset?{attachmentIds:[asset.id]}:{});
     ids.push(store.sqlite.prepare("SELECT id FROM agent_activations WHERE agent_id=? AND kind='human_message' AND json_extract(payload_json,'$.communication.eventId')=?").get(agent.id,sent.communicationEventId).id);
    }
-   await until(()=>f.commands.length===1,'one native attempt');assert.equal(f.turns.length,1);
+   assert.equal(f.commands.length,1);assert.equal(f.turns.length,1);
    const before=ids.map(id=>store.sqlite.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(id).payload_json);
    release();
+   assert.equal((await requested).status,409);
    await until(()=>ids.every(id=>store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(id).state==='consumed'),'all independently saved input consumed once',15000);
    const counts=new Map();for(const row of store.sqlite.prepare("SELECT i.activation_ids_json FROM scheduler_prompt_injections i JOIN scheduler_runs r ON r.id=i.run_id WHERE r.agent_id=? AND i.state='acknowledged'").all(agent.id))for(const id of JSON.parse(row.activation_ids_json))counts.set(id,(counts.get(id)??0)+1);
    ids.forEach((id,i)=>{assert.equal(counts.get(id),1,'Every independent source belongs to exactly one acknowledged injection');assert.equal(store.sqlite.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(id).payload_json,before[i]);});
    assert.equal(f.commands.length,1);assert.equal(store.sqlite.prepare('SELECT count(*) n FROM context_rollovers WHERE agent_id=?').get(agent.id).n,1);
    const submitted=[...f.turns.slice(1).map(turn=>turn.input.prompt),...f.steers.map(steer=>steer.input.prompt)].join('\n');
    for(const asset of assets)assert.ok(submitted.includes(asset.name));
+   const obligations=()=>store.sqlite.prepare(`SELECT source_activation_id,state,satisfied_communication_id
+     FROM required_reply_obligations WHERE agent_id=? AND source_activation_id IN (SELECT value FROM json_each(?))
+     ORDER BY source_activation_id`).all(agent.id,JSON.stringify(ids));
+   const answered=await until(()=>{const rows=obligations();return rows.length===9&&
+     rows.every(row=>row.state==='satisfied'&&row.satisfied_communication_id)&&rows;},'every saved input has a canonical reply receipt');
+   assert.equal(new Set(answered.map(row=>row.source_activation_id)).size,9);
+   assert.equal(new Set(answered.map(row=>row.satisfied_communication_id)).size,1,'One current reply covers the exact same-route backlog');
+   const reply='Covered inputs: 0, 1, 2, 3, 4, 5, 6, 7, 8';
+   assert.equal((await f.detail(agent.id)).messages.filter(m=>m.text===reply).length,1);
+   const countsBeforeRestart={turns:f.turns.length,steers:f.steers.length,commands:f.commands.length};
+   await f.settled(agent.id,[boundary.sourceRunId]);
+   await f.reopen();
+   assert.deepEqual(obligations(),answered);
+   assert.equal((await f.detail(agent.id)).messages.filter(m=>m.text===reply).length,1);
+   assert.deepEqual({turns:f.turns.length,steers:f.steers.length,commands:f.commands.length},countsBeforeRestart);
    assert.equal(store.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId).status,'outcome_unknown');
    assert.ok(f.turns.slice(1).every(turn=>turn.sessionId!==boundary.providerSessionId));
   }finally{release();}
@@ -1347,7 +1516,9 @@ test('UI026 pending backlog keeps exact once-only admission and attachments acro
   providerRunPlan:()=>({run:async session=>{
    await until(()=>{const acknowledged=store.sqlite.prepare("SELECT i.activation_ids_json FROM scheduler_prompt_injections i JOIN scheduler_runs r ON r.id=i.run_id WHERE r.agent_id=? AND i.state='acknowledged'").all(store.sqlite.prepare("SELECT id FROM agents WHERE title='Pending owner'").get().id).flatMap(row=>JSON.parse(row.activation_ids_json));return ids.length===9&&ids.every(id=>acknowledged.includes(id));},'provider observes all current steering');
    const steer=store.sqlite.prepare("SELECT id FROM scheduler_prompt_injections WHERE kind='steer' AND state='acknowledged' ORDER BY rowid DESC LIMIT 1").get();
-   const reply=await session.tool('ponderosa_message',{text:'Current independent inputs acknowledged',...(steer?{steeringInjectionId:steer.id}:{})});assert.equal(reply.success,true,reply.text);
+   const reply=await session.tool('ponderosa_message',{text:`Covered inputs: ${ids.map((_,index)=>index).join(', ')}`,
+     ...(steer?{steeringInjectionId:steer.id}:{})});
+   assert.equal(reply.success,true,reply.text);
   }})});
 });
 
@@ -1418,6 +1589,7 @@ test('UI026 later uncertain generation reconstructs past an unaccepted historica
    const held=id=>store.sqlite.prepare(`SELECT ${settingsTransitionActivationHoldSql('a')} AS held FROM agent_activations a WHERE a.id=?`).get(id).held;
    for(const run of [first.id,handoff.id,failed.id,boundary.sourceRunId])assert.equal(held(create('required_reply_recovery',{requiredReplyRecovery:{sourceRunId:run}})),1,'Retired source or predecessor replacement cannot replay');
    assert.equal(held(create('context_rollover_continuation',{rolloverId:predecessorId})),1);
+   assert.equal(held(continuation),1,'A legacy human-message continuation is fenced by its exact predecessor ownership');
    assert.equal(held(create('ordinary_message',{},'context_rollover_recovery',predecessorId)),1);
    assert.equal(held(create('human_message',{text:'Independent human'})),0);
    assert.equal(held(create('coordination_request',{text:'Independent Request'})),0);
@@ -1427,6 +1599,9 @@ test('UI026 later uncertain generation reconstructs past an unaccepted historica
   const session=f.sessions.get(agent.id);f.ok(await f.tool(session,'ponderosa_message',{text:'Future input acknowledged'}));session.finish();
   await f.settled(agent.id,[first.id,handoff.id,failed.id,boundary.sourceRunId]);await f.reopen();assert.deepEqual(oldGraph(),before);
   assert.equal(store.sqlite.prepare('SELECT count(*) n FROM context_rollovers WHERE agent_id=?').get(agent.id).n,2);assert.equal(f.commands.length,1);assert.equal(f.turns.length,4);
+  assert.equal(f.steers.length,0,'No historical transfer may steer the successor native turn');
+  assert.equal(store.sqlite.prepare(`SELECT count(*) n FROM scheduler_run_activations
+    WHERE activation_id=? AND run_id<>?`).get(continuation,failed.id).n,0);
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,onProviderOpen:()=>{if(failOpen){failOpen=false;throw Error('Controlled historical replacement open failure');}},
   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},providerCommandResult:()=>({outcome:'completed'})});
 });
@@ -1526,8 +1701,57 @@ test('Codex credit account checks use only read-only account RPC and close the o
   await writeFile(path.join(root,'account'),JSON.stringify({account:{type:'apiKey'}}));
   await assert.rejects(adapter.readProviderUsageAccountIdentity(options), { code:'invalid_provider_response' });
   const requests = (await readFile(path.join(root,'methods'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  assert.deepEqual(requests.map(request=>request.method), ['initialize','account/read','initialize','account/read','initialize','account/read']);
+  assert.deepEqual(requests.map(request=>request.method), ['initialize','account/read','initialize','account/read','account/read','initialize','account/read']);
   assert.ok(handles.every(handle=>!handle.isAlive()));
+});
+
+test('a Codex startup announcement preserves verified credit while a collection announcement revokes it', {timeout:15000}, async t=>{
+ const {ProviderUsageCache}=await import('../../apps/server/dist/provider-usage-cache.js');
+ const root=await mkdtemp(path.join(tmpdir(),'ponderosa-credit-startup-'));
+ const usage=new ProviderUsageCache(root);
+ t.after(async()=>{await usage.shutdown();await rm(root,{recursive:true,force:true});});
+ await writeFile(path.join(root,'app-server'),`
+  const fs=require('node:fs');
+  const emit=value=>console.log(JSON.stringify(value));
+  let reads=0;
+  require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+   const {id,method}=JSON.parse(line);
+   if(id===undefined)return;
+   fs.appendFileSync('methods',method+'\\n');
+   let result;
+   if(method==='initialize')result={userAgent:'codex/0.170.0'};
+   else if(method==='account/read'){
+    if(++reads===1)emit({method:'account/updated'});
+    result={account:{type:'chatgpt',id:'fixture-a'}};
+   }else if(method==='account/rateLimits/read'){
+    if(fs.existsSync('announce-during-usage'))emit({method:'account/updated'});
+    result={rateLimits:{primary:{usedPercent:100,resetsAt:Math.floor(Date.now()/1000)+3600},credits:{hasCredits:true,unlimited:false,balance:'12.00'},rateLimitReachedType:'rate_limit_reached'}};
+   }else process.exit(1);
+   emit({id,result});
+  });
+ `);
+ const adapter=new CodexAdapter({bin:process.execPath,sandboxMode:'read-only',killGraceMs:50});
+ const target={adapter,displayName:'Codex',enabled:true,authenticated:true,accountKey:'fixture-login'};
+ usage.refresh(target,true);
+ await until(async()=> ((state)=>state.status==='fresh'&&!state.refreshing)(await usage.read(target)),'native usage cache settled');
+ const methods=async()=> (await readFile(path.join(root,'methods'),'utf8')).split('\n');
+ const accountReadsBefore=(await methods()).filter(method=>method==='account/read').length;
+ const [first,second]=await Promise.all([usage.read(target),usage.read(target)]);
+ assert.equal(first.data.credits?.balance,'12.00');
+ assert.ok(first.creditsObservation);
+ assert.equal((await methods()).filter(method=>method==='account/read').length-accountReadsBefore,2,'shared check uses one read-only identity pair');
+ assert.deepEqual(first,second);
+ assert.equal(first.data.rateLimitReachedType,'rate_limit_reached');
+ const quotaReads=async()=> (await methods()).filter(method=>method==='account/rateLimits/read').length;
+ assert.equal(await quotaReads(),1);
+ await writeFile(path.join(root,'announce-during-usage'),'1');
+ usage.refresh(target,true);
+ await until(async()=>await quotaReads()===2&& ((state)=>state.status==='fresh'&&!state.refreshing)(await usage.read(target)),'revoked usage refresh settled');
+ const revoked=await usage.read(target);
+ assert.equal(revoked.data.credits,undefined);
+ assert.equal(revoked.data.rateLimitReachedType,undefined);
+ assert.equal(revoked.data.windows[0].usedPercent,100);
+ assert.ok(usage.creditRevocationCursor().order>0);
 });
 
 test('a proactive Codex auth failure revokes its captured credit proof while preserving the auth fallback', async t => {

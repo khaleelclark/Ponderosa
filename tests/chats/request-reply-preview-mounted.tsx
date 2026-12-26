@@ -29,7 +29,7 @@ async function fixture(run:(f:any)=>Promise<void>){
  api.getTextReplyStatus=async(_chat,input,agent)=>{reads++;if(error)throw error;const state=statuses.get(input+':'+agent);assert(state,'Exact source lookup '+input+':'+agent);return structuredClone(state);};
  api.subscribeAgent=(()=>{opened++;return {close(){closed++;}};}) as any;
  const render=(element:JSX.Element)=>{flushSync(()=>root.render(<ThemeProvider theme={createPonderosaTheme('light')}><QueryClientProvider client={client}><MutationNotificationProvider>{element}</MutationNotificationProvider></QueryClientProvider></ThemeProvider>));};
- const pane=(messages:any[],assistant=false,owner='agent',work:any={})=>render(<ConversationChromeContext.Provider value={assistant?{assistantAgentId:owner,statusHost:null,callActionsHost:null}:undefined}><div style={{height:480,display:'flex',flexDirection:'column'}}><ChatPane {...work} messages={messages} projectId="project" fileOwnerAgentId={owner} agentNameForId={id=>'Real '+id} onOpenAgent={()=>{}} scrollStorageKey={'stable-'+owner}/></div></ConversationChromeContext.Provider>);
+ const pane=(messages:any[],assistant=false,owner='agent',work:any={},chrome:Partial<NonNullable<React.ContextType<typeof ConversationChromeContext>>>={})=>render(<ConversationChromeContext.Provider value={assistant?{assistantAgentId:owner,statusHost:null,callActionsHost:null,...chrome}:undefined}><div style={{height:480,display:'flex',flexDirection:'column'}}><ChatPane {...work} messages={messages} projectId="project" fileOwnerAgentId={owner} agentNameForId={id=>'Real '+id} onOpenAgent={()=>{}} scrollStorageKey={'stable-'+owner}/></div></ConversationChromeContext.Provider>);
  const wake=(agent='agent',eventType='voice_reply',executionId?:string)=>window.dispatchEvent(new CustomEvent('ponderosa:reply-hint',{detail:{agentId:agent,projectId:'project',eventType,executionId}}));
  try{await run({host,client,render,pane,wake,statuses,setError:(value:unknown)=>{error=value;},counts:()=>({opened,closed,reads})});}
  finally{root.unmount();host.remove();client.clear();api.getTextReplyStatus=oldRead;api.subscribeTextReply=oldLive;api.subscribeAgent=oldSubscribe;api.getWorkspacePreferences=oldPreferences;}
@@ -196,21 +196,36 @@ export async function assistantActiveReplyContinuityRegression():Promise<void>{a
  const sent=source(),status=snapshot();f.statuses.set('input:agent',status);
  let run:any={id:'run',agentId:'agent',status:'running',startedAt:stamp,communicationEventId:'input'};
  const activity:any[]=[{id:'call',agentId:'agent',executionId:'run',seq:2,createdAt:stamp,event:{type:'tool_call',id:'transport',name:PONDEROSA_REPLY_STREAM_TOOL.name,input:{}}},{id:'result',agentId:'agent',executionId:'run',seq:3,createdAt:stamp,event:{type:'tool_result',id:'transport',output:JSON.stringify({text:'First **bold** chunk'})}}];
- const earlier:any[]=[];
- const render=(messages:any[],meaningful=false)=>f.pane([...earlier,...messages],true,'agent',{runs:[run],activeExecutionId:run.status==='running'?'run':undefined,activity:meaningful?[...activity,{id:'test',agentId:'agent',executionId:'run',seq:4,createdAt:stamp,event:{type:'test_result',passed:true,summary:'Useful verified work'}}]:activity,runOutput:[{id:'answer',executionId:'run',seq:5,createdAt:stamp,kind:'response',text:'First **bold** chunk'}]});
- render([sent]);await until(()=>Boolean(row(f.host)),'Active Assistant renders its authorized reply');const node=row(f.host)!,body=node.querySelector('.chat-message-body'),avatar=node.querySelector('[aria-label$=" Avatar"]');
- assert(!f.host.querySelector('article[aria-label="Agent Work Details"]'),'Transport-only greeting has no work disclosure');
- let disconnected=false;const observer=new MutationObserver(records=>{if(!node.isConnected||records.some(record=>[...record.removedNodes].some(removed=>removed===node||removed.contains(node))))disconnected=true;});observer.observe(f.host,{childList:true,subtree:true});
+ const earlier:any[]=[];let activityOpen=false,taskReads=0;
+ const originalFetch=window.fetch;
+ window.fetch=async(input,init)=>{
+  const url=new URL(input instanceof Request?input.url:String(input),location.href);
+  if(url.pathname==='/api/branches/assistant/tasks'){
+   assert(new Headers(init?.headers).get('x-ponderosa-assistant')==='agent','Activity reads tasks for the mounted Assistant');
+   taskReads++;return Response.json({tasks:[]});
+  }
+  return originalFetch(input,init);
+ };
+ const render=(messages:any[],meaningful=false)=>f.pane([...earlier,...messages],true,'agent',{runs:[run],activeExecutionId:run.status==='running'?'run':undefined,activity:meaningful?[...activity,{id:'test',agentId:'agent',executionId:'run',seq:4,createdAt:stamp,event:{type:'test_result',passed:true,summary:'Useful verified work'}}]:activity,runOutput:[{id:'answer',executionId:'run',seq:5,createdAt:stamp,kind:'response',text:'First **bold** chunk'}]},{activityOpen,closeActivity:()=>{activityOpen=false;render(messages,meaningful);}});
+ let observer:MutationObserver|undefined;
  try{
- render([sent],true);await settle();let details=f.host.querySelector<HTMLElement>('article[aria-label="Agent Work Details"]');assert(details&&node.contains(details),'Meaningful work is attached beneath the provisional reply');assert(details.querySelector('[aria-expanded="false"]'),'Active Assistant disclosure starts collapsed');assert(body!.getBoundingClientRect().bottom<=details.getBoundingClientRect().top+1,'Work never precedes the reply body');
- details.querySelector<HTMLButtonElement>('button')!.click();await settle();assert(!f.host.textContent?.includes(PONDEROSA_REPLY_STREAM_TOOL.name),'Internal reply transport stays out of ordinary work details');assert(details.textContent?.includes('Useful verified work')&&!details.textContent?.includes('First bold chunk'),'Meaningful work excludes duplicated answer output');details.querySelector<HTMLButtonElement>('button')!.click();
- const oldReply=canonical(snapshot('older-source','agent','run','older-stream','Earlier result in the same Run'),'older-final');oldReply.createdAt='2026-11-10T11:59:00.000Z';earlier.push(oldReply);render([sent],true);await settle();assert(node.contains(details)&&row(f.host)!.id==='message-older-final','A delayed earlier same-Run reply does not steal the established disclosure');
+ render([sent]);await until(()=>Boolean(row(f.host)),'Active Assistant renders its authorized reply');const node=row(f.host)!,body=node.querySelector('.chat-message-body'),avatar=node.querySelector('[aria-label$=" Avatar"]');
+ assert(body&&avatar&&!f.host.querySelector('article[aria-label="Agent Work Details"]'),'Transport-only greeting has a stable reply without timeline work details');
+ let disconnected=false;observer=new MutationObserver(records=>{if(!node.isConnected||records.some(record=>[...record.removedNodes].some(removed=>removed===node||removed.contains(node))))disconnected=true;});observer.observe(f.host,{childList:true,subtree:true});
+ activityOpen=true;render([sent],true);
+ const trace=()=>document.querySelector<HTMLElement>('[role="dialog"] [data-assistant-activity-run="run"] article');
+ await until(()=>taskReads===1&&trace()?.textContent?.includes('Useful verified work')===true,'Active work appears in the mounted Activity drawer');
+ const details=trace()!;
+ assert(!node.contains(details)&&!details.textContent?.includes(PONDEROSA_REPLY_STREAM_TOOL.name)&&!details.textContent?.includes('First bold chunk'),'Drawer work excludes internal transport and duplicate answer output');
+ const oldReply=canonical(snapshot('older-source','agent','run','older-stream','Earlier result in the same Run'),'older-final');oldReply.createdAt='2026-11-10T11:59:00.000Z';earlier.push(oldReply);render([sent],true);await settle();assert(trace()===details&&row(f.host)!.id==='message-older-final','A delayed earlier same-Run reply preserves the mounted Activity trace');
  for(const state of ['queued','started','delivered']){render([{...sent,deliveryReceipts:[receipt(state)]}],true);await settle();assert(node.isConnected,'Normal delivery transition keeps the same active reply');}
  status.reply={...status.reply,sequence:2,text:'First **bold** chunk\n\nSecond paragraph'};f.statuses.set('input:agent',status);f.wake();await until(()=>node.textContent?.includes('Second paragraph')===true,'Multiple active chunks grow in place');
- render([sent,canonical(status)],true);await settle();assert(f.host.querySelector('#message-final')===node&&node.querySelector('.chat-message-body')===body&&node.querySelector('[aria-label$=" Avatar"]')===avatar,'Canonical publication while active preserves frame, body and avatar');assert(node.contains(details)&&f.host.querySelector('article[aria-label="Agent Work Details"]')===details,'Publication keeps the same disclosure below the same reply');
- run={...run,status:'completed',completedAt:'2026-11-10T12:00:09.000Z'};render([sent,canonical(status)],true);await settle();assert(node.contains(details)&&details!.isConnected,'Completion retains useful collapsed work beneath the reply');assert(f.host.querySelector('#message-final')===node&&!disconnected,'No disconnected interval during publication or completion');
- activity[1].event.isError=true;render([sent,canonical(status)],true);await settle();details!.querySelector<HTMLButtonElement>('button')!.click();await settle();assert(details!.textContent?.includes('Reply Delivery Needs Review')&&!details!.textContent?.includes(PONDEROSA_REPLY_STREAM_TOOL.name),'Failed transport retains a compact review notice while the raw tool remains in advanced audit');
- }finally{observer.disconnect();}
+ render([sent,canonical(status)],true);await settle();assert(f.host.querySelector('#message-final')===node&&node.querySelector('.chat-message-body')===body&&node.querySelector('[aria-label$=" Avatar"]')===avatar,'Canonical publication while active preserves frame, body and avatar');assert(trace()===details&&f.host.querySelectorAll('article[aria-label="Real agent Message"]').length===2,'Publication keeps the same Activity trace and one row per reply');
+ run={...run,status:'completed',completedAt:'2026-11-10T12:00:09.000Z'};render([sent,canonical(status)],true);await settle();assert(trace()===details&&details.isConnected,'Completion retains useful work in the Activity drawer');assert(f.host.querySelector('#message-final')===node&&!disconnected,'No disconnected interval during publication or completion');
+ activity[1].event.isError=true;render([sent,canonical(status)],true);await settle();
+ if(details.querySelector('[aria-expanded="false"]'))details.querySelector<HTMLButtonElement>('[aria-expanded="false"]')!.click();
+ await settle();assert(details.textContent?.includes('Reply Delivery Needs Review')&&!details.textContent?.includes(PONDEROSA_REPLY_STREAM_TOOL.name),'Failed transport retains a compact review notice while the raw tool remains in advanced audit');
+ }finally{observer?.disconnect();window.fetch=originalFetch;}
 });}
 
 export async function replyPendingEvidenceContinuityRegression():Promise<void>{await fixture(async(f:any)=>{
@@ -234,16 +249,140 @@ export async function replyPendingContradictionRegression():Promise<void>{
  });
 }
 
-export async function replyStreamPrependContinuityRegression():Promise<void>{await fixture(async(f:any)=>{
+export async function replyStreamPrependContinuityRegression():Promise<void>{
+ await replyStreamPrepend(0);
+ await replyStreamPrepend(5);
+}
+async function replyStreamPrepend(displacement:number):Promise<void>{await fixture(async(f:any)=>{
+ f.host.style.cssText='position:fixed;inset:0';
  const history=Array.from({length:20},(_,i)=>({...canonical(snapshot('past-'+i,'history'),'past-'+i),replyStream:undefined,text:'History '+i+'\n\n'+('Readable history. '.repeat(25)),createdAt:new Date(Date.parse(stamp)-100000+i*1000).toISOString()}));
  const sent=source(),status=snapshot();f.statuses.set('input:agent',status);let loads=0;
  const render=(prefix:any[]=[],hasOlder=true)=>f.pane([...prefix,...history,sent],true,'agent',{hasOlder,onLoadOlder:()=>{loads++;}});
  render();await until(()=>Boolean(row(f.host)),'Reply below history starts streaming');await settle();const region=f.host.querySelector<HTMLElement>('.chat-scroll-region')!;
- region.scrollTop=700;region.dispatchEvent(new Event('scroll'));await settle();const top=region.getBoundingClientRect().top,anchor=[...region.querySelectorAll<HTMLElement>('.chat-message-body')].find(node=>node.getBoundingClientRect().bottom>top)!;const offset=anchor.getBoundingClientRect().top-top;
- [...f.host.querySelectorAll<HTMLButtonElement>('button')].find(node=>node.textContent==='Load Older History')!.click();assert(loads>0,'Existing pagination captures its prepend boundary');
- f.statuses.set('input:agent',{...status,reply:{...status.reply,sequence:2,text:'Growing below the reader\n\n'+('New response prose. '.repeat(160))}});f.wake();await until(()=>row(f.host)?.textContent?.includes('Growing below the reader')===true,'Reply grows while the earlier page is pending');
- const prefix=[{...history[0],id:'prepended',communicationEventId:'prepended',seq:1,text:'Earlier page\n\n'+('Older readable prose. '.repeat(25)),createdAt:new Date(Date.parse(stamp)-200000).toISOString()}];render(prefix,false);await settle();
- assert(anchor.isConnected&&Math.abs(anchor.getBoundingClientRect().top-region.getBoundingClientRect().top-offset)<2,'Prepending and removing pagination preserve the mounted reading anchor despite reply growth below');
+ const away=()=>region.scrollHeight-region.clientHeight-region.scrollTop;
+ const latest=()=>f.host.querySelector<HTMLButtonElement>('button[aria-label="Scroll to latest"]');
+ assert(region.getBoundingClientRect().top<innerHeight,'The actual Chat viewport is visible for keyboard input');
+ await until(()=>away()<1,'Initial native reply is following latest');
+ const bottom=region.scrollTop;
+ await (window as Window&{pressReadingPageUp:()=>Promise<void>}).pressReadingPageUp();
+ await until(()=>region.scrollTop<bottom-10&&away()>10&&Boolean(latest()),'Focused PageUp enters the product reading mode');
+ const witness=()=>{const top=region.getBoundingClientRect().top;const node=[...region.querySelectorAll<HTMLElement>('.chat-message-body')].find(row=>row.getBoundingClientRect().bottom>top)!;return {node,offset:node.getBoundingClientRect().top-top}};
+ const checkpoint=(label:string)=>(window as Window&{phase2UiCheckpoint?:(name:string)=>Promise<void>}).phase2UiCheckpoint?.(label);
+ [...f.host.querySelectorAll<HTMLButtonElement>('button')].find(node=>node.textContent==='Load Older History')!.click();assert(loads===1,'Existing pagination requests one earlier page');
+ status.reply={...status.reply,sequence:2,text:'Growing below the reader\n\n'+('New response prose. '.repeat(160))};f.statuses.set('input:agent',status);f.wake();
+ await until(()=>row(f.host)?.textContent?.includes('Growing below the reader')===true,'Reply grows while the earlier page is pending');
+ let previous=region.scrollTop,stillSince=performance.now();
+ await until(()=>{
+  if(region.scrollTop!==previous){previous=region.scrollTop;stillSince=performance.now();}
+  return performance.now()-stillSince>=130;
+ },'The native PageUp settles before measuring the layout displacement');
+ await checkpoint('reading-before-prepend');
+ const {node:anchor,offset}=witness();
+ assert(away()>10&&latest()&&anchor.closest('article')?.id.startsWith('message-past-'),
+  'The settled witness is earlier history and the product remains in reading mode');
+ const delta=()=>anchor.getBoundingClientRect().top-region.getBoundingClientRect().top-offset;
+ if (!displacement) {
+  const composer = document.createElement('textarea');
+  composer.value = 'Retained draft';
+  f.host.append(composer);
+  composer.focus({preventScroll:true});
+  composer.setSelectionRange(2, 6);
+  const image = new Image();
+  region.querySelector('.chat-message-body')!.append(image);
+  image.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="40" height="120"/>';
+  const previousHeight=region.style.height;
+  region.style.height='300px';
+  region.style.flexShrink='0';
+  try {
+   await image.decode(); await settle();
+   assert(image.height===120&&Math.abs(delta())<=2,'Late image above the reader preserves the historical anchor at reduced viewport height');
+   f.wake();
+   await settle();
+   assert(document.activeElement===composer&&composer.value==='Retained draft'&&composer.selectionStart===2&&composer.selectionEnd===6,'Viewport change keeps draft focus and selection');
+  } finally {
+   region.style.height=previousHeight;region.style.removeProperty('flex-shrink');composer.remove();
+  }
+  await settle();
+  assert(Math.abs(delta())<=2,'Restoring viewport height keeps the same reading anchor');
+ }
+ const prefix=[{...history[0],id:'prepended',communicationEventId:'prepended',seq:1,text:'Earlier page\n\n'+('Older readable prose. '.repeat(25)),createdAt:new Date(Date.parse(stamp)-200000).toISOString()}];
+ render(prefix,false);const immediate=delta();await settle();
+ await checkpoint('reading-after-prepend');
+ assert(anchor.isConnected&&Math.abs(immediate)<2&&Math.abs(delta())<2,`Prepending and removing pagination preserve the mounted reading anchor despite reply growth below (commit ${immediate} CSS px, settled ${delta()} CSS px)`);
+ const finished={...status,runStatus:'completed',reply:{...status.reply,state:'completed',sequence:3,canonicalReplyEventId:'final'}};
+ const beforeAdoption=delta(),topBeforeAdoption=region.scrollTop,heightBeforeAdoption=region.scrollHeight;
+ // Model an unrelated viewport displacement that has not delivered its scroll
+ // notification when canonical adoption changes the geometry below the reader.
+ if(displacement)region.scrollTo({top:topBeforeAdoption+displacement,behavior:'instant'});
+ const displaced=delta();
+ assert(Math.abs(displaced-beforeAdoption+displacement)<.5,`The controlled displacement precedes the adoption commit (offset ${beforeAdoption} → ${displaced}, scrollTop ${topBeforeAdoption} → ${region.scrollTop})`);
+ f.statuses.set('input:agent',finished);f.wake();f.pane([...prefix,...history,sent,canonical(finished)],true);
+ const commit=delta();
+ await settle();
+ await until(()=>Boolean(f.host.querySelector('#message-final')),'Stream adopts its exact canonical reply');
+ assert(anchor.isConnected&&away()>10&&latest()&&Math.abs(commit)<2&&Math.abs(delta())<2,`Canonical adoption preserves the earlier reading anchor (before ${beforeAdoption}, displaced ${displaced}, commit ${commit}, settled ${delta()} CSS px, scrollTop ${topBeforeAdoption} → ${region.scrollTop}, height ${heightBeforeAdoption} → ${region.scrollHeight})`);
+ const button=latest();
+ assert(button,'Explicit return to latest stays reachable');button.click();
+ await until(()=>away()<1,'Explicit return follows the settled answer');
+
+});}
+
+export async function readingMotionSnapshotRegression():Promise<void>{await fixture(async(f:any)=>{
+ f.host.style.cssText='position:fixed;inset:0';
+ const history=Array.from({length:20},(_,i)=>({...canonical(snapshot('motion-'+i,'history'),'motion-'+i),replyStream:undefined,
+  text:'History '+i+'\n\n'+('Readable history. '.repeat(45)),createdAt:new Date(Date.parse(stamp)-100000+i*1000).toISOString()}));
+ f.pane(history,true);
+ const region=f.host.querySelector<HTMLElement>('.chat-scroll-region')!;
+ await until(()=>region.scrollTop>1200&&region.scrollHeight-region.clientHeight-region.scrollTop<1,'Timeline starts at latest');
+ // Keep the modeled gesture on its own clock through the snapshot. Rendering
+ // the replacement timeline can itself take longer than the gesture window.
+ const originalClock=Object.getOwnPropertyDescriptor(performance,'now');
+ let sampleTime=performance.now();
+ performance.now=()=>sampleTime;
+ try{
+  const start=region.scrollTop;
+  const moved=Promise.withResolvers<void>();
+  const acknowledge=()=>{
+   if(region.scrollTop>=start-1)return;
+   region.removeEventListener('scroll',acknowledge);
+   moved.resolve();
+  };
+  region.addEventListener('scroll',acknowledge);
+  region.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));
+  region.scrollTop-=120;
+  await moved.promise;
+  sampleTime+=16;
+  const anchor=region.querySelector<HTMLElement>('#message-motion-5 .chat-message-body')!;
+  const offset=()=>anchor.getBoundingClientRect().top-region.getBoundingClientRect().top;
+  // Model the compositor advancing again before its scroll notification and a
+  // concurrent layout change below the new viewport but above the old anchor.
+  (region.firstElementChild as HTMLElement).style.paddingBottom='64px';
+  region.scrollTop+=offset()+20;
+  const before=offset();
+  f.pane(history.map((item,i)=>i===9?{...item,text:item.text+'\n\n'+('New body below the reader. '.repeat(400))}:item),true);
+  const drift=offset()-before;
+  assert(anchor.isConnected&&Math.abs(drift)<2,`The commit keeps the latest gesture position (${drift} CSS px)`);
+ }finally{
+  if(originalClock)Object.defineProperty(performance,'now',originalClock);
+  else Reflect.deleteProperty(performance,'now');
+ }
+
+ const latest=()=>f.host.querySelector<HTMLButtonElement>('[aria-label="Scroll to latest"]');
+ latest()!.click();
+ await until(()=>!latest()&&region.scrollHeight-region.clientHeight-region.scrollTop<=1,'The second gesture starts at latest');
+ const bottom=region.scrollTop;
+ // The first compositor sample acknowledges the gesture while still inside
+ // the one-pixel bottom tolerance. The next sample must enter reading mode.
+ region.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));
+ const firstSample=new Promise<void>(resolve=>region.addEventListener('scroll',()=>resolve(),{once:true}));
+ region.scrollTop=bottom-1;
+ await firstSample;
+ assert(!latest(),'A one-pixel move is still within the latest tolerance');
+ region.scrollTop=bottom-120;
+ await until(()=>Boolean(latest()),'The second sample enters the product reading mode');
+ assert(Math.abs(region.scrollTop-(bottom-120))<=1,
+  `The same gesture leaves the latest tolerance (${bottom} → ${region.scrollTop})`);
+
 });}
 
 export async function replyUnknownRunInvalidationRegression():Promise<void>{await fixture(async(f:any)=>{

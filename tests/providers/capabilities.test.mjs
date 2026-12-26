@@ -377,8 +377,7 @@ for (const terminal of ['missing identity', 'foreign identity', 'different start
     assert.equal(snapshots[0].providerTurnId, 'turn-a');
     assert.equal(snapshots[0].text, 'Exact final from A.');
     const completions = events.filter(event => event.type === 'turn_done');
-    assert.equal(completions.length, terminal === 'different started turn' ? 1 : 0);
-    assert.equal(completions.some(event => event.nativeFinalResult), false);
+    assert.equal(completions.length, 0, 'Only the accepted turn may settle the Run');
   });
 }
 

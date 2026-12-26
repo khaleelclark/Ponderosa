@@ -160,7 +160,7 @@ export function ConversationView({
   healthByAgentId: Map<string, AgentHealthDto>;
   projectAgents: AgentDto[];
   onOpenProject(): void;
-  onOpenProjectBrowser(): void;
+  onOpenProjectBrowser?(): void;
   onOpenAgent(
     agentId: string,
     view?: "technical" | "settings",
@@ -170,7 +170,7 @@ export function ConversationView({
   onOpenProviderError?(agentId: string, runId: string, activityId?: string): void;
   onAgentsDeleted(agentIds: string[]): void;
   onOpenReview?(agentId: string, executionId?: string): void;
-  onOpenBrowser(agentId: string, runId: string): void;
+  onOpenBrowser?(agentId: string, runId: string): void;
   onOpenFileActivity?(agentId: string, file: ResponseFileActivityDto): void;
   onNewAgent(master: ConversationDto, managerAgentId?: string): void;
   preferences: WorkspacePreferencesDto;
@@ -230,7 +230,7 @@ export function ConversationView({
       case "addAgents": setAddAgentsOpen(true); break;
       case "archive": setArchiveOpen(true); break;
       case "delete": setDeleteOpen(true); break;
-      case "browser": onOpenProjectBrowser(); break;
+      case "browser": onOpenProjectBrowser?.(); break;
     }
   };
   const continuedAction = useRef<ConversationHeaderAction>();
@@ -290,7 +290,7 @@ export function ConversationView({
   const activeBrowsers = useQuery({
     queryKey: queryKeys.agentBrowsers.conversation(conversation?.projectId, conversationId),
     queryFn: () => api.listActiveBrowserSessions(conversation!.projectId, conversationId),
-    enabled: Boolean(conversation?.projectId),
+    enabled: Boolean(onOpenBrowser && conversation?.projectId),
     retry: false,
     refetchInterval: 15_000,
   });
@@ -944,6 +944,7 @@ export function ConversationView({
         transcriptTitle={transcriptTitle}
         onOpenProject={onOpenProject}
         onAction={handleHeaderAction}
+        showBrowserAction={Boolean(onOpenProjectBrowser)}
         setActiveView={next => {
           setAgentWorkOpen(false);
           setActiveView(next);
@@ -1027,7 +1028,7 @@ export function ConversationView({
                     {olderError}
                   </Alert>
                 ) : null}
-                {(activeBrowsers.data ?? [])
+                {onOpenBrowser && (activeBrowsers.data ?? [])
                   .filter(session => conversationAgents.some(agent => agent.id === session.agentId))
                   .map(session => {
                     const agentTitle = conversationAgents.find(agent => agent.id === session.agentId)?.title ?? "Agent";

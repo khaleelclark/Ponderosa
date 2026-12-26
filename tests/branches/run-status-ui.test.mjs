@@ -10,7 +10,7 @@ const {beforeEntryFrontier,foreignReviewMatches,foreignReceiptMatches,readForeig
 const {BranchWorkspaceHeader}=await import('../../apps/web/src/components/branches/BranchWorkspaceHeader.tsx');
 const {BranchDirectoryStatus}=await import('../../apps/web/src/components/branches/BranchDirectoryStatus.tsx');
 const {SemanticStatusCircle}=await import('../../apps/web/src/components/SemanticStatus.tsx');
-const {MutationNotificationProvider}=await import('../../apps/web/src/components/MutationNotifications.tsx');
+const {WorkspaceTabBar}=await import('../../apps/web/src/components/WorkspaceFrame.tsx');
 const base={name:'Workflow',tab:'executions',published:true,dirty:false,onTab(){},onExport(){},onUpdate(){},onRename(){}};
 
 test('Run count presentation names each effective bucket, drops Pending and never guesses unknown as zero',()=>{
@@ -27,8 +27,12 @@ test('Executions owns the same run breakdown in the expanded and compact header'
  const tooltip=renderToStaticMarkup(tab.icon.props.title);for(const text of ['Running: 2','Waiting: 3','Queued: 4'])assert.ok(tooltip.includes(text));
  assert.equal(tab.description,'2 Running · 4 Queued · 3 Waiting');
  assert.equal(tab.icon.props.children.props.children[1].props.children.type,SemanticStatusCircle);
- const html=renderToStaticMarkup(React.createElement(MutationNotificationProvider,null,React.createElement(BranchWorkspaceHeader,props)));assert.match(html,/aria-description="2 Running · 4 Queued · 3 Waiting"/);assert.doesNotMatch(html,/Pending|active executions/);
- const unknown=renderToStaticMarkup(React.createElement(MutationNotificationProvider,null,React.createElement(BranchWorkspaceHeader,{...base,executionsUnavailable:true})));assert.match(unknown,/aria-description="Run status unavailable"/);assert.doesNotMatch(unknown,/0 Running/);
+ for(const density of ['full','icon']){
+  const render=props=>renderToStaticMarkup(React.createElement(WorkspaceTabBar,{...BranchWorkspaceHeader(props).props.children.props.tabs,density}));
+  const html=render(props);assert.match(html,/aria-description="2 Running · 4 Queued · 3 Waiting"/);assert.doesNotMatch(html,/Pending|active executions/);
+  const unknown=render({...base,executionsUnavailable:true});assert.match(unknown,/aria-description="Run status unavailable"/);assert.doesNotMatch(unknown,/0 Running/);
+  assert.match(render({...props,executionsUnavailable:true}),/aria-description="2 Running · 4 Queued · 3 Waiting · Updates delayed"/);
+ }
 });
 
 test('sidebar tooltip reuses the same count breakdown while retaining independent availability and intake',()=>{

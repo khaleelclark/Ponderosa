@@ -1,3 +1,4 @@
+import { managedBrowserDisabled } from "./browser-security.js";
 import { parseHostedResponse, type HostedResponseObservation, type HostedResponsePolicy } from "./guarded-hosted-response.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
@@ -135,6 +136,7 @@ export function registerGuardedHostedSubmit(
       }
     },
   }, async (request, reply) => {
+    if (manager.managedBrowserEnabled === false) return reply.code(503).send(managedBrowserDisabled);
     const body = object(request.body);
     if (body?.kind === "capabilities") return { assertions: "hosted-submit-controls-v1", observation: "hosted-response-v1" };
     if (!body || (body.kind !== "bind" && body.kind !== "submit") ||

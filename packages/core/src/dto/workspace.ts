@@ -54,10 +54,14 @@ export type PocketVoiceStatus =
 
 export interface WorkspacePreferencesDto {
   assistantTimeZone?: string;
+  /** Effective installation policy. Older servers omit this read-only field. */
+  managedBrowserEnabled?: boolean;
   /** Operator opt-in for Computer Use on this Engine host. */
   computerUseEnabled?: boolean;
   /** Explicit operator consent to capture and control the signed-in Mac desktop. */
   computerUseMacDesktopAllowed?: boolean;
+  /** Explicit permission to browse with the Playwright connector, scoped to a single Chat. */
+  playwrightBrowsingChats?: string[];
   /** Installation-wide, operator-set Codex MCP approvals. */
   connectedToolApprovals?: import("../capability-policy.js").ConnectedToolApproval[];
   /** Absent Agent entries inherit their Chat's notification mode. */
@@ -264,7 +268,7 @@ export interface UploadedOperatorAvatarDto {
   url: string;
 }
 
-export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt" | "pocketVoiceAvailable" | "pocketVoiceStatus">> & {
+export type UpdateWorkspacePreferencesRequest = Partial<Omit<WorkspacePreferencesDto, "revision" | "updatedAt" | "pocketVoiceAvailable" | "pocketVoiceStatus" | "managedBrowserEnabled">> & {
   /** Required compare-and-swap revision when replacing folder preferences. */
   projectFoldersRevision?: number;
   chatFoldersRevision?: number;
@@ -749,7 +753,7 @@ export interface DecisionDto {
     }>;
   } | {
     kind: "assistant_branch_lifecycle";
-    action: "enable" | "delete";
+    action: "enable" | "delete" | "review_saved_result";
     branchId: string;
     assistantEpoch: number;
     reviewHash: string;
@@ -1209,6 +1213,12 @@ export interface ReadinessDto {
   /** Exact deployed source revision captured when this daemon started. */
   revision: string;
   canAcceptWork: boolean;
+  /** Optional browser diagnostics are independent of ordinary work readiness. */
+  managedBrowser?: {
+    mode: "on" | "off";
+    source: "default" | "environment";
+    availability: "disabled" | "configured" | "recovering" | "unavailable";
+  };
   networkSecurity: NetworkSecurityPostureDto;
   /** Durable API intake remains available while deployment draining pauses
    * provider leasing. */

@@ -434,12 +434,25 @@ for(const update of ['description','schema'])test(`Claude retained tools survive
   const accepted=store.acceptedProviderSessionInput(agent.id),saved=structuredClone(accepted.sourceManifest.normalRuntimeContract.dynamicTools);
   if(update==='description')tool.description+=' Controlled description update.';else tool.inputSchema={...tool.inputSchema,properties:{...tool.inputSchema.properties,ui025_optional_note:{type:'string'}}};
   await f.reopen();await f.send(agent.id,'Continue only the remaining objective.');
-  const old=await until(async()=>{const rows=await userFrames(native);return rows.length>=2?rows:undefined;},'old contract handoff',15000);
+  const acknowledged=store.sqlite.prepare(`SELECT r.id FROM scheduler_prompt_injections i
+    JOIN scheduler_runs r ON r.id=i.run_id
+    WHERE r.agent_id=? AND r.provider_session_id=? AND i.provider_turn_id=? AND i.kind='turn' AND i.state='acknowledged'`);
+  // A native user frame is logged before Claude echoes it and the host accepts it.
+  const confirmedInput=(index,label)=>until(async()=>{
+   const rows=await userFrames(native),input=rows[index];
+   const run=input&&acknowledged.get(agent.id,input.session,input.frame.uuid);
+   return run?{rows,runId:run.id}:undefined;
+  },label,15000);
+  const {rows:old}=await confirmedInput(1,'old contract handoff');
   assert.equal(old[1].session,old[0].session);assert(!prompt(old[1]).includes('Continue only the remaining objective.'));
   await native.answer('Earlier research is complete; the remaining objective is open.');
-  const next=await until(async()=>{const rows=await userFrames(native);return rows.length>=3?rows:undefined;},'new contract confirmation',15000);assert.notEqual(next[2].session,old[0].session);
-  await native.answer('Continuity context received.');const final=await until(async()=>{const rows=await userFrames(native);return rows.length>=4?rows:undefined;},'new task exactly once',15000);assert.equal(final.length,4);assert.equal(final[3].session,next[2].session);assert(prompt(final[3]).includes('Continue only the remaining objective.'));
-  await native.answer('Remaining work completed.');await f.settled(agent.id);
+  const {rows:next}=await confirmedInput(2,'new contract confirmation');assert.notEqual(next[2].session,old[0].session);
+  await native.answer('Continuity context received.');
+  const {rows:final,runId}=await confirmedInput(3,'new task exactly once');
+  assert.equal(final.length,4);assert.equal(final[3].session,next[2].session);assert(prompt(final[3]).includes('Continue only the remaining objective.'));
+  const previous=(await f.detail(agent.id)).runs.filter(run=>run.id!==runId).map(run=>run.id);
+  await native.answer('Remaining work completed.');await f.settled(agent.id,previous);
+  assert.equal((await userFrames(native)).length,4,'settlement does not replay any phase');
   assert.deepEqual(store.getProviderInput(accepted.executionId,true).sourceManifest.normalRuntimeContract.dynamicTools,saved,'Old packet is never restamped');
   assert.deepEqual(store.acceptedProviderSessionInput(agent.id).sourceManifest.normalRuntimeContract.dynamicTools.find(value=>value.name===tool.name),tool);
   assert.equal(f.ok(await f.api('GET','/api/notifications')).items.some(item=>item.agentId===agent.id&&['attention','urgent'].includes(item.severity)),false,'Automatic release transition is quiet');

@@ -808,10 +808,12 @@ export function registerBranchRoutes(app: FastifyInstance, context: { dataDir?:s
   const savedResultPath='/api/branch-executions/:id/steps/:stepExecutionId/saved-result';
   app.get<{Params:{id:string;stepExecutionId:string}}>(savedResultPath,(request)=>{
     const {id,stepExecutionId}=request.params;
-    const saved=branches.savedResultCandidate(id,stepExecutionId);
-    if(!saved)return {available:false};
+    const inspected=branches.inspectOperatorSavedResult(id,stepExecutionId);
+    if(!inspected)return {available:false};
+    const {saved,completionBlockedReason,reason}=inspected;
     const {sourceRunId,text,outputHash}=saved;
-    return {available:true,sourceRunId,text,outputHash,...(!saved.canComplete?{canComplete:false}: {})};
+    return {available:true,sourceRunId,text,outputHash,
+      ...(completionBlockedReason?{canComplete:false}: {}),...(reason?{reason}: {})};
   });
   app.post<{Params:{id:string;stepExecutionId:string};Body:unknown}>(savedResultPath,(request,reply)=>{
     try{

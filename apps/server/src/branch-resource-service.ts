@@ -3,8 +3,9 @@ import {ExpertCaptureHeldBeforeStart} from './expert-source-capture-outcome.js';
 import {decodePortableArtifactData} from "./agent-package-codec.js";
 import {EXECUTION_ARCHIVE_MEDIA_TYPE,validateExecutionArchive} from "./portable-execution-archive.js";
 import {describeBranchDeletionFailure} from './branch-deletion-diagnostics.js';
+import {MemorySourceMutationHold} from './memory-source-mutations.js';
 import {isMemoryCleanupHold} from './local-memory-authority.js';
-import {issuedCaptureRetryBudget,generationHistoricalSelections,readBranchExpertCopy,requireGenerationExitDeletionReady} from '@ponderosa/agents';
+import {EXPERT_FINAL_RETRY_STATUS,EXPERT_FINAL_UNKNOWN_STATUS,SourceCaptureChangedError,sourceMutationState,issuedCaptureRetryBudget,generationHistoricalSelections,readBranchExpertCopy,requireGenerationExitDeletionReady} from '@ponderosa/agents';
 import type {BranchPackageEngine} from './routes/agent-packages.js';
 import type {ChatCreator} from "./routes/projects.js";
 import {createHash} from 'node:crypto';
@@ -16,6 +17,7 @@ export type BranchTemplateImporter = (input: BranchResourceProvision, hooks: {
   plan(agentIds: string[],creationOperationId?:string): void | Promise<void>; commit(result: ImportAgentPackageResponse): void;
   transaction?(operation:()=>void):void;
 }, signal: AbortSignal) => Promise<void>;
+type CleanupResource = ReturnType<BranchStore['resourceCleanupCandidates']>[number];
 const IMPORT_DEADLINE_MS = 5 * 60 * 1000;
 /** Existing tracked template imports, driven only by the existing scheduler cycle. */
 export class BranchResourceService {
@@ -61,11 +63,32 @@ export class BranchResourceService {
     this.requireFinalWorkingFolders(await this.packages.readCheckpoint(retained.receipt));
     this.branches.requireFinalResourceCaptureFence(executionId,stepId,key);
   }
+  private requireExpertRetirement(resource:CleanupResource,expectedAttemptId:string):void {
+    const expert=readBranchExpertCopy(this.store.sqlite,resource.executionId,resource.stepExecutionId);
+    if(expert?.state!=='active'||expert.attemptId!==expectedAttemptId)throw Error('Expert final retirement ownership changed');
+    const source=expert.finalSnapshotSource;
+    if(!expert.copyChatId||!expert.copyProjectId||resource.chatId!==expert.copyChatId||
+      source?.intent.resourceGeneration!==resource.generation||
+      stableJson([...resource.agentIds].sort())!==stableJson(source.agentIds)||
+      !this.branches.resourceCanRetire(resource.stepExecutionId,resource.agentIds)||!this.idle(resource.agentIds))
+      throw Error('Expert final retirement ownership changed');
+    this.verifyExpertFinalCustody(expert.copyChatId,expert.copyProjectId);
+  }
+  private expertFinalDeferred(resource:CleanupResource):boolean {
+    const expert=readBranchExpertCopy(this.store.sqlite,resource.executionId,resource.stepExecutionId);
+    const retry=expert?.state==='active'&&!expert.finalSnapshotReceipt?expert.finalSnapshotRetry:undefined;
+    if(!retry||expert?.finalSnapshotSource?.sourceChatId!==resource.chatId||
+      expert?.finalSnapshotSource?.intent.resourceGeneration!==resource.generation)return false;
+    if(retry.reason==='writer_unknown')return sourceMutationState().uncertainWriters>0;
+    return Date.now()<retry.notBefore;
+  }
   /** Fence a completed expert, retain its exact full context, then permit deletion. */
-  private async captureExpertFinal(resource:{executionId:string;stepExecutionId:string;agentIds:string[]}):Promise<boolean>{
+  private async captureExpertFinal(resource:CleanupResource):Promise<boolean>{
     const expert=readBranchExpertCopy(this.store.sqlite,resource.executionId,resource.stepExecutionId);
     if(!expert||expert.state!=='active')return true;
     if(!this.packages)throw Error('Expert final context custody unavailable; cleanup held');
+    if(expert.finalSnapshotReceipt&&expert.finalVerifiedSha256===expert.finalSnapshotReceipt.sha256)return true;
+    if(this.stopped)return false;
     const fence=this.branches.fenceExpertCopyFinal(resource.stepExecutionId,resource.agentIds);
     this.branches.cancelResourceWork(resource.stepExecutionId);
     if(!this.generationExitDrain)throw Error('Observed expert provider drain unavailable; cleanup held');
@@ -84,22 +107,46 @@ export class BranchResourceService {
     };
     assertFinal();
     const source=this.branches.reserveExpertFinal(resource.executionId,resource.stepExecutionId,resource.agentIds,fence.sha256);
-    const current=readBranchExpertCopy(this.store.sqlite,resource.executionId,resource.stepExecutionId);
+    const readCurrent=()=>readBranchExpertCopy(this.store.sqlite,resource.executionId,resource.stepExecutionId);
+    const current=readCurrent();
+    const ownsAttempt=()=>{const current=readCurrent();return current?.finalSnapshotSource?.checkpointId===source.checkpointId&&!current.finalSnapshotReceipt;};
     if(!current)throw Error('Expert final capture receipt unavailable');
     if(!current.finalSnapshotReceipt){
-      const status=await this.packages.inspectCheckpoint(source);assertFinal();
+      const status=await this.packages.inspectCheckpoint(source);
+      if(!ownsAttempt())return false;
+      assertFinal();
       if(status.state==='failed'&&status.reason==='source_changed'){
         this.branches.retryExpertFinal(resource.executionId,resource.stepExecutionId,source);return false;
       }
-      if(status.state!=='missing')throw Error(`Temporary agent copy final context custody ${status.state}; cleanup held for review`);
-      try{
-        await this.packages.captureCheckpoint(source,receipt=>{assertFinal();this.branches.sealExpertFinal(resource.executionId,resource.stepExecutionId,receipt);},
-          {wholeWorkingFolder:true,expertFinal:assertFinal,omitMemory:!expert.consent?.copySourceMemory});
+      const mutation=sourceMutationState();
+      if(mutation.uncertainWriters||mutation.activeWriters){
+        this.branches.retryExpertFinal(resource.executionId,resource.stepExecutionId,source,mutation.uncertainWriters?'writer_unknown':'writer_pending');
+        return false;
+      }
+      if(status.state==='retained'||status.state==='capturing'){
+        this.packages.reconcileExpertFinal(source,status.state,()=>{
+          assertFinal();
+          this.branches.retryExpertFinal(resource.executionId,resource.stepExecutionId,source,'interrupted');
+        });
+        return false;
+      }else if(status.state!=='missing')throw Error(`Temporary agent copy final context custody ${status.state}; cleanup held for review`);
+      else try{
+        const admit=()=>{
+          if(this.stopped||!ownsAttempt())
+            throw new SourceCaptureChangedError();
+          assertFinal();
+        };
+        await this.packages.captureCheckpoint(source,receipt=>{admit();this.branches.sealExpertFinal(resource.executionId,resource.stepExecutionId,receipt);},
+          {wholeWorkingFolder:true,expertFinal:admit,omitMemory:!expert.consent?.copySourceMemory});
       }catch(error){
-        if(error instanceof Error&&error.name==='SourceCaptureChangedError'){
+        if(error instanceof MemorySourceMutationHold||error instanceof Error&&error.name==='SourceCaptureChangedError'){
           const failed=await this.packages.inspectCheckpoint(source);
+          if(!ownsAttempt())return false;
           if(failed.state==='failed'&&failed.reason==='source_changed'){
             this.branches.retryExpertFinal(resource.executionId,resource.stepExecutionId,source);return false;
+          }
+          if(failed.state==='missing'){
+            this.branches.retryExpertFinal(resource.executionId,resource.stepExecutionId,source,error instanceof MemorySourceMutationHold?'memory_unknown':sourceMutationState().uncertainWriters?'writer_unknown':'writer_pending');return false;
           }
         }
         throw error;
@@ -107,7 +154,10 @@ export class BranchResourceService {
     }
     const retained=readBranchExpertCopy(this.store.sqlite,resource.executionId,resource.stepExecutionId)?.finalSnapshotReceipt;
     if(!retained)throw Error('Expert final context receipt unavailable; cleanup held');
-    const portable=await this.packages.readCheckpoint(retained);assertFinal();
+    if(this.stopped)return false;
+    const portable=await this.packages.readCheckpoint(retained);
+    if(this.stopped)return false;
+    assertFinal();
     this.requireFinalWorkingFolders(portable);
     if(portable.agents.some(agent=>agent.workingFolder?.excludedPaths.length))throw Error('Temporary agent copy working files were excluded from final custody; cleanup held');
     if(expert.consent?.copySourceMemory&&!portable.memory?.length)throw Error('Temporary agent copy final memory is unavailable; cleanup held');
@@ -177,7 +227,7 @@ export class BranchResourceService {
   private importController?: AbortController;
   private stopped = false;
   constructor(private readonly branches: BranchStore, private readonly store: AgentStore,
-    private readonly deleteAgents: (agentIds: string[]) => Promise<void>, private readonly createChat: ChatCreator,
+    private readonly deleteAgents: (agentIds: string[],requireCurrentOwner?:()=>void) => Promise<void>, private readonly createChat: ChatCreator,
     private readonly deleteChat: (chatId: string) => Promise<void>) {}
   get custodyLifecycle(){return this.branches.custodyLifecycle;}
   setImporter(importer: BranchTemplateImporter): void { this.importer = importer; }
@@ -569,6 +619,9 @@ export class BranchResourceService {
       const held=this.store.sqlite.prepare('SELECT r.error,(SELECT error FROM branch_retirement_errors WHERE resource_id=r.chat_id) retirement_error FROM branch_resources r WHERE r.step_execution_id=?').get(resource.stepExecutionId) as {error:string|null;retirement_error:string|null}|undefined;
       if(isMemoryCleanupHold(held?.error)||isMemoryCleanupHold(held?.retirement_error))continue;
       try {
+        // A final retry already has the exact generation intake fence. Leave the
+        // resource available to later scheduler passes without dispatching cleanup.
+        if(this.expertFinalDeferred(resource))continue;
         const capture=this.branches.resourceCaptureJournal(resource.stepExecutionId);
         await this.captureFinalPackage(resource.executionId,resource.stepExecutionId,false);
         if(capture?.state==='capturing'&&!this.branches.resourceCaptureAbandoned(resource.stepExecutionId)||this.branches.issuedResourceCapturePending(resource.stepExecutionId))continue;
@@ -577,14 +630,20 @@ export class BranchResourceService {
         await this.captureGenerationExitBeforeCleanup(resource.stepExecutionId);
         await this.captureFinalExitBeforeCleanup(resource.stepExecutionId);
         if (!this.branches.resourceCanRetire(resource.stepExecutionId,resource.agentIds) || !this.idle(resource.agentIds)) continue;
+        if(this.expertFinalDeferred(resource))continue;
+        const expert=readBranchExpertCopy(this.store.sqlite,resource.executionId,resource.stepExecutionId);
         if(!await this.captureExpertFinal(resource))continue;
-        if (!this.branches.resourceCanRetire(resource.stepExecutionId,resource.agentIds) || !this.idle(resource.agentIds)) continue;
-        await this.deleteAgents(resource.agentIds);
+        if(this.stopped||!this.branches.resourceCanRetire(resource.stepExecutionId,resource.agentIds)||!this.idle(resource.agentIds))continue;
+        const requireCurrentOwner=expert?.state==='active'?()=>this.requireExpertRetirement(resource,expert.attemptId):undefined;
+        requireCurrentOwner?.();
+        await this.deleteAgents(resource.agentIds,requireCurrentOwner);
         if(this.branches.finalResourceExitRequired(resource.stepExecutionId)){await this.verifyFinalPackage(resource.executionId,resource.stepExecutionId);this.branches.requireFinalResourceFrontier(resource.executionId,resource.stepExecutionId);}
         if (!this.branches.resourceCanRetire(resource.stepExecutionId,resource.agentIds) || !this.idle(resource.agentIds)) continue;
         for (const id of resource.agentIds) {
           if (this.store.sqlite.prepare('SELECT 1 FROM provider_process_authority WHERE agent_id=?').get(id)) throw new Error('Provider process cleanup remains pending');
         }
+        if(this.stopped)continue;
+        requireCurrentOwner?.();
         if (resource.chatId) {
           const chat = this.store.getConversation(resource.chatId);
           if (chat && (chat.branchId !== resource.branchId || chat.executionId !== resource.executionId)) throw new Error('Temporary Chat ownership changed');
@@ -594,8 +653,13 @@ export class BranchResourceService {
         }
         // The shared deletion authority has observed process and private-state cleanup.
         // The final SQLite check still rejects new members or an obsolete generation.
+        requireCurrentOwner?.();
         this.branches.resourceRetired(resource.stepExecutionId,undefined,BRANCH_RESOURCE_RETIREMENT_ACTION_PROVENANCE);
-      } catch(error) { this.branches.resourceCleanupError(resource.stepExecutionId,describeBranchDeletionFailure(error,'resource')); }
+      } catch(error) {
+        if(this.store.sqlite.prepare('SELECT 1 FROM branch_resources WHERE step_execution_id=? AND execution_id=? AND generation=? AND chat_id IS ?')
+          .get(resource.stepExecutionId,resource.executionId,resource.generation,resource.chatId??null))
+          this.branches.resourceCleanupError(resource.stepExecutionId,describeBranchDeletionFailure(error,'resource'));
+      }
     }
     for (const context of this.branches.resourceContextCleanupCandidates()) {
       const held=this.store.sqlite.prepare('SELECT error FROM branch_retirement_errors WHERE resource_id=?').get(context.chatId) as {error:string}|undefined;
@@ -639,6 +703,14 @@ export class BranchResourceService {
   async shutdownErrors():Promise<Error[]>{
     const held:string[]=[];
     for(const proof of this.branches.expertPreflightHolds())if(await this.provenHeldPreflight(proof))held.push(proof.stepExecutionId);
+    const retries=this.store.sqlite.prepare('SELECT execution_id,step_execution_id,error FROM branch_resources WHERE error IN (?,?)').all(EXPERT_FINAL_RETRY_STATUS,EXPERT_FINAL_UNKNOWN_STATUS) as Array<{execution_id:string;step_execution_id:string;error:string}>;
+    for(const retry of retries){
+      const expert=readBranchExpertCopy(this.store.sqlite,retry.execution_id,retry.step_execution_id);
+      if(expert?.state!=='active'||!expert.finalSnapshotRetry||expert.finalSnapshotReceipt)continue;
+      const unknown=expert.finalSnapshotRetry.reason==='writer_unknown';
+      if(unknown?(retry.error===EXPERT_FINAL_UNKNOWN_STATUS&&!sourceMutationState().uncertainWriters):retry.error===EXPERT_FINAL_RETRY_STATUS)
+        held.push(retry.step_execution_id);
+    }
     // Other resource rows and every retirement/capture/operation error remain.
     return this.branches.resourceErrors(held);
   }

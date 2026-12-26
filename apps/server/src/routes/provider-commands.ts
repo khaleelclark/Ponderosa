@@ -1,7 +1,7 @@
 import { assistantMemoryRetirements } from "../assistant-memory-retirement.js";
 import { branchAdmissionHoldsAgent } from "@ponderosa/agents";
 import { localMemoryFor } from "../local-memory.js";
-import { hasKnownRetainedMemory } from "../context-transition-admission.js";
+import { hasKnownRetainedMemory, independentProviderSwitchInput, retiredBrowserHistoryIsComplete, settingsTransitionTarget, transitionFingerprint, transitionSystemPrompt } from "../context-transition-admission.js";
 import { chatArchiveBlocksAgent } from "@ponderosa/agents";
 import { registerNativeHistoryRoutes } from "./native-history.js";
 import { NativeHistoryAuthority } from "../native-history-authority.js";
@@ -9,17 +9,19 @@ import { registerNativeTaskRoutes } from "./native-tasks.js";
 import { registerSourceEffectRoutes } from "./source-effects.js";
 import { registerNativeControlRoutes } from "./native-controls.js";
 import { registerContextRecoveryRoutes } from "./context-recovery.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { runtimePromptCompatibilityHash } from "../prompts.js";
 import type {
   CancelAgentRunRequest,
   CancelAgentRunResponse,
   EngineCapabilities,
   ModelOption,
   ProviderUsageStateDto,
+  ProviderContextRecoveryRequest,
   RuntimeProcessHandle,
   RuntimeSession,
 } from "@ponderosa/core";
-import { publicProviderFailure, runtimeRestrictions } from "@ponderosa/core";
+import { filterRuntimeToolsForCapabilities, PONDEROSA_HISTORY_TOOL, publicProviderFailure, runtimeRestrictions } from "@ponderosa/core";
 import {
   CapabilityPolicyStore,
   canonicalRefreshPolicySha256,
@@ -32,6 +34,7 @@ import {
   type WorkspaceStore,
 } from "@ponderosa/agents";
 import type { FastifyInstance } from "fastify";
+import { CodexAdapter } from "@ponderosa/engines";
 import type {
   ActiveRun,
   CapabilityDiscoveryAuthority,
@@ -43,6 +46,16 @@ import {
   RetainedNativeAuthenticationError,
   assertRetainedNativeAuthentication,
   concreteRuntimeSelection,
+  assistantToolsEnabled,
+  communicationV3SessionPrompt,
+  computerUseToolEnabled,
+  effectiveConnectedToolApprovals,
+  effectiveProviderToolHash,
+  providerDynamicTools,
+  providerToolContractHash,
+  settingsHandoffContractHash,
+  runtimeToolsRequireManagedBrowser,
+  retainedRuntimeTools,
 } from "../runtime-selection.js";
 import type { ServerContext } from "../server-context.js";
 import type { ProviderProcessAuthority } from "../provider-process-authority.js";
@@ -70,6 +83,7 @@ import { registerAgentRunHistoryRoute } from "./agent-audit.js";
 
 export type ContextRecoveryOperation={id:string;controller:AbortController;stopped?:boolean;stopCleanup?:Promise<void>;phase:"native"|"draining"|"cleanup_pending"};
 interface ProviderCommandRoutesContext {
+  opts?: Pick<import("../app-contracts.js").CreateServerOptions, "managedBrowserPolicy" | "allowedImportRoots">;
   contextRecoveryMaintenance: {reconcile():Promise<void>;recovering(agentId:string):boolean};
   activeContextRecoveries: Map<string,ContextRecoveryOperation>;
   engineAuthStatuses: import("../engine-auth-cache.js").EngineAuthStatusCache;
@@ -194,12 +208,17 @@ export function registerProviderCommandRoutes(
     return isClosed() || !project || deletingAgentIds.has(agentId) || deletingProjectIds.has(project.id);
   } });
 
+const retiredBrowserContract = (contract: import("@ponderosa/core").RetainedNormalRuntimeContract | undefined) =>
+  context.opts?.managedBrowserPolicy?.mode === "off" && contract &&
+  (!Array.isArray(contract.dynamicTools) || runtimeToolsRequireManagedBrowser(contract.dynamicTools));
+const retiredBrowserMessage = "Managed browsing is disabled on this installation. The saved provider contract remains available for review.";
 const assertRetainedCommand = (agentId: string, session?: RuntimeSession, expectedExecutionId?: string) => {
   if (branchAdmissionHoldsAgent(store.sqlite, agentId)) throw new Error("Branch admission is held by the host");
   const agent = store.getAgent(agentId);
   const saved = store.resumeSessionState(agentId);
   const packet = store.acceptedProviderSessionInput(agentId);
   const contract = packet?.sourceManifest.schemaVersion === 3 ? packet.sourceManifest.normalRuntimeContract : undefined;
+  if (retiredBrowserContract(contract)) throw new Error(retiredBrowserMessage);
   if (!agent || !saved || assistantMemoryRetirements(store,agentId,saved.sessionId).length || !contract || contract.contractHash !== saved.toolContractHash ||
       contract.engineId !== agent.activeEngine || agent.workingCopy.state !== "ready" ||
       contract.workingCopyId !== agent.workingCopy.id || contract.cwd !== agent.workingCopy.rootPath ||
@@ -251,6 +270,7 @@ const recoveryContext:Parameters<typeof registerContextRecoveryRoutes>[1]={store
         contract.workingCopyId!==agent.workingCopy.id||contract.cwd!==agent.workingCopy.rootPath||agent.workingCopy.state!=="ready")
       return {kind:"context_unavailable",message:"The exact saved session or working folder is unavailable. Review Agent activity and settings before recovery."};
     const source=recovery?.sourceRunId??store.uncertainProviderContextRecoveryBoundary(agentId)?.sourceRunId;
+    if (retiredBrowserContract(contract)) return {kind:"context_unavailable",message:retiredBrowserMessage};
     if(!retainedPermissionsMatch(agentId,agent.activeEngine,contract,source))
       return {kind:"access_changed",message:"Agent access changed since the interrupted session. Review its access settings before continuing."};
     try{assertRetainedNativeAuthentication(contract,engineAuthStatuses.snapshot(agent.activeEngine));}
@@ -327,7 +347,7 @@ const recoveryContext:Parameters<typeof registerContextRecoveryRoutes>[1]={store
     const contract = packet?.sourceManifest.schemaVersion === 3 ? packet.sourceManifest.normalRuntimeContract : undefined;
     // Legacy unknown sessions cannot be reconstructed from hashes or authored Chat.
     if (!engine?.adapter.openSession || !contract || packet?.exactSystemPrompt === undefined ||
-        contract.contractHash !== recovery.toolContractHash || contract.engineId !== agent.activeEngine ||
+        contract.contractHash !== recovery.toolContractHash || contract.engineId !== agent.activeEngine || retiredBrowserContract(contract) ||
         !retainedPermissionsMatch(agent.id,agent.activeEngine,contract,recovery.sourceRunId)) return;
     const project = store.getChatContext(agent.conversationId);
     if (!project || project.id !== recovery.projectId) return;
@@ -574,6 +594,65 @@ async function prepareDeliveryContextRetry(
   };
 }
 
+/** Read the old contract as evidence only. Neither its tools nor its provider
+ * session is used by canonical reconstruction. */
+async function retiredBrowserReconstructionProof(recovery:ProviderContextRecoveryRequest) {
+  const opts=context.opts;
+  const agent=store.getAgent(recovery.agentId);
+  const project=agent&&store.getChatContext(agent.conversationId);
+  const frozen=recovery.progress?.retiredBrowserReconstruction;
+  const packet=frozen ? store.getProviderInput(frozen.packetId,true) : store.acceptedProviderSessionInput(recovery.agentId,true);
+  const contract=packet?.sourceManifest.schemaVersion===3?packet.sourceManifest.normalRuntimeContract:undefined;
+  if(opts?.managedBrowserPolicy?.mode!=='off'||!agent||!project||!packet?.exactSystemPrompt||!contract||
+     agent.activeEngine!=='codex'||contract.engineId!==agent.activeEngine||project.id!==recovery.projectId||
+     recovery.scopeKey!==`conversation:${agent.conversationId}` || agent.workingCopy.state!=='ready'||
+     contract.workingCopyId!==agent.workingCopy.id||contract.cwd!==agent.workingCopy.rootPath||
+     contract.contractHash!==recovery.toolContractHash||!Array.isArray(contract.dynamicTools)||
+     !runtimeToolsRequireManagedBrowser(contract.dynamicTools)||
+     !retainedPermissionsMatch(agent.id,agent.activeEngine,contract,recovery.sourceRunId))return;
+  // A retired browser is the only permitted difference. Require an exact
+  // accepted packet and an acknowledged opening before relying on its history.
+  if(!store.sqlite.prepare(`SELECT 1 FROM scheduler_runs r JOIN scheduler_prompt_injections i
+        ON i.run_id=r.id AND i.kind='turn' AND i.state='acknowledged'
+      WHERE r.id=? AND r.agent_id=? AND r.project_id=? AND r.scope_key=? AND r.provider_session_id=?
+      AND r.fencing_token<=?`).get(packet.executionId,agent.id,project.id,recovery.scopeKey,recovery.providerSessionId,recovery.sourceFence))return;
+  const adapter=engines.get('codex')?.adapter;
+  if(!adapter || Object.getPrototypeOf(adapter)!==CodexAdapter.prototype || Object.hasOwn(adapter,'openSession'))return;
+  const authorized=coordinationV3.contextRecovery.pendingMaintenanceInputIds(recovery);
+  const activationId=frozen?.activationId??authorized.find(id=>independentProviderSwitchInput(store,agent,id));
+  if(!activationId||!authorized.includes(activationId)||!independentProviderSwitchInput(store,agent,activationId))return;
+  const entry=store.sqlite.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(activationId) as {payload_json:string};
+  const prefs=workspace.getPreferences();
+  if(prefs.providerAvailability.codex===false)return;
+  const {targetModel,targetEffort,targetSpeed}=settingsTransitionTarget(agent,project,adapter,prefs,
+    context.cachedModelOptions(adapter,project.id),JSON.parse(entry.payload_json).dispatch);
+  if(!targetModel||targetModel!==contract.model||targetEffort!==contract.effort||targetSpeed!==(contract.speed??'standard'))return;
+  const memory=localMemoryFor(app);
+  const origin=store.providerSessionOriginRunId(agent.id,recovery.providerSessionId)??packet.executionId;
+  if(hasKnownRetainedMemory(store,agent.id,origin,recovery.sourceRunId,recovery.providerSessionId)||
+     memory?.legacyPossibleGlobalRevocation(agent.id,agent.conversationId,origin))return;
+  const policy=new CapabilityPolicyStore(store.sqlite).resolveForAgent(agent.id);
+  const restrictions=runtimeRestrictions(policy,'codex');
+  const approvals=effectiveConnectedToolApprovals('codex',prefs.connectedToolApprovals,restrictions);
+  const tools=(off:boolean)=>filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(memory),
+    computerUseToolEnabled(prefs,'codex'),assistantToolsEnabled(prefs,agent.id),off),PONDEROSA_HISTORY_TOOL],policy);
+  if(JSON.stringify(tools(false))!==JSON.stringify(retainedRuntimeTools(contract)))return;
+  const hash=(off:boolean)=>effectiveProviderToolHash(providerToolContractHash(tools(off),communicationV3SessionPrompt(off)),
+    Boolean(policy.restrictedCapabilityIds.length),restrictions,approvals);
+  const oldHash=settingsHandoffContractHash(contract,hash(false),createHash('sha256').update(packet.exactSystemPrompt).digest('hex'),
+    recovery.scopeKey,contract.contractHash);
+  if(oldHash!==contract.contractHash)return;
+  const fingerprint=()=>transitionFingerprint({app,opts,store,workspace,engineAuthStatuses},project.id,agent.id,activationId);
+  const before=fingerprint();
+  const authCurrent=engineAuthStatuses.captureAuthentication('codex');
+  const oldPrompt=await transitionSystemPrompt(agent,project,prefs,opts,false);
+  if(runtimePromptCompatibilityHash(oldPrompt)!==runtimePromptCompatibilityHash(packet.exactSystemPrompt))return;
+  const targetPromptHash=runtimePromptCompatibilityHash(await transitionSystemPrompt(agent,project,prefs,opts,true));
+  if(before!==fingerprint()||!authCurrent())return;
+  assertRetainedNativeAuthentication(contract,engineAuthStatuses.snapshot('codex'));
+  return {activationId,packetId:packet.executionId,targetHash:hash(true),targetPromptHash};
+}
+
 // A bounded native attempt without usable telemetry cannot repair itself by
 // polling. Reserve the exact canonical boundary once, then retire its generation.
 const reconstructRecovery=async(recovery:import("@ponderosa/core").ProviderContextRecoveryRequest)=>{
@@ -582,13 +661,20 @@ const reconstructRecovery=async(recovery:import("@ponderosa/core").ProviderConte
   const release=workingCopies.beginUse(agentId);
   const operation:ContextRecoveryOperation={id:recovery.id,controller:new AbortController(),phase:"draining"};
   activeContextRecoveries.set(agentId,operation);activeAgentProviderCommands.add(agentId);
+  const retiredBrowser=recovery.progress?.retiredBrowserReconstruction;
+  const verifyRetirement=async(current:ProviderContextRecoveryRequest)=>{
+    if(retiredBrowser && JSON.stringify(await retiredBrowserReconstructionProof(current))!==JSON.stringify(retiredBrowser))
+      throw new ContextRecoveryConflictError('Retired browser contract or independent input changed');
+  };
   const assertCurrent=()=>{
     const current=coordinationV3.contextRecovery.active(agentId),agent=store.getAgent(agentId);
     if(!agent||current?.id!==recovery.id||isClosed()||operation.stopped||deletingAgentIds.has(agentId)||deletingProjectIds.has(recovery.projectId)||
       activeRuns.has(agentId)||coordinationV3.activeAgentRun(agentId)||
-      workspace.listDecisions({projectId:recovery.projectId,agentId,status:"pending"}).length||recoveryContext.blocker?.(agentId))
+      workspace.listDecisions({projectId:recovery.projectId,agentId,status:"pending"}).length||(!retiredBrowser&&recoveryContext.blocker?.(agentId)))
       throw new ContextRecoveryConflictError('Canonical recovery access or active owner changed');
     coordinationV3.contextRecovery.assertReconstruction(agentId,recovery.id,current.progress?.reconstructionRolloverId);
+    if (retiredBrowser && !retiredBrowserHistoryIsComplete(store,coordinationV3,current))
+      throw new ContextRecoveryConflictError('Earlier provider input has incomplete source proof for browser retirement');
     return {agent,current};
   };
   try {
@@ -597,6 +683,8 @@ const reconstructRecovery=async(recovery:import("@ponderosa/core").ProviderConte
     if(!project||project.id!==recovery.projectId)throw new ContextRecoveryConflictError('Recovery project changed');
     const copy=await workingCopies.resolve(agent,project);
     workingCopies.assertRunAdmission(agentId,copy);
+    ({agent,current}=assertCurrent());
+    await verifyRetirement(current);
     ({agent,current}=assertCurrent());
     if(copy.id!==agent.workingCopy.id||copy.rootPath!==agent.workingCopy.rootPath)throw new ContextRecoveryConflictError('Recovery working folder changed');
     let assertMemoryCurrent: (() => void) | undefined;
@@ -627,6 +715,7 @@ const reconstructRecovery=async(recovery:import("@ponderosa/core").ProviderConte
       throw new ContextRecoveryConflictError('Old recovery runtime cleanup remains pending');
     // Restart-recovered children may have no in-memory session wrapper.
     await providerProcessAuthority.terminateAgents(new Set([agentId]),'canonical recovery generation retirement');
+    await verifyRetirement(assertCurrent().current);
     store.sqlite.transaction(()=>{
       assertCurrent();
       assertMemoryCurrent?.();
@@ -659,6 +748,7 @@ context.contextRecoveryMaintenance.recovering=agentId=>{
 };
 
 // The scheduler owns lifecycle maintenance; a browser never starts or polls it.
+const coldRecoveryAuthChecks = new Set<string>();
 context.contextRecoveryMaintenance.reconcile=async()=>{
   if(isClosed())return;
   let candidates:{agent_id:string}[];
@@ -691,6 +781,27 @@ context.contextRecoveryMaintenance.reconcile=async()=>{
     if(!recovery||recovery.state!=='unsupported_fenced')continue;
     const progress=recovery.progress;
     if(progress?.nextMaintenanceAt&&Date.parse(progress.nextMaintenanceAt)>Date.now())continue;
+    const canRetireBrowser=context.opts?.managedBrowserPolicy?.mode==='off' && agent.activeEngine==='codex' &&
+      !progress?.nativeInvoked && !progress?.deliveryRetryActivationId &&
+      coordinationV3.contextRecovery.hasPendingMaintenanceInput(recovery);
+    const retained=canRetireBrowser&&!progress?.reconstructionRolloverId?store.acceptedProviderSessionInput(agentId,true):undefined;
+    const retainedContract=retained?.sourceManifest.schemaVersion===3?retained.sourceManifest.normalRuntimeContract:undefined;
+    if(canRetireBrowser && (progress?.retiredBrowserReconstruction || retiredBrowserContract(retainedContract))) {
+      if(workspace.listDecisions({projectId:agent.projectId,agentId,status:'pending'}).length)continue;
+      const engine=engines.get(agent.activeEngine);
+      if(engine?.authStatus&&!engineAuthStatuses.snapshot(agent.activeEngine).observedAt&&!coldRecoveryAuthChecks.has(agent.activeEngine)){
+        coldRecoveryAuthChecks.add(agent.activeEngine);
+        await engineAuthStatuses.read(agent.activeEngine,engine.authStatus);
+      }
+      if(!progress?.retiredBrowserReconstruction){
+        const proof=await retiredBrowserReconstructionProof(recovery);
+        if(!proof || !retiredBrowserHistoryIsComplete(store,coordinationV3,recovery))continue;
+        coordinationV3.contextRecovery.reserveRetiredBrowserReconstruction(agentId,recovery.id,proof);
+        recovery=coordinationV3.contextRecovery.active(agentId)!;
+      }
+      await reconstructRecovery(recovery);
+      continue;
+    }
     const pendingInput=coordinationV3.contextRecovery.hasPendingMaintenanceInput(recovery);
     if(progress?.deliveryRetryActivationId){
       if(progress.phase!=='reserved'||(progress.maintenanceAttempts??0)>=3||recoveryContext.blocker?.(agentId)||
@@ -700,7 +811,19 @@ context.contextRecoveryMaintenance.reconcile=async()=>{
     }
     if(!pendingInput&&!progress?.automaticMaintenance&&!progress?.reconstructionRolloverId&&providerProcessAuthority.count({agentId})===0)continue;
     if(!pendingInput&&!progress?.nativeInvoked)continue;
-    if(recoveryContext.blocker?.(agentId)||workspace.listDecisions({projectId:agent.projectId,agentId,status:"pending"}).length)continue;
+    if(workspace.listDecisions({projectId:agent.projectId,agentId,status:"pending"}).length)continue;
+    let blocker=recoveryContext.blocker?.(agentId);
+    const engine=engines.get(agent.activeEngine);
+    if(blocker?.kind==='authentication' && engine?.authStatus &&
+      (progress?.nativeInvoked || progress?.reconstructionRolloverId || progress?.phase==='context_accepted') &&
+      !engineAuthStatuses.snapshot(agent.activeEngine).observedAt && !coldRecoveryAuthChecks.has(agent.activeEngine)) {
+      // Restart drops the in-memory auth observation. Let existing durable work
+      // obtain one current observation without repeatedly probing a genuine hold.
+      coldRecoveryAuthChecks.add(agent.activeEngine);
+      await engineAuthStatuses.read(agent.activeEngine,engine.authStatus);
+      blocker=recoveryContext.blocker?.(agentId);
+    }
+    if(blocker)continue;
     const canCompact=pendingInput && canStartStoppedMaintenance && recovery.sourceRunId===stopped?.executionId &&
       recovery.id===coordinationV3.contextRecovery.byKey(agentId,`maintenance:${recovery.sourceRunId}:${recovery.sourceFence}`)?.id &&
       (!progress || ['reserved','drained'].includes(progress.phase)) && (progress?.maintenanceAttempts??0)<3;
@@ -992,6 +1115,11 @@ app.post<{ Params: { id: string }; Body: { name?: string; argumentsText?: string
       } catch (error) {
         return reply.code(409).send(publicProviderCommandFailure(error));
       }
+    }
+    if (context.opts?.managedBrowserPolicy?.mode === "off") {
+      const accepted = store.acceptedProviderSessionInput(agent.id);
+      if (accepted?.sourceManifest.schemaVersion === 3 && retiredBrowserContract(accepted.sourceManifest.normalRuntimeContract))
+        return reply.code(503).send({ code: "managed_browser_disabled", error: retiredBrowserMessage });
     }
     const invoke = async (session: RuntimeSession, retainedInvocation = true): Promise<{ catalog: EngineCapabilities; message?: string; outcome?: "completed" | "failed" | "outcome_unknown"; goal?: import("@ponderosa/core").NativeGoalSnapshot | null; goalCleared?: boolean }> => {
       const retainedExecutionId = retainedInvocation ? assertRetainedCommand(agent.id, session) : undefined;

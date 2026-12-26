@@ -7,6 +7,7 @@ import {randomUUID} from 'node:crypto';
 import Database from 'better-sqlite3';
 import {AgentStore, CoordinationV3Store} from '@ponderosa/agents';
 import {createAgentEventService} from '../../apps/server/dist/agent-event-service.js';
+import {createCommunicationJournal} from '../../apps/server/dist/communication-journal.js';
 import {createCommunicationProjectionReconciler} from '../../apps/server/dist/communication-projection-reconciler.js';
 import {materializeRequestUpdateCommunication, requestUpdateCommunicationEventId} from '../../apps/server/dist/request-update-communication.js';
 import {withFixture, until, fixtureTestOptions as options} from '../shared/fixture.mjs';
@@ -15,6 +16,29 @@ const quiet = detail => !detail.coordinationV3.activeRun &&
   !detail.runs.some(run => ['running','preparing'].includes(run.status)) &&
   !detail.coordinationV3.activations.some(a => ['pending','retry_pending','leased','attached'].includes(a.state));
 const reconciliation = (f, chat) => f.api('GET', `/api/projects/${chat.projectId}/communication-reconciliation`);
+
+async function settleCompletedHandoff(f, manager, worker, managerSession) {
+  const final = 'The controlled worker result has been integrated.';
+  // The result callback inherits the initiating user's final-reply obligation.
+  f.plans.set(manager.id, [{output: false, run: async session => {
+    f.ok(await f.tool(session, 'ponderosa_message', {
+      intent: 'direct_to_user', text: final, taskDelivery: 'final',
+    }));
+  }}]);
+  f.sessions.get(worker.id).finish();
+  managerSession.finish();
+  await until(async () => quiet(await f.detail(manager.id)) && quiet(await f.detail(worker.id)),
+    'owned work settled after the final handoff');
+  const detail = await f.detail(manager.id);
+  assert.equal(detail.messages.filter(message => message.text === final).length, 1);
+  assert.equal(f.turns.filter(turn => turn.agentId === manager.id).length, 2);
+  assert.equal(f.turns.filter(turn => turn.agentId === worker.id).length, 1);
+  const activations = detail.coordinationV3.activations;
+  assert.deepEqual(activations.filter(activation => activation.kind === 'coordination_outcome')
+    .map(activation => activation.state), ['consumed']);
+  assert.equal(activations.some(activation => activation.kind === 'required_reply_recovery'), false);
+}
+
 
 const recoveryCases=['replay','restart'].flatMap(recover=>[0,1,2,3,'team-metadata','author-metadata','peer-metadata'].map(after=>[recover,after,'codex']));
 recoveryCases.push(['replay','author-metadata','claude'], ['restart','author-metadata','claude']);
@@ -73,7 +97,9 @@ for (const [recover,after,engine] of recoveryCases) {
       assert.equal(again.recovering,undefined);
       // Readiness reads the cached diagnostic. Do not mask stale drift by
       // calling the explicit reconciliation GET before this assertion.
+      const readinessStarted = performance.now();
       await until(async()=>(await f.api('GET','/api/ready')).body.checks.communicationMigration.ok,'replay refreshes cached projection readiness');
+      t.diagnostic(`Readiness converged ${Math.round(performance.now() - readinessStarted)} ms after replay`);
       const afterReplay=[await f.detail(manager.id),await f.detail(worker.id)];
       for(let i=0;i<2;i++) {
         assert.deepEqual(afterReplay[i].runs.map(r=>r.id),before[i].runs.map(r=>r.id));
@@ -81,11 +107,13 @@ for (const [recover,after,engine] of recoveryCases) {
         assert.deepEqual(afterReplay[i].coordinationV3.activations,before[i].coordinationV3.activations);
       }
     } else {
-      f.plans.set(manager.id,[{output:false,run:async()=>{}}]);
-      f.sessions.get(worker.id).finish();managerSession.finish();
-      await until(async()=>quiet(await f.detail(manager.id))&&quiet(await f.detail(worker.id)),'owned work settled before restart');
+      await settleCompletedHandoff(f, manager, worker, managerSession);
+      assert.equal((await reconciliation(f,chat)).body.missingProjectionMetadataEventIds.includes(eventId),after!==3,
+        'the durable projection cut is still present before restart');
       const before=[await f.detail(manager.id),await f.detail(worker.id)];
       await f.reopen();
+      await until(async()=>(await f.api('GET','/api/ready')).body.checks.communicationMigration.ok,
+        'startup verifies repaired metadata without a diagnostic read');
       await until(async()=>(await reconciliation(f,chat)).body.ok,'startup completed passive metadata repair');
       const afterRestart=[await f.detail(manager.id),await f.detail(worker.id)];
       for(let i=0;i<2;i++) {
@@ -363,7 +391,31 @@ test('a no-op passive replay refreshes cached drift after a completed metadata w
   let replay;try{replay=f.ok(await f.tool(f.sessions.get(worker.id),'ponderosa_update_request',update));}
   finally{AgentStore.prototype.ensureCommunicationProjectionLedger=originalLedger;}
   assert.equal(replay.replayed,true);assert.equal(replay.recovering,undefined);
+  const readinessStarted = performance.now();
   await until(async()=>(await cachedMigration()).ok,'a true no-op replay refreshes cached drift without a diagnostic GET');
+  t.diagnostic(`Readiness converged ${Math.round(performance.now() - readinessStarted)} ms after no-op replay`);
+  await settleCompletedHandoff(f, manager, worker, managerSession);
+  await until(async () => (await cachedMigration()).ok, 'readiness verified after all work settled');
+  const reconcile = ownedStore.reconcileCommunicationEventsCooperatively;
+  let idleVerifications = 0;
+  ownedStore.reconcileCommunicationEventsCooperatively = function(...args) {
+    idleVerifications++;
+    return reconcile.apply(this, args);
+  };
+  const idleStarted = performance.now();
+  const cpuStarted = process.cpuUsage();
+  try {
+    await new Promise(resolve => setTimeout(resolve, 350));
+    assert.equal(idleVerifications, 0, 'idle Server does no background projection verification after the queue drains');
+  } finally {
+    delete ownedStore.reconcileCommunicationEventsCooperatively;
+  }
+  const cpuUsed = process.cpuUsage(cpuStarted);
+  t.diagnostic(JSON.stringify({
+    idleServerMs: Math.round(performance.now() - idleStarted),
+    idleServerCpuMicroseconds: cpuUsed.user + cpuUsed.system,
+    idleProjectionVerifications: idleVerifications,
+  }));
 }));
 
 test('private streamed Request first insert binds exact source/Run/fence without changing replay identity',options,async t=>{
@@ -610,4 +662,114 @@ test('canonical 15,000-point reports hand off once with authorized Team Chat and
     storeFactory: root => store = new AgentStore(root),
     ...(mountReportViews ? {webDist: new URL('../../apps/web/dist/', import.meta.url).pathname} : {}),
   });
+});
+
+test('communication verification coalesces dirty Projects, retries failures and becomes idle', options, async t => {
+  const attempts = [];
+  const errors = [];
+  let invalidateDuringRead = true;
+  let projectReads = 0;
+  let invalidatedReport;
+  const healthy = {ok: true};
+  const drift = {ok: false};
+  const journal = createCommunicationJournal({
+    store: {
+      getProject() {
+        projectReads++;
+        return {};
+      },
+      async reconcileCommunicationEventsCooperatively(projectId) {
+        attempts.push({projectId, at: performance.now()});
+        if (projectId === 'busy' && invalidateDuringRead) {
+          invalidateDuringRead = false;
+          journal.scheduleCommunicationReconciliation(projectId);
+          return drift;
+        }
+        if (projectId === 'retry' && errors.length === 0) {
+          invalidatedReport = journal.communicationReconciliation.get('busy');
+          throw Error('Controlled verification failure');
+        }
+        return projectId === 'drift' ? drift : healthy;
+      },
+    },
+    logReconciliationError: (projectId, error) => errors.push({projectId, error: error.message}),
+  });
+  t.after(journal.stopCommunicationReconciliation);
+  const started = performance.now();
+  for (let i = 0; i < 100; i++) journal.scheduleCommunicationReconciliation('busy');
+  journal.scheduleCommunicationReconciliation('retry');
+  journal.scheduleCommunicationReconciliation('drift');
+  assert.equal(journal.dirtyCommunicationProjects.size, 3);
+  assert.equal(projectReads, 0);
+  journal.startCommunicationReconciliation();
+  await until(() => journal.communicationReconciliation.get('retry')?.report === healthy,
+    'failed verification retried without another write');
+  assert.deepEqual(invalidatedReport, {state: 'pending'});
+  assert.deepEqual(errors, [{projectId: 'retry', error: 'Controlled verification failure'}]);
+  assert.deepEqual(attempts.map(attempt => attempt.projectId), ['busy', 'retry', 'drift', 'busy', 'retry']);
+  assert.equal(journal.communicationReconciliation.get('busy')?.report, healthy);
+  assert.equal(journal.communicationReconciliation.get('drift')?.report, drift);
+  assert.equal(journal.dirtyCommunicationProjects.size, 0);
+  const readsAfterDrain = projectReads;
+  const idleStarted = performance.now();
+  const cpuStarted = process.cpuUsage();
+  await new Promise(resolve => setTimeout(resolve, 350));
+  const idleCpu = process.cpuUsage(cpuStarted);
+  assert.equal(projectReads, readsAfterDrain, 'no verification database reads once drained');
+  t.diagnostic(JSON.stringify({
+    burstQueueDepth: 3,
+    verificationAttempts: attempts.map(({projectId, at}) => ({projectId, delayMs: Math.round(at - started)})),
+    idleMs: Math.round(performance.now() - idleStarted),
+    idleProcessCpuMicroseconds: idleCpu.user + idleCpu.system,
+    idleProjectReads: projectReads - readsAfterDrain,
+  }));
+  journal.scheduleCommunicationReconciliation('busy');
+  journal.stopCommunicationReconciliation();
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(projectReads, readsAfterDrain, 'shutdown cancels the outstanding background verification');
+});
+
+test('a stale verification cannot publish after redirty, deletion, or shutdown', options, async t => {
+  const stale = {ok: false};
+  const current = {ok: true};
+  const present = new Set(['redirty', 'delete', 'stop']);
+  let pendingRead;
+  const journal = createCommunicationJournal({
+    store: {
+      getProject: id => present.has(id) ? {id} : undefined,
+      async reconcileCommunicationEventsCooperatively(id, isCurrent) {
+        if (pendingRead) return current;
+        const read = Promise.withResolvers();
+        pendingRead = {id, isCurrent, resolve: read.resolve};
+        return read.promise;
+      },
+    },
+    logReconciliationError: (_id, error) => assert.fail(error),
+  });
+  t.after(journal.stopCommunicationReconciliation);
+  journal.startCommunicationReconciliation();
+  journal.scheduleCommunicationReconciliation('redirty');
+  await until(() => pendingRead?.id === 'redirty', 'first verification in flight');
+  journal.scheduleCommunicationReconciliation('redirty');
+  assert.equal(pendingRead.isCurrent(), false);
+  pendingRead.resolve(stale);
+  await until(() => journal.communicationReconciliation.get('redirty')?.report === current,
+    'new generation owns verified evidence');
+  pendingRead = undefined;
+  journal.scheduleCommunicationReconciliation('delete');
+  await until(() => pendingRead?.id === 'delete', 'Project deletion verification in flight');
+  present.delete('delete');
+  journal.communicationReconciliation.delete('delete');
+  journal.dirtyCommunicationProjects.delete('delete');
+  assert.equal(pendingRead.isCurrent(), false);
+  pendingRead.resolve(stale);
+  pendingRead = undefined;
+  journal.scheduleCommunicationReconciliation('stop');
+  await until(() => pendingRead?.id === 'stop', 'shutdown verification in flight');
+  journal.stopCommunicationReconciliation();
+  assert.equal(pendingRead.isCurrent(), false);
+  pendingRead.resolve(stale);
+  await until(() => journal.dirtyCommunicationProjects.has('stop'), 'aborted verification remains pending');
+  assert.equal(journal.communicationReconciliation.has('delete'), false);
+  assert.deepEqual(journal.communicationReconciliation.get('stop'), {state: 'pending'});
 });

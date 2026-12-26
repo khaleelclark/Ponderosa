@@ -1,5 +1,5 @@
 import {WorkspaceQueryError,WorkspaceQueryErrors} from "../WorkspaceQueryError";
-import {workspaceRead} from "../../workspaceAvailability";
+import {retryableWorkspaceReadFailure,workspaceRead} from "../../workspaceAvailability";
 import {OutputAgentDesignation} from '../OutputAgentDesignation';
 import {markWorkspaceResourceUsed} from "../../workspaceRecency";
 import {normalizeResetPages,uniqueBy} from "../../collections";
@@ -22,7 +22,7 @@ import {requestCollectionPage} from '../../api/real';
 import type {ProjectRoute} from '../../routeRegistry';
 import type {Route} from '../../routing';
 import {ProjectShell} from '../ProjectShell';
-import {ProjectBrowserContext,consumeProjectBrowserRequest,type ProjectBrowserRequest} from '../ProjectBrowserContext';
+import {ProjectBrowserContext,consumeProjectBrowserRequest,useManagedBrowserOff,type ProjectBrowserRequest} from '../ProjectBrowserContext';
 import {WorkspaceReadOnlyContext} from '../WorkspaceReadOnlyContext';
 import {ApiRequestError} from '../../api/types';
 import {AgentCreateSurface} from '../AgentCreateDialog';
@@ -43,7 +43,7 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  const linkedOwner=standalone||diagnostic||Boolean(branchRoute.attentionId);
  const routeAgentId=route&&'agentId'in route?route.agentId:undefined;
  const routedAgent=useRoutedAgent(routeAgentId,standalone);
- const exactAgent=!routedAgent.isError&&routedAgent.data?.agent.id===routeAgentId?routedAgent.data?.agent:undefined;
+ const exactAgent=(!routedAgent.isError||retryableWorkspaceReadFailure(routedAgent.error))&&routedAgent.data?.agent.id===routeAgentId?routedAgent.data?.agent:undefined;
  const originatingChatId=route?.kind==='agent'&&route.chatReturn?.conversationId===branchRoute.chatId?branchRoute.chatId:undefined;
  const chatId=linkedOwner?branchRoute.chatId??'':(route&&'conversationId'in route?route.conversationId:undefined)??originatingChatId??(routeAgentId?exactAgent?.conversationId:branchRoute.chatId)??'';
  const setRoute=(workspace:ProjectRoute|undefined,replace=false)=>onNavigate({...branchRoute,attentionId:undefined,workspace},replace);
@@ -63,17 +63,20 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
  const owner=useBranchChatOwner(chatId||undefined);
  const listedChat=chats.data?.find(c=>c.id===chatId);
  const ownerMatches=!(owner.error instanceof ApiRequestError&&[404,410].includes(owner.error.status))&&owner.data?.id===chatId&&owner.data.branchId===branchId&&(owner.data.executionId??undefined)===(executionId??undefined);
- const linkedOwnerMatches=!owner.isError&&ownerMatches&&owner.data?.projectId===route?.projectId&&
+ // A failed background read does not revoke the exact cached Chat owner.
+ const linkedOwnerMatches=(!owner.isError||retryableWorkspaceReadFailure(owner.error))&&ownerMatches&&owner.data?.projectId===route?.projectId&&
   (!routeAgentId||exactAgent?.conversationId===chatId&&exactAgent.projectId===route?.projectId);
  const chat=linkedOwner?(linkedOwnerMatches?owner.data:undefined):listedChat??(ownerMatches?owner.data:undefined);
  const projectId=standalone?route?.projectId:chat?.projectId;
  const project=useRoutedProject(projectId);
+ const projectReadable=!standalone||!project.isError||retryableWorkspaceReadFailure(project.error);
  const preferences=useWorkspacePreferences(undefined,standalone),preferenceWriter=useWorkspacePreferencesWriter();
+ const managedBrowserOff=useManagedBrowserOff(preferences.data?.managedBrowserEnabled);
  useEffect(()=>{if(!branchRoute.creationKey&&!routeAgentId&&!chatId&&chats.data?.length===1){const c=chats.data[0]!;openChat(c.id,c.projectId,true)}},[chatId,chats.data,branchRoute.creationKey,routeAgentId]);
  useEffect(()=>{const context=owner.data,targetExecution=context?.executionId??undefined;if(!linkedOwner&&!owner.isError&&!branchRoute.creationKey&&chatId&&context?.id===chatId&&context.branchId&&(context.branchId!==branchId||targetExecution!==(executionId??undefined)||branchRoute.chatId!==context.id||route?.projectId&&route.projectId!==context.projectId))onNavigate({...branchRoute,branchId:context.branchId,tab:'chats',executionId:targetExecution,chatId:context.id,workspace:route?.kind==='agent'||route?.kind==='projectWork'||route?.kind==='conversation'
   ? {...route,projectId:context.projectId,...('conversationId' in route?{conversationId:context.id}:{})}
   :route?.projectId===context.projectId?route:{kind:'conversation',projectId:context.projectId,conversationId:context.id}},true)},[branchId,chatId,executionId,owner.data,branchRoute.chatId,branchRoute.creationKey,route,linkedOwner,owner.isError]);
- const missingRead=routeAgentId&&!exactAgent?workspaceRead(`agent:${routeAgentId}`,"Agent",routedAgent,false):chatId&&!chat?workspaceRead(`chat:${chatId}`,"Chat",owner,false):chat&&!project.data?workspaceRead(`project:${chat.projectId}`,"Project",project,false):chat&&!preferences.data?workspaceRead("workspace","Preferences",preferences,false):undefined;
+ const missingRead=routeAgentId&&!exactAgent?workspaceRead(`agent:${routeAgentId}`,"Agent",routedAgent,false):chatId&&!chat?workspaceRead(`chat:${chatId}`,"Chat",owner,false):chat&&(!project.data||!projectReadable)?workspaceRead(`project:${chat.projectId}`,"Project",project,false):chat&&!preferences.data?workspaceRead("workspace","Preferences",preferences,false):undefined;
  const creationOwner={product:'branches' as const,branchId};
  const creationAttempts=readCreationAttempts();
  const pendingAttempt=creationAttempts.find(item=>isOrdinaryPendingChatAttempt(item,creationOwner));
@@ -136,8 +139,8 @@ export function BranchChats({branchId,engines,executionId,branchRoute,onNavigate
   {chats.isSuccess&&!chats.data?.length&&<Typography color="text.secondary">{executionId?'No temporary Chats. See Persistent Chats for standing Agents.':'No persistent Chats. Script-only workflows need none.'}</Typography>}
   {chats.isSuccess&&(chats.data?.length??0)>1&&!chatId&&<Typography color="text.secondary">Choose a Chat to inspect or work with its Agents.</Typography>}
   {owner.data?.branchId&&(owner.data.branchId!==branchId||(owner.data.executionId??undefined)!==(executionId??undefined))&&<Typography>Opening the Chat’s owning workflow execution…</Typography>}
-  {chat&&project.data&&(!standalone||!project.isError)&&preferences.data&&<>
-   <Box sx={{flex:1,minHeight:0,minWidth:0,display:'flex',flexDirection:'column',overflow:'hidden'}}><WorkspaceReadOnlyContext.Provider value={Boolean(executionId)||diagnostic}><ProjectBrowserContext.Provider value={{projectId:chat.projectId,open:url=>{setBrowserRequest({url,requestId:++browserRequestSequence.current});setRoute({kind:'browser',projectId:chat.projectId,conversationId:chat.id})},openAgent:(agentId,runId)=>setRoute({kind:'browser',projectId:chat.projectId,agentId,runId})}}><ResourceSettingsContext.Provider value={executionId?{}:{render:(kind,id)=><>{kind==='agent'&&<OutputAgentDesignation agentId={id}/>}<CapabilityPolicyEditor key={`${kind}:${id}`} scopeKind={kind} onDirtyChange={setCapabilityDirty} endpoint={`/api/branches/${branchId}/${kind==='chat'?'chats':'agents'}/${id}/capabilities`}/></>,confirmClose:()=>!capabilityDirty||guard(()=>{})}}><PrimaryHeaderActionsScope><ProjectShell directConversation={standalone} conversationTitleControl={composedChatTitle?<Box sx={{flex:1,minWidth:0,py:.5}}>{chatPicker}</Box>:undefined} projectId={chat.projectId} project={project.data} route={scopedWorkspaceRoute!} browserOverlayHost={browserOverlayHost} browserOverlay={browserOverlay} onCloseBrowserOverlay={onCloseBrowserOverlay} engines={engines} preferences={preferences.data}
+  {chat&&project.data&&projectReadable&&preferences.data&&<>
+   <Box sx={{flex:1,minHeight:0,minWidth:0,display:'flex',flexDirection:'column',overflow:'hidden'}}><WorkspaceReadOnlyContext.Provider value={Boolean(executionId)||diagnostic}><ProjectBrowserContext.Provider value={{projectId:chat.projectId,managedBrowserOff,open:url=>{if(managedBrowserOff)return;setBrowserRequest({url,requestId:++browserRequestSequence.current});setRoute({kind:'browser',projectId:chat.projectId,conversationId:chat.id})},openAgent:(agentId,runId)=>{if(!managedBrowserOff)setRoute({kind:'browser',projectId:chat.projectId,agentId,runId})}}}><ResourceSettingsContext.Provider value={executionId?{}:{render:(kind,id)=><>{kind==='agent'&&<OutputAgentDesignation agentId={id}/>}<CapabilityPolicyEditor key={`${kind}:${id}`} scopeKind={kind} onDirtyChange={setCapabilityDirty} endpoint={`/api/branches/${branchId}/${kind==='chat'?'chats':'agents'}/${id}/capabilities`}/></>,confirmClose:()=>!capabilityDirty||guard(()=>{})}}><PrimaryHeaderActionsScope><ProjectShell directConversation={standalone} conversationTitleControl={composedChatTitle?<Box sx={{flex:1,minWidth:0,py:.5}}>{chatPicker}</Box>:undefined} projectId={chat.projectId} project={project.data} route={scopedWorkspaceRoute!} browserOverlayHost={browserOverlayHost} browserOverlay={browserOverlay} onCloseBrowserOverlay={onCloseBrowserOverlay} engines={engines} preferences={preferences.data}
     onPreferences={patch=>{void preferenceWriter.enqueueAndWait(patch).catch((e:Error)=>setError(e.message))}}
     decisionReviewAction={<BranchNotifications presentation="button" label="View Decision"/>}
     browserRequest={browserRequest} onBrowserRequestHandled={id=>setBrowserRequest(current=>consumeProjectBrowserRequest(current,id))}

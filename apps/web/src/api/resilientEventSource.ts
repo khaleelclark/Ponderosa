@@ -14,7 +14,7 @@ interface ResilientEventSourceOptions {
   onError?(event: Event): void;
   /** EventSource hides HTTP error headers. A bounded read-only probe can observe
    * a shared 429 Retry-After before reconnecting. */
-  probeRateLimit?(): Promise<void>;
+  probeRateLimit?(signal: AbortSignal): Promise<void>;
   reconnectCooldownMs?(): number;
   initialReconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
@@ -38,7 +38,7 @@ export function createResilientEventSource(
   let silenceTimer: ReturnType<typeof setTimeout> | undefined;
   let reconnectDelay = initialDelay;
   let openedAt: number | undefined;
-  let probing = false;
+  let probe: AbortController | undefined;
   const visible = () => typeof document === "undefined" || document.visibilityState === "visible";
   const offline = () => typeof navigator !== "undefined" && navigator.onLine === false;
 
@@ -50,17 +50,25 @@ export function createResilientEventSource(
   const disconnect = (current: EventSource, event: Event): void => {
     if (stopped || source !== current) return;
     clearSilenceTimer();
-    options.onError?.(event);
     source = undefined;
     current.close();
-    probing = true;
-    void (!offline() ? options.probeRateLimit?.() ?? Promise.resolve() : Promise.resolve())
-      .catch(() => undefined)
-      .then(() => { probing = false; scheduleReconnect(); });
+    options.onError?.(event);
+    if (stopped) return;
+    if (offline() || !options.probeRateLimit) {
+      scheduleReconnect();
+      return;
+    }
+    const request = new AbortController();
+    probe = request;
+    void options.probeRateLimit(request.signal).catch(() => undefined).then(() => {
+      if (probe !== request) return;
+      probe = undefined;
+      scheduleReconnect();
+    });
   };
 
   const scheduleReconnect = (): void => {
-    if (stopped || source || probing || reconnectTimer || offline()) return;
+    if (stopped || source || probe || reconnectTimer || offline()) return;
     const delay = Math.max(reconnectDelay, options.reconnectCooldownMs?.() ?? 0);
     reconnectDelay = Math.min(reconnectDelay * 2, maxDelay);
     reconnectTimer = setTimeout(() => {
@@ -103,15 +111,25 @@ export function createResilientEventSource(
     options.configure(nextSource, () => !stopped && source === nextSource);
   };
 
+  let wasVisible = visible();
   const resume = () => {
-    if (!visible()) { clearSilenceTimer(); openedAt = undefined; return; }
+    const isVisible = visible();
+    if (wasVisible === isVisible) return;
+    wasVisible = isVisible;
+    if (!isVisible) { clearSilenceTimer(); openedAt = undefined; return; }
     // Keep useful hidden streams running. On return, a new status/replay from
     // the saved cursor validates transport continuity instead of trusting a
     // socket that the OS may have suspended. The existing loop owns retries.
     if (source) disconnect(source, new Event("error"));
     else scheduleReconnect();
   };
-  const wentOffline = () => { if (source) disconnect(source, new Event("error")); };
+  const wentOffline = () => {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+    probe?.abort();
+    probe = undefined;
+    if (source) disconnect(source, new Event("error"));
+  };
   const wentOnline = () => scheduleReconnect();
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", resume);
   if (typeof window !== "undefined") {
@@ -124,6 +142,8 @@ export function createResilientEventSource(
     close() {
       stopped = true;
       clearSilenceTimer();
+      probe?.abort();
+      probe = undefined;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
       source?.close();

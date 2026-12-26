@@ -18,7 +18,6 @@ import { ApiRequestError } from "./api/types";
 import {useWorkspaceSidebarNavigation} from "./components/useWorkspaceSidebarState";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { WorkspaceErrorBoundary } from "./components/WorkspaceErrorBoundary";
-import { WorkspaceConnectionNotice } from "./components/WorkspaceConnectionNotice";
 import { WorkspaceRefreshProvider } from "./components/WorkspaceRefreshContext";
 import { WorkspaceConnectionProvider } from "./components/WorkspaceConnectionContext";
 import {
@@ -61,6 +60,7 @@ import {
 import {
   consumeProjectBrowserRequest,
   ProjectBrowserContext,
+  useManagedBrowserOff,
   type ProjectBrowserRequest,
 } from "./components/ProjectBrowserContext";
 import { BrowserWorkspaceHost } from "./components/browser/BrowserWorkspaceHost";
@@ -223,6 +223,9 @@ export default function App({
   });
   const enginesQuery = useEngines();
   const preferencesQuery = useWorkspacePreferences(preferencesWriter.current);
+  const managedBrowserChecking = !preferencesQuery.data && !preferencesQuery.isError;
+  const policyOff = useManagedBrowserOff(preferencesQuery.data?.managedBrowserEnabled);
+  const managedBrowserOff = !preferencesQuery.data || policyOff;
   const notificationsQuery = useNotifications(assistantRoute ? 15_000 : false);
   const triggerPushCleanup = useRef<() => void>(() => undefined);
   const projectOrder = preferencesQuery.data?.projectOrder ?? [];
@@ -571,8 +574,14 @@ export default function App({
       ...(context?.managerAgentId ? { managerAgentId: context.managerAgentId } : {}),
     });
   };
+  useEffect(() => {
+    if (!managedBrowserOff) return;
+    setBrowserPanelProjectId(undefined);
+    setProjectBrowserRequest(undefined);
+    setBrowserDockWidth(0);
+  }, [managedBrowserOff]);
   const openProjectBrowser = (url?: string) => {
-    if (!selectedProjectId) return;
+    if (managedBrowserOff || !selectedProjectId) return;
     setBrowserPanelAgent(undefined);
     // Capture the initiating Chat once. Later navigation must not retarget an
     // open panel or discard a link opened from its Agent's detail view.
@@ -622,8 +631,8 @@ export default function App({
   return (
     <WorkspaceRefreshProvider connection={workspaceConnection}>
     <ProjectBrowserContext.Provider
-      value={{ projectId: selectedProjectId, open: openProjectBrowser, openAgent: (id, runId) => {
-        if (!selectedProjectId) return;
+      value={{ projectId: selectedProjectId, managedBrowserOff, managedBrowserChecking, open: openProjectBrowser, openAgent: (id, runId) => {
+        if (managedBrowserOff || !selectedProjectId) return;
         setProjectBrowserRequest(undefined);
         setBrowserPanelConversationId(undefined);
         setBrowserPanelAgent({ id, runId });
@@ -764,12 +773,9 @@ export default function App({
               <WorkspaceConnectionProvider value={workspaceConnection}>
               <PrimaryHeaderActionsProvider
                 suppressChrome={route.kind === "assistant"}
-                workspaceStatus={<>
-                  {route.kind !== "assistant" && <WorkspaceConnectionNotice connection={workspaceConnection} hasSavedData={projectsQuery.data !== undefined && enginesQuery.data !== undefined} />}
-                  <ChatCreationRecovery key={JSON.stringify(route)}
+                creationRecovery={<ChatCreationRecovery key={JSON.stringify(route)}
                     activeCreationKey={route.kind === "create" && route.resource === "chat" ? route.creationKey : undefined}
-                    onCreated={(projectId, conversationId, continuation) => navigateWorkspace({ kind: "conversation", projectId, conversationId, ...continuation })} />
-                </>}
+                    onCreated={(projectId, conversationId, continuation) => navigateWorkspace({ kind: "conversation", projectId, conversationId, ...continuation })} />}
                 preferredProvider={defaultUsageProvider}
                 onOpenProviderSettings={() =>
                   navigateWorkspace({ kind: "settings", section: "providers" })
@@ -941,7 +947,7 @@ export default function App({
           onOpenSettings={openSettings}
         />
         </Box>
-        {browserPanelProjectId ? <BrowserWorkspaceHost
+        {!managedBrowserOff && browserPanelProjectId ? <BrowserWorkspaceHost
           projectId={browserPanelProjectId}
           conversationId={browserPanelConversationId}
           projects={projects}

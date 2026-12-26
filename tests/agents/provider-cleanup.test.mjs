@@ -7,8 +7,7 @@ import { fixture, withFixture, until, fixtureTestOptions as options } from '../s
 // failure injection targets a reusable root rather than normal zero-idle eviction.
 process.env.PONDEROSA_MAX_IDLE_RUNTIME_SESSIONS = '4';
 test('checks 39, 95: failed native provider cleanup blocks compact replacement, retries the same owned root and permits later work only after its observed exit', options, async t => {
-  let store, blockedSession, refuse = false, refusedCloses = 0,release;
-  const recoveryGate=new Promise(resolve=>release=resolve);
+  let store, blockedSession, refuse = false, refusedCloses = 0;
   await withFixture(t, async f => {
     try {
       const chat = await f.createChat('Failed provider cleanup boundary');
@@ -50,34 +49,26 @@ test('checks 39, 95: failed native provider cleanup blocks compact replacement, 
         assert.equal(old.isAlive(), false);
         assert.notEqual(session,old,'Later work uses a distinct process/session object after exact old-root exit');
         if(process.platform!=='win32'){assert.ok(session.processIdentity&&old.processIdentity);assert.notEqual(session.processIdentity.pid,old.processIdentity.pid,'The drained native process is not reused');}
-        assert.equal(session.engineAgentId,old.engineAgentId,'This qualified recovery resumes the exact retained native context');
-        const accepted = await until(() => {
-          const latestSteer = f.steers.filter(item => item.agentId === agent.id && item.input.prompt.includes('A separate later harmless task after observed cleanup.')).at(-1);
-          if (latestSteer) return { prompt: latestSteer.input.prompt, fence: latestSteer.input.clientMessageId, kind: 'steering' };
-          if (input.prompt.includes('A separate later harmless task after observed cleanup.')) return { kind: 'turn' };
-          return false;
-        }, 'later task arrives through actual turn or accepted steering');
-        const fence = accepted.fence;
-        if (accepted.kind === 'steering') assert.ok(fence, 'Accepted steering omitted its authoritative prompt injection fence');
-        t.diagnostic(`Cleanup safety boundaries passed; latest accepted ${accepted.kind} fence ${fence ?? '(default initial turn)'}`);
-        f.ok(await f.tool(session, 'ponderosa_message', { intent: 'direct_to_user', text: 'Later owned task completed after cleanup', ...(fence ? { steeringInjectionId: fence } : {}) }));
+        assert.notEqual(session.engineAgentId,old.engineAgentId,'The drained opaque context is replaced by a separately qualified packet');
+        assert.ok(/A separate later harmless task after observed cleanup/.test(input.prompt.split('[CURRENT REQUEST | USER CONTENT]').at(-1)), 'Provider context contains the expected marker /A separate later harmless task after observed cleanup/');
+        assert.ok(/earlier uncertain work/.test(input.prompt), 'Provider context contains the expected marker /earlier uncertain work/');
+        f.ok(await f.tool(session, 'ponderosa_message', { text: 'Later owned task completed after cleanup' }));
       } }]);
-      await f.send(agent.id, 'A separate later harmless task after observed cleanup.');
-      const queued=await until(()=>store.sqlite.prepare(`SELECT a.id,a.payload_json FROM agent_activations a
-        WHERE a.agent_id=? AND a.state IN ('pending','retry_pending')`).get(agent.id),'same later instruction held before provider input');
-      assert.ok(JSON.stringify(queued.payload_json).includes('A separate later harmless task after observed cleanup.'));
-      assert.equal(f.turns.length-turnsBefore,1,'Observed cleanup alone must not authorize a fresh seed or replay');
-      assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_runs WHERE agent_id=?').get(agent.id).n,recoveryBefore.length,'No new Run is admitted before verified recovery');
       const status=f.ok(await f.api('GET',`/api/agents/${agent.id}/context-recoveries`)),boundary=status.boundary;
-      assert.equal(status.support.status,'managed_compaction');assert.equal(boundary.sourceRunId,failedRunId);assert.equal(boundary.providerSessionId,old.engineAgentId);
-      await until(()=>f.commands.some(command=>command.agentId===agent.id&&command.name==='compact'),'automatic same-session native maintenance');
-      assert.equal(f.commands.filter(command=>command.agentId===agent.id&&command.name==='compact').length,1);
-      assert.equal(f.commands.at(-1).sessionId,old.engineAgentId);
-      assert.equal(f.turns.length-turnsBefore,1,'Context-only repair sends no user task input');
-      assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(failedRunId),original,'Recovery does not resolve or replay the failed work');
-      assert.deepEqual(store.sqlite.prepare('SELECT * FROM provider_inputs WHERE scheduler_run_id=?').get(failedRunId),originalInput);
-      release();
+      assert.equal(status.support.status,'managed_compaction');
+      assert.equal(boundary.sourceRunId,failedRunId);
+      assert.equal(boundary.providerSessionId,old.engineAgentId);
+      const sent=await f.send(agent.id, 'A separate later harmless task after observed cleanup.');
+      const queued=store.sqlite.prepare(`SELECT id,payload_json FROM agent_activations
+        WHERE agent_id=? AND json_extract(payload_json,'$.communication.eventId')=?`).get(agent.id,sent.communicationEventId);
+      assert.ok(queued);
+      assert.equal(f.commands.length,0,'Only the independently submitted task can open a provider session');
+
       const recovered = await f.settled(agent.id, recoveryBefore);
+      const successor=recovered.runs.find(run=>!recoveryBefore.includes(run.id));
+      const packet=store.getProviderInput(successor.id,true);
+      assert.match(JSON.stringify(packet.sourceManifest),new RegExp(sent.communicationEventId));
+      assert.equal(f.commands.length,0);
       assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(queued.id).n,1,'The same queued instruction is admitted once');
       assert.equal(store.sqlite.prepare('SELECT payload_json FROM agent_activations WHERE id=?').get(queued.id).payload_json,queued.payload_json,'The original later instruction is never rewritten');
       assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(failedRunId),original);
@@ -88,13 +79,9 @@ test('checks 39, 95: failed native provider cleanup blocks compact replacement, 
       assert.equal(f.turns.length - turnsBefore, 2);
       assert.equal(other.isAlive(), true);
       t.diagnostic(`Observed ${refusedCloses} controlled close refusals, automatic exact-root retirement, no failed-task replay, one separate successful task`);
-    } finally { refuse = false; release(); }
-  // The old fixture advertised neither verified resume nor managed recovery,
-  // then required a different native ID. Cleanup proves exit, not permission to
-  // discard accepted context; reuse the existing qualified recovery fixture.
+    } finally { refuse = false; }
   }, {storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
     providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'},
-    providerCommandResult:async({sessionId})=>{await recoveryGate;return {outcome:'completed',contextUsage:{usedTokens:1000,windowTokens:200000,providerSessionGeneration:sessionId}};},
     beforeRuntimeClose: ({ sessionId }) => {
     if (refuse && sessionId === blockedSession) { refusedCloses++; throw new Error('Controlled provider close refusal before native termination'); }
   } });

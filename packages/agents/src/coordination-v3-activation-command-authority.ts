@@ -1,3 +1,4 @@
+import { unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
 import { settingsTransitionDeliveryHolds, retrySettingsTransitionHold, unsettledSettingsTransitionPredecessor } from "./coordination-v3-settings-transition-hold.js";
 import {heldTaskDecisionRepairs,heldTaskDecisionRepairRuns} from './coordination-v3-task-decision-repair-hold.js';
 import type Database from "better-sqlite3";
@@ -208,6 +209,11 @@ export class CoordinationV3ActivationCommandAuthority {
         || (held && heldTaskDecisionRepairRuns(this.sqlite,input.projectId,[held.candidate_run_id]).has(held.candidate_run_id))) return {
         accepted:false,replayed:false,state:"not_retryable",rejectionReason:"not_terminal",
       };
+      const queued = original.state === 'pending' || original.state === 'retry_pending';
+      if ((this.sqlite.prepare(`SELECT ${unresolvedSteeringForActivationSql("@activationId", queued)} held`)
+        .get({activationId:original.id}) as {held:number}).held) return {
+        accepted:false,replayed:false,state:"not_retryable",rejectionReason:"not_terminal",
+      };
       const settingsHold=settingsTransitionDeliveryHolds(this.sqlite,input.projectId,[original.id]).get(original.id);
       if (settingsHold) {
         if ((!settingsHold.retryable && !input.reserveContextRecovery) || held || input.expectedRolloverAttemptId) return {
@@ -279,11 +285,6 @@ export class CoordinationV3ActivationCommandAuthority {
       let retryable = original.state === "failed";
       if (original.state === "outcome_unknown") {
         retryMayDuplicate = true;
-        if (this.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections injection,
-          json_each(injection.activation_ids_json) member
-          WHERE member.value=? AND injection.kind='steer' AND injection.state='outcome_unknown' LIMIT 1`).get(original.id)) return {
-          accepted:false,replayed:false,state:"not_retryable",rejectionReason:"not_terminal",
-        };
         const recovery = this.sqlite.prepare(`
           SELECT recovery.state, recovery_activation.state AS activation_state,
             injection.state AS injection_state

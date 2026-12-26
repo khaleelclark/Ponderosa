@@ -8,6 +8,7 @@ import {
   TERMINAL_REQUEST_STATES,
   type CoordinationReplyAuthority,
   type CoordinationRequestState,
+  type ProviderInstructionRevision,
   type RuntimeCapabilityRestrictions,
   type RuntimeInputFile,
 } from "@ponderosa/core";
@@ -20,7 +21,7 @@ import { canonicalRefreshDeliverySha256, canonicalRefreshPolicySha256, pinCanoni
 import { stableJson } from "./coordination-v3-canonical-json.js";
 import { hasUnresolvedHumanSteering, unfinishedHumanSourceActivationIds } from "./coordination-v3-required-reply-authority.js";
 import { renderUnfinishedHumanTaskContext } from "./coordination-v3-task-objective.js";
-import { delegationOriginsForActivation, hasOutstandingDelegation, openWorkerQuestionSql, pendingTaskWakeIds, runOwnsAwaitedDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
+import { delegationReplyOrigins, hasOutstandingDelegation, openWorkerQuestionSql, pendingTaskWakeIds, runOwnsAwaitedDelegation, taskOriginRunIds } from "./coordination-v3-task-lineage.js";
 import type { DirectMessageHistoryProof } from "./direct-message-history.js";
 
 const MAX_INTERNAL_ROLLOVER_FAILURE_CHARACTERS = 1_000;
@@ -47,6 +48,8 @@ export interface SettingsTransition {
   targetModel:string; targetEffort?:string; targetSpeed?:string;
   authorizationSignatureHash?:string; authorizationOriginRunId?:string;
   diagnostics?: { contractChanges: string[]; historyProof: "legacy_recovered" | "manifest_verified" | "existing_tail";
+    instructionSources?: Array<keyof ProviderInstructionRevision["components"] | "unclassified">;
+    targetInstructionRevision?: ProviderInstructionRevision;
     derivedDirectMessage?: DirectMessageHistoryProof; recoveredDirectActivationIds?: string[] };
 }
 
@@ -254,19 +257,27 @@ export class CoordinationV3ContextRolloverAuthority {
       .get(input.activationId,input.projectId,input.agentId,input.scopeKey));
   }
 
+  private recordSettingsTransitionReservation(activationId: string, fingerprint: string): void {
+    const [evidence, settings] = fingerprint.split(':');
+    const inserted = this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+      VALUES(?,'settings_transition_reservation_wait',?)`).run(activationId,evidence);
+    if (inserted.changes && settings) {
+      this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+        VALUES(?,'settings_transition_reservation_config',?)`).run(activationId,fingerprint);
+    }
+  }
+
   /** Record only an exact, provably unsubmitted activation. The fingerprint is
-   * caller-computed from the observed source session and effective settings;
-   * it is not a credential or a provider payload. */
+   * caller-computed from source evidence and a separate effective settings pin. */
   holdSettingsTransitionReservation(input: { projectId:string; agentId:string; activationId:string; fingerprint:string }): boolean {
-    if (!/^[a-f0-9]{64}$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
+    if (!/^[a-f0-9]{64}(?::[a-f0-9]{64})?$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
     return this.sqlite.transaction(() => {
       const pending=this.sqlite.prepare(`SELECT 1 FROM agent_activations a
         WHERE a.id=? AND a.agent_id=? AND a.project_id=?
           AND ${transitionUnsubmittedActivationSql('a')}`)
         .get(input.activationId,input.agentId,input.projectId);
       if (!pending) return false;
-      this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
-        VALUES(?,'settings_transition_reservation_wait',?)`).run(input.activationId,input.fingerprint);
+      this.recordSettingsTransitionReservation(input.activationId,input.fingerprint);
       return true;
     })();
   }
@@ -276,14 +287,13 @@ export class CoordinationV3ContextRolloverAuthority {
   holdUncertainSettingsTransitionReservation(input: {
     projectId:string;agentId:string;activationId:string;scopeKey:string;fingerprint:string;
   }): boolean {
-    if (!/^[a-f0-9]{64}$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
+    if (!/^[a-f0-9]{64}(?::[a-f0-9]{64})?$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
     return this.sqlite.transaction(() => {
       const queued=this.sqlite.prepare(`SELECT 1 FROM agent_activations a
         WHERE a.id=? AND a.project_id=? AND a.agent_id=? AND a.scope_key=? AND a.state IN ('pending','retry_pending')`)
         .get(input.activationId,input.projectId,input.agentId,input.scopeKey);
       if (!queued) return false;
-      this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
-        VALUES(?,'settings_transition_reservation_wait',?)`).run(input.activationId,input.fingerprint);
+      this.recordSettingsTransitionReservation(input.activationId,input.fingerprint);
       return true;
     })();
   }
@@ -291,32 +301,51 @@ export class CoordinationV3ContextRolloverAuthority {
   /** Re-evaluate only after the observed identity/settings fingerprint changes.
    * Uncertain rollover holds are independent and cannot be released here. */
   settingsTransitionReservationHeld(input: { projectId:string; agentId:string; activationId:string; fingerprint:string }): boolean {
-    if (!/^[a-f0-9]{64}$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
+    if (!/^[a-f0-9]{64}(?::[a-f0-9]{64})?$/u.test(input.fingerprint)) throw new Error("Invalid transition reservation fingerprint");
     return this.sqlite.transaction(() => {
-      const holds = this.sqlite.prepare(`SELECT a.state, held.source_id FROM activation_sources held
-        JOIN agent_activations a ON a.id=held.activation_id
+      const holds = this.sqlite.prepare(`SELECT a.state, held.source_id, substr(config.source_id,66) AS settings
+        FROM activation_sources held JOIN agent_activations a ON a.id=held.activation_id
+        LEFT JOIN activation_sources config ON config.activation_id=held.activation_id
+          AND config.source_kind='settings_transition_reservation_config' AND substr(config.source_id,1,64)=held.source_id
         WHERE a.id=? AND a.agent_id=? AND a.project_id=?
           AND held.source_kind='settings_transition_reservation_wait'`)
-        .all(input.activationId,input.agentId,input.projectId) as {state:string;source_id:string}[];
+        .all(input.activationId,input.agentId,input.projectId) as {state:string;source_id:string;settings:string|null}[];
       if (!holds.length) return false;
       const held = ['pending','retry_pending','attached','outcome_unknown'].includes(holds[0]!.state);
-      // An unchanged hold cannot release work. Only a changed fingerprint
-      // needs the historical proof, including ambiguous steering attempts.
-      if (!held || holds.every(hold => hold.source_id === input.fingerprint)) return held;
+      const [evidence, settings] = input.fingerprint.split(':');
+      if (!held || holds.some(hold => hold.source_id === evidence && (!hold.settings || hold.settings === settings))) return held;
+      const settingsChanged = Boolean(settings && holds.every(hold => hold.settings && hold.settings !== settings));
+      // An edited queue entry or a later provider turn can change the evidence
+      // without resolving the configuration that blocked this activation.
       const pending=this.sqlite.prepare(`SELECT 1 FROM agent_activations a
         WHERE a.id=? AND a.agent_id=? AND a.project_id=?
-          AND ${transitionUnsubmittedActivationSql('a')}`)
-        .get(input.activationId,input.agentId,input.projectId);
+          AND ${transitionUnsubmittedActivationSql('a')}
+          AND (? OR (
+            NOT EXISTS (SELECT 1 FROM activation_sources edit WHERE edit.activation_id=a.id
+              AND edit.source_kind='queued_message_revision')
+            AND NOT EXISTS (
+              SELECT 1 FROM scheduler_runs newer
+              LEFT JOIN scheduler_prompt_injections accepted ON accepted.run_id=newer.id AND accepted.kind='turn'
+              WHERE newer.agent_id=a.agent_id AND newer.project_id=a.project_id
+                AND ((newer.status IN ('leased','running') AND newer.created_at>=a.created_at)
+                  OR accepted.acknowledged_at>=a.created_at OR accepted.submitted_at>=a.created_at
+                  OR EXISTS (
+                    SELECT 1 FROM scheduler_run_activations prior_source
+                    JOIN scheduler_runs prior ON prior.id=prior_source.run_id
+                      AND prior.agent_id=a.agent_id AND prior.project_id=a.project_id AND prior.scope_key=a.scope_key
+                    WHERE prior_source.activation_id=a.id AND newer.fencing_token>prior.fencing_token
+                      AND accepted.state='acknowledged'
+                  ))
+            )
+          ))`)
+        .get(input.activationId,input.agentId,input.projectId,Number(settingsChanged));
       if (!pending) return true;
-      const removed=this.sqlite.prepare(`DELETE FROM activation_sources WHERE activation_id=?
-        AND source_kind='settings_transition_reservation_wait' AND source_id<>?`).run(input.activationId,input.fingerprint);
-      const stillHeld=Boolean(this.sqlite.prepare(`SELECT 1 FROM activation_sources WHERE activation_id=?
-        AND source_kind='settings_transition_reservation_wait' AND source_id=?`).get(input.activationId,input.fingerprint));
-      // A changed fingerprint permits a fresh admission check, not steering the
-      // old Run before that check has established the new context is safe.
-      if(removed.changes&&!stillHeld)this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
+      this.sqlite.prepare(`DELETE FROM activation_sources WHERE activation_id=?
+        AND source_kind IN ('settings_transition_reservation_wait','settings_transition_reservation_config')`).run(input.activationId);
+      // Force full preflight after release and keep the old Run off the steering path.
+      this.sqlite.prepare(`INSERT OR IGNORE INTO activation_sources(activation_id,source_kind,source_id)
         VALUES(?,'settings_transition_retry_pending','preflight')`).run(input.activationId);
-      return stillHeld;
+      return false;
     })();
   }
 
@@ -1222,7 +1251,7 @@ export class CoordinationV3ContextRolloverAuthority {
       if (retry && (!transition || !this.canRetryDecisionConfirmation(current, transition))) return current;
       if (!transition && current.triggerKind === "automatic" && (this.hasOwnedDelegation(current) || this.hasOutstandingDecisionWait(current))) {
         const wake = pendingTaskWakeIds(this.sqlite, { projectId: current.projectId, agentId: current.agentId,
-          scopeKey: current.scopeKey, originRunIds: taskOriginRunIds(this.sqlite, current.sourceRunId) })
+          scopeKey: current.scopeKey, replyRunId: current.sourceRunId, originRunIds: taskOriginRunIds(this.sqlite, current.sourceRunId) })
           .find(id => this.wakeBelongsToTask(current, id));
         if (wake) return this.bindDelegationWake(current, wake, now);
         if (this.hasOwnedDelegation(current, true) || this.hasOutstandingDecisionWait(current)) {
@@ -1359,7 +1388,7 @@ export class CoordinationV3ContextRolloverAuthority {
 
   private settingsQuestionWake(r: ContextRolloverV3): string | undefined {
     const wakes = pendingTaskWakeIds(this.sqlite, {
-      ...r, originRunIds: taskOriginRunIds(this.sqlite, r.sourceRunId),
+      ...r, replyRunId: r.sourceRunId, originRunIds: taskOriginRunIds(this.sqlite, r.sourceRunId),
     });
     const exact = this.sqlite.prepare(`SELECT 1 FROM agent_activations wake
       WHERE wake.id = ? AND ${openWorkerQuestionSql('wake')} AND ${transitionUnsubmittedActivationSql('wake')}
@@ -1482,12 +1511,16 @@ export class CoordinationV3ContextRolloverAuthority {
       WHERE id = ? AND agent_id = ? AND project_id = ? AND scope_key = ?`)
       .get(r.sourceRunId, r.agentId, r.projectId, r.scopeKey) as { status: string } | undefined;
     if (!source || source.status === 'cancelled') return false;
-    const origins = delegationOriginsForActivation(this.sqlite, activationId);
-    if (!origins.some(id => taskOriginRunIds(this.sqlite, r.sourceRunId).includes(id))) return false;
+    const taskRuns = taskOriginRunIds(this.sqlite, r.sourceRunId);
+    const origins = delegationReplyOrigins(this.sqlite, activationId).filter(origin => origin.sourceActivationId
+      ? origin.runId === r.sourceRunId : taskRuns.includes(origin.runId));
+    if (!origins.length) return false;
     const roots = this.sqlite.prepare(`SELECT source_activation_id FROM required_reply_obligations WHERE run_id = ?`)
       .all(r.sourceRunId) as Array<{ source_activation_id: string }>;
     if (!roots.length) return this.continuationObligationRemains(r);
-    return this.hasOutstandingDecisionWait(r, activationId) || roots.some(root => Boolean(this.sqlite.prepare(`SELECT 1 FROM (
+    const matchingRoots = roots.filter(root => origins.some(origin =>
+      origin.sourceActivationId === null || origin.sourceActivationId === root.source_activation_id));
+    return this.hasOutstandingDecisionWait(r, activationId) || matchingRoots.some(root => Boolean(this.sqlite.prepare(`SELECT 1 FROM (
       SELECT obligation.state, obligation.delivery_phase, obligation.blocking_decision_id, run.status AS run_status FROM required_reply_obligations obligation
       JOIN scheduler_runs run ON run.id = obligation.run_id
       WHERE obligation.source_activation_id = ? AND obligation.agent_id = ?

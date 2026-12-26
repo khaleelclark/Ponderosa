@@ -1,3 +1,5 @@
+import { activeChatResourceOwner } from "../branch-resource-owner.js";
+import { ModeratorFollowups } from "../moderator-followup.js";
 import { assistantMemoryRetirements } from "../assistant-memory-retirement.js";
 import { newlyRestrictedRuntimeAccess } from "../provider-access-restrictions.js";
 import { restrictedInternalExceptionDiagnostic } from "../provider-exception-properties.js";
@@ -148,13 +150,16 @@ export interface ProviderRunExecutionInput {
   runtimeSessionContractHash: string;
   retainedVerifiedContext: boolean;
   assertOrdinaryResumeCurrent?: () => void;
+  codexAccountBoundary?: RuntimeTurnInput["codexAccountBoundary"];
   assertRetainedContextPolicy?:()=>void;
   memoryRefreshSession?:string;
+  assertBrowserRefresh?:(openedSessionId?:string)=>void;
   assertIndependentWorkflowRefresh?:(openedSessionId?:string)=>void;
   assertSettingsTransitionPolicy?:()=>void;
   validateSettingsTransitionSources?:()=>Promise<void>;
   workingCopy: ResolvedAgentWorkingCopy;
   assertAssistantAssignmentCurrent?: () => void;
+  moderatorChallengeScope?: Record<string,string[]>;
   inputFiles?: RuntimeInputFile[];
   runtimeAttachmentDirectory: string | undefined;
   runtimeAttachmentCleanupAfterRun: boolean;
@@ -271,13 +276,16 @@ export function startProviderRunExecution(
     runtimeSessionContractHash,
     retainedVerifiedContext,
     assertOrdinaryResumeCurrent,
+    codexAccountBoundary,
     assertRetainedContextPolicy,
     assertIndependentWorkflowRefresh,
+    assertBrowserRefresh,
     memoryRefreshSession,
     assertSettingsTransitionPolicy,
     validateSettingsTransitionSources,
     workingCopy,
     assertAssistantAssignmentCurrent,
+    moderatorChallengeScope,
     inputFiles = [],
     runtimeAttachmentDirectory,
     runtimeAttachmentCleanupAfterRun,
@@ -350,6 +358,7 @@ export function startProviderRunExecution(
       providerAccepted: boolean;
     } | undefined;
     let schedulerCancelled = false;
+    let moderatorDeferred = false;
     let projectWorkspaceUnavailable = false;
     let voiceContextInvalid = false;
     let voiceContextNotice: Promise<unknown> | undefined;
@@ -499,6 +508,10 @@ export function startProviderRunExecution(
           checkOrdinaryResume();
           return true;
         }
+        if (assertBrowserRefresh) {
+          assertBrowserRefresh();
+          return true;
+        }
         if (!independentWorkflowMarker && !assertIndependentWorkflowRefresh) return assertCanonicalRefreshCurrent();
         if (!assertIndependentWorkflowRefresh)
           throw new Error("Independent workflow refresh has no submission guard.");
@@ -549,7 +562,7 @@ export function startProviderRunExecution(
         PONDEROSA_AGENT_DIRECTORY_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-directory`,
         PONDEROSA_AGENT_COORDINATE_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-coordinate`,
         PONDEROSA_AGENT_UPDATE_REQUEST_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-request-updates`,
-        PONDEROSA_AGENT_BROWSER_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-browser`,
+        ...(availableRuntimeTools.some(tool => tool.name.startsWith("ponderosa_browser_")) ? { PONDEROSA_AGENT_BROWSER_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-browser` } : {}),
         PONDEROSA_AGENT_IMPORT_FILE_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-import-file`,
         PONDEROSA_AGENT_SPAWN_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-spawn`,
         PONDEROSA_AGENT_DECISION_URL: `${agentMessageUrl.replace(/\/api\/agent-messages$/, "")}/api/agent-decisions`,
@@ -631,6 +644,7 @@ export function startProviderRunExecution(
         assertSettingsTransitionPolicy?.();
         const rawSession = await providerRuntimeOperation("open provider session", () => engine.adapter.openSession!({
           agentId: agent.id,
+          codexAccountBoundary,
           ...(v3FencingToken !== undefined ? {providerRun:{runId,fence:v3FencingToken}} : {}),
           assertRuntimeCurrent: () => {
             if (controller.signal.aborted || isClosed() || deletingAgentIds.has(agent.id) ||
@@ -658,6 +672,7 @@ export function startProviderRunExecution(
             availableRuntimeTools,
             messageCapability,
             () => agentMessageCapabilities.get(messageCapability),
+            context.opts.managedBrowserPolicy?.mode === "off",
           ),
           handleElicitation: async (request, requestSignal) => {
             // Persistent provider sessions outlive the Run that opened them,
@@ -678,7 +693,13 @@ export function startProviderRunExecution(
             const connectionKind = connectionUrl && new URL(connectionUrl).protocol === "https:"
               ? "secure"
               : "local";
-            if (runtimeElicitations.allowsForRun(currentRun.runId, request)) {
+            const browsingChat = runtimeEngineId === "codex" && runtimeElicitations.canApproveBrowsing(request) &&
+              currentRun.conversationId === agent.conversationId &&
+              !capabilityRestrictions.restrictedConnectorNames.includes("playwright") &&
+              activeChatResourceOwner(store, "chat", agent.conversationId)?.executionId === null
+                ? agent.conversationId : undefined;
+            if (runtimeElicitations.allowsForRun(currentRun.runId, request) ||
+                (browsingChat && workspace.getPreferences().playwrightBrowsingChats?.includes(browsingChat))) {
               return { action: "accept", content: {} };
             }
             const rememberableConfirmation = runtimeElicitations.canRememberForRun(request);
@@ -723,6 +744,7 @@ export function startProviderRunExecution(
                   ? [
                       { id: "submit", label: "Allow once" },
                       { id: "allow_run", label: "Allow for this run" },
+                      ...(browsingChat ? [{ id: "allow_chat_browsing", label: "Always allow browsing in this Chat" }] : []),
                       { id: "decline", label: "Not Now" },
                     ]
                 : [
@@ -1021,6 +1043,7 @@ export function startProviderRunExecution(
         coordinationV3!.acknowledgePromptInjection({injectionId:v3InjectionId!,runId:activeRun.v3SchedulerRunId,
           fencingToken:activeRun.v3FencingToken,providerSessionId});
         v3PromptInjected=true;publishMessageDeliveryChanged(agent.id);
+        notifyScheduler();
         if(continuationHandoff&&!continuationHandoffConsumed&&!replacementCandidate)
           continuationHandoffConsumed=store.consumeContinuationHandoff(agent.id,continuationHandoff.id,runId);
       };
@@ -1051,19 +1074,49 @@ export function startProviderRunExecution(
         }
       };
       const submitInput = (providerSessionId?: string): void => {
+        if (moderatorChallengeScope) {
+          if (controller.signal.aborted || isClosed() || !ownsActiveRun(agent.id, activeRun) ||
+              !renewExecutionLease(agent.id, activeRun)) throw new Error("The moderator reminder lost current Run authority.");
+          assertCurrentRuntimeAccess();
+          const blocked = context.moderatorDispatchBlocked;
+          if (!blocked) throw new Error("The moderator readiness check is unavailable.");
+          if (new ModeratorFollowups(store,coordinationV3).deferChangedSubmission(runId,v3FencingToken!,
+              coordinationV3WorkerId,moderatorChallengeScope,plan=>blocked(plan.moderator_id,plan.respondent_id))) {
+            moderatorDeferred = true;
+            agentMessageCapabilities.delete(messageCapability);
+            publishMessageDeliveryChanged(agent.id);
+            throw new Error("The moderator reminder was deferred before provider submission.");
+          }
+        }
         coordinationV3.markPromptSubmitted({
           injectionId: v3InjectionId!, runId: activeRun.v3SchedulerRunId!,
           fencingToken: activeRun.v3FencingToken!, providerSessionId,
         });
         publishMessageDeliveryChanged(agent.id);
       };
+      const guardedCodexTurn = codexAccountBoundary && persistentRuntime?.nativeCodexModelChange &&
+        input.nativeAction?.kind !== "goal-create" && input.nativeAction?.kind !== "goal-resume";
+      const scheduledInputUnsubmitted = () =>
+        Boolean(activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected);
       const startOrdinaryTurn = async (runtimeInput: RuntimeTurnInput): Promise<void> => {
+        if (guardedCodexTurn) {
+          if (scheduledInputUnsubmitted() && !v3InjectionId)
+            throw new Error("Prepared Codex input is missing its exact scheduler submission");
+          runtimeInput = { ...runtimeInput, codexAccountBoundary };
+        }
+        if ((moderatorChallengeScope || guardedCodexTurn && scheduledInputUnsubmitted()) && !runtimeInput.beforeSubmit) {
+          const beforeSubmit = () => submitInput(readProviderSessionIdentifier(persistentRuntime!.session));
+          if (persistentRuntime!.nativeCodexModelChange || persistentRuntime!.nativeClaudeVerifiedInput)
+            runtimeInput = {...runtimeInput,beforeSubmit};
+          else beforeSubmit();
+        }
         const {turnId} = await persistentRuntime!.session.startTurn(runtimeInput);
         if (!runtimeInput.nativeAction && v3InjectionId && activeRun.v3SchedulerRunId === runId &&
             activeRun.v3FencingToken !== undefined && ownsActiveRun(agent.id, activeRun) &&
             coordinationV3.bindNativeTurnIdentity({injectionId:v3InjectionId,runId,
               fencingToken:activeRun.v3FencingToken,workerId:coordinationV3WorkerId,providerTurnId:turnId})) {
           nativeTurnId = turnId;
+          if (v3PromptInjected) notifyScheduler();
         }
       };
       const startStream = (sessionId?: string): AsyncIterable<AgentEvent> => sessionId
@@ -1135,6 +1188,7 @@ export function startProviderRunExecution(
               () => {
                 if (v3FencingToken !== undefined) coordinationV3.assertRunReviewedSteeringLease(agent.projectId,runId,v3FencingToken);
                 if(v3InjectionId && activeRun.v3SchedulerRunId)coordinationV3!.assertBranchGuidanceSubmission(v3InjectionId,activeRun.v3SchedulerRunId);
+                if (moderatorChallengeScope) submitInput(sessionId);
                 return engine.adapter.continue({
               agentId: agent.id,
               ...(v3FencingToken !== undefined ? {providerRun:{runId,fence:v3FencingToken}} : {}),
@@ -1164,8 +1218,8 @@ export function startProviderRunExecution(
                       effort: effectiveEffort,
                       speed: effectiveSpeed,
                       clientMessageId: communicationEventId,
-                      ...((assertSettingsTransitionPolicy || memoryRefreshSession) && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
-                      onVerifiedInput:()=>{if((assertSettingsTransitionPolicy||memoryRefreshSession)&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
+                      ...((assertSettingsTransitionPolicy || memoryRefreshSession || assertBrowserRefresh) && runtimeEngineId==='claude' ? {requireVerifiedInput:true} : {}),
+                      onVerifiedInput:()=>{if((assertSettingsTransitionPolicy||memoryRefreshSession||assertBrowserRefresh)&&runtimeEngineId==='claude')openVerifiedInputCapability();acknowledgeInput(sessionId??readProviderSessionIdentifier(persistentRuntime!.session));},
                       nativeAction: input.nativeAction,
                       ...(guardedRefresh ? { beforeSubmit: () => {
                         if (guardedRefreshSubmitted || controller.signal.aborted || isClosed() || !ownsActiveRun(agent.id, activeRun) ||
@@ -1175,6 +1229,7 @@ export function startProviderRunExecution(
                         requireCurrentRuntimeInputAccess({ files: inputFiles, runId, projectId: agent.projectId, agentId: agent.id, store, assets: context.assets });
                         const session = readProviderSessionIdentifier(persistentRuntime!.session);
                         assertIndependentWorkflowRefresh?.(session);
+                        assertBrowserRefresh?.(session);
                         if (memoryRefreshSession && (!session || session===memoryRefreshSession))
                           throw new Error("Memory retirement requires a distinct native session.");
                         submitInput(session);
@@ -1219,6 +1274,7 @@ export function startProviderRunExecution(
               () => {
                 if (v3FencingToken !== undefined) coordinationV3.assertRunReviewedSteeringLease(agent.projectId,runId,v3FencingToken);
                 if(v3InjectionId && activeRun.v3SchedulerRunId)coordinationV3!.assertBranchGuidanceSubmission(v3InjectionId,activeRun.v3SchedulerRunId);
+                if (moderatorChallengeScope) submitInput();
                 return engine.adapter.seed({
               agentId: agent.id,
               ...(v3FencingToken !== undefined ? {providerRun:{runId,fence:v3FencingToken}} : {}),
@@ -1294,7 +1350,7 @@ export function startProviderRunExecution(
         if (assertOrdinaryResumeCurrent && !(persistentRuntime?.nativeCodexModelChange || persistentRuntime?.nativeClaudeVerifiedInput))
           throw new Error("Retained prompt admission requires a guarded provider submission transport.");
         checkOrdinaryResume();
-        if (!guardedRefresh && !assertOrdinaryResumeCurrent && activeRun.v3SchedulerRunId && activeRun.v3FencingToken !== undefined && !v3PromptInjected) {
+        if (!moderatorChallengeScope && !guardedRefresh && !assertOrdinaryResumeCurrent && !guardedCodexTurn && scheduledInputUnsubmitted()) {
           submitInput(sessionId ?? (persistentRuntime
             ? readProviderSessionIdentifier(persistentRuntime.session)
             : undefined));
@@ -1798,6 +1854,14 @@ export function startProviderRunExecution(
       localMemoryFor(app)?.endNativeText(runId);
       await voiceContextNotice;
       runtimeElicitations.clearRun(runId);
+      if (moderatorDeferred && !resumeSessionId) {
+        const runtime = reusableRuntime(agent.id);
+        if (runtime && runtime.identity === activeRun.persistentRuntimeIdentity) {
+          // A fresh adapter may already have staged seed history locally for the refused packet.
+          try { await teardownPersistentRuntime(agent.id,runtime,"moderator reminder deferred before input",project.id); }
+          catch (error) { app.log.warn({err:error,runId}, "Moderator provider cleanup remains pending"); }
+        }
+      }
       const owned = ownsActiveRunForAuditDrain(agent.id, activeRun);
       schedulerCancelled ||= Boolean(!isClosed() && activeRun.v3SchedulerRunId && coordinationV3?.isSchedulerRunCancelled(activeRun.v3SchedulerRunId));
       const localRolloverRequested = scheduledSessionRollovers.delete(agent.id);

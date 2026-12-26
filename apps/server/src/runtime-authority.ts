@@ -15,6 +15,7 @@ import type { ProviderProcessAuthority } from "./provider-process-authority.js";
 import type { createOperationalNotifications } from "./operational-notifications.js";
 import { readProviderSessionIdentifier } from "./provider-session-success.js";
 import { runtimeObservation } from "./runtime-observation.js";
+import { retiredBrowserHistoryIsComplete } from "./context-transition-admission.js";
 
 type OperationalNotifications = ReturnType<typeof createOperationalNotifications>;
 
@@ -382,6 +383,9 @@ export function createRuntimeAuthority(context: RuntimeAuthorityContext) {
         );
         if (!consumed) throw new Error("continuation handoff could not be consumed");
       }
+      const recovery = coordinationV3.contextRecovery.active(input.agentId);
+      if (recovery?.progress?.reconstructionRolloverId === rollover.id && recovery.progress.retiredBrowserReconstruction &&
+          !retiredBrowserHistoryIsComplete(store, coordinationV3, recovery)) return false;
       const currentAcceptedSession = store.resumeSessionState(input.agentId);
       if (currentAcceptedSession?.sessionId === rollover.oldProviderSessionId) {
         clearAgentResumeSession(input.agentId, "request_context_rollover");

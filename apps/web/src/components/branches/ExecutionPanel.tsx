@@ -96,7 +96,7 @@ function Gate({gate,label,visit,onChanged,disabled=false,refreshing=false}:{gate
   </Stack>
  </Paper>;
 }
-type SavedResult = {available:false}|{available:true;sourceRunId:string;text:string;outputHash:string;canComplete?:false};
+type SavedResult = {available:false}|{available:true;sourceRunId:string;text:string;outputHash:string;reason?:string;canComplete?:false};
 function SavedResultReview({execution,stepExecutionId,disabled,onChanged}:{execution:BranchExecutionDto;stepExecutionId:string;disabled:boolean;onChanged():void}):JSX.Element|null {
  const path=`/api/branch-executions/${execution.id}/steps/${stepExecutionId}/saved-result`;
  const candidate=useQuery({queryKey:['branch-saved-result',execution.id,execution.revision,stepExecutionId],queryFn:()=>requestJson<SavedResult>(path)});
@@ -116,8 +116,10 @@ function SavedResultReview({execution,stepExecutionId,disabled,onChanged}:{execu
    <DialogTitle>Use the result from the finished step</DialogTitle>
    <DialogContent>
     <Typography>{saved.canComplete===false
-     ? 'This step requires a message to you from the Agent. You can review the saved text and record the step as blocked.'
+     ? 'You can review the saved text and record the step as blocked.'
      : 'You can use this saved text as the step result or record that the step was blocked.'}</Typography>
+    {saved.reason ? <Typography>{saved.reason}</Typography> : null}
+    <Typography sx={{overflowWrap:'anywhere'}}>Original Run {saved.sourceRunId}</Typography>
     <Typography component="pre" sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:300,overflow:'auto'}}>{saved.text}</Typography>
     {recover.error&&<Alert severity="error">{recover.error.message}</Alert>}
    </DialogContent>

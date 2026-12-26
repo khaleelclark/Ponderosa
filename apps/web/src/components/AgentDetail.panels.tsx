@@ -31,6 +31,7 @@ interface AgentDetailPanelsProps {
   conversations: ConversationDto[];
   engines: ComponentProps<typeof AgentsTab>["engines"];
   statusByAgentId: ReadonlyMap<string, AgentStatus>;
+  healthConfirmedAt?: string;
   healthByAgentId: ReadonlyMap<string, AgentHealthDto>;
   decisionReviewAction?: ReactNode;
   operatorProfile?: WorkspacePreferencesDto["profile"];
@@ -73,6 +74,7 @@ export function AgentDetailPanels({
   conversations,
   engines,
   statusByAgentId,
+  healthConfirmedAt,
   healthByAgentId,
   decisionReviewAction,
   operatorProfile,
@@ -176,6 +178,7 @@ export function AgentDetailPanels({
         conversations={conversations}
         statusByAgentId={statusByAgentId}
         healthByAgentId={healthByAgentId}
+        healthConfirmedAt={healthConfirmedAt}
         onOpenAgent={onOpenAgent}
         onOpenAgentSettings={onOpenAgentSettings}
         onNewAgent={onNewSubagent}

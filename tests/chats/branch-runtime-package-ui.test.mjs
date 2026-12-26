@@ -23,8 +23,8 @@ test('readback binds held receipt, all fresh owners and exact private data witho
 
 import {parseTreeBindings,savedPackageCommandMatches,definitionReceiptMatches} from '../../apps/web/src/components/branches/branchRuntimePackage.ts';
 const bindings={agents:{},directories:{workspace:'/reviewed/root'},engines:{default:'claude'},triggers:{}};
-const node={sourceBranchId:'source-branch',sourceVersionId:'old-v',sourceBindingRevisionId:'old-b',packageId:'package',definition:{name:'Root'},configuration:{limits:{}},dependencies:{child:'template-branch'},chatRefs:['chat-ref']};
-const child={...node,sourceBranchId:'template-branch',definition:{name:'Template'},dependencies:{},chatRefs:[]};
+const node={sourceBranchId:'source-branch',sourceVersionId:'old-v',sourceBindingRevisionId:'old-b',packageId:'package',definition:{name:'Root',steps:[]},configuration:{limits:{}},dependencies:{child:'template-branch'},chatRefs:['chat-ref']};
+const child={...node,sourceBranchId:'template-branch',definition:{name:'Template',steps:[]},dependencies:{},chatRefs:[]};
 const definitionTree={rootSourceBranchId:'source-branch',sha256:'d'.repeat(64),packageSha256:'e'.repeat(64),nodes:[node,child]};
 const empty={...data,sourceBranchId:'template-branch',identities:{chats:{},agents:{}},owners:[]};
 const executionTree={schema:'ponderosa.branch-runtime-tree.v1',rootSourceBranchId:'source-branch',sha256:sha,branches:{'source-branch':data,'template-branch':empty}};

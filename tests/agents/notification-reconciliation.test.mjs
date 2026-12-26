@@ -448,6 +448,7 @@ test('reordered affected Agents do not rewrite a notice, while real changes pers
 
 
 test('short provider cause is retained in scoped diagnostics and redacted before Copy Logs', fixtureTestOptions, t => {
+ let fixtureStore;
  return withFixture(t, async f => {
   const chat = await f.createChat('Short diagnostic'), agent = await f.createIdleAgent(chat, 'Failing worker');
   const cause = 'Controlled harmless upstream handshake refused';
@@ -463,10 +464,26 @@ test('short provider cause is retained in scoped diagnostics and redacted before
   const run = result.items.find(item => item.kind === 'run' && item.details?.some(detail => detail.label === 'Provider failure detail'));
   const details = f.ok(await f.api('GET', `/api/projects/${chat.projectId}/agent-work/items/run/${run.recordId}`));
   assert.ok(JSON.stringify(details).includes(cause)); assert.ok(!JSON.stringify(details).includes(secret));
+  const workspace = new WorkspaceStore(f.dataDir);
+  try {
+   const projection = new AgentWorkProjection(fixtureStore,new CoordinationV3Store(fixtureStore.sqlite),workspace);
+   const scope = {projectId:chat.projectId,agentId:agent.id};
+   const visible = projection.inspect(scope);
+   const originalPrepare = fixtureStore.sqlite.prepare.bind(fixtureStore.sqlite);
+   const queries = t.mock.method(fixtureStore.sqlite,'prepare',(sql,...args)=>{
+    assert.doesNotMatch(sql,/SELECT event\.payload_json FROM scheduler_runs scheduler/);
+    return originalPrepare(sql,...args);
+   });
+   try {
+    const internal = projection.inspect({...scope,omitRunFailureDetails:true});
+    assert.deepEqual(internal.traces,visible.traces);
+    assert.deepEqual(internal.items.map(({details,...item})=>item),visible.items.map(({details,...item})=>item));
+   } finally { queries.mock.restore(); }
+  } finally { workspace.close(); }
   const other = await f.createChat('Foreign Chat'), otherAgent = await f.createIdleAgent(other, 'Other worker');
   assert.ok(!JSON.stringify(await read(other.projectId, otherAgent.id)).includes(cause));
   assert.equal((await f.api('GET', `/api/projects/${other.projectId}/agent-work/items/run/${run.recordId}`)).status, 404);
- });
+ }, {storeFactory:dir=>fixtureStore=new AgentStore(dir)});
 });
 
 test('runtime event-consumer stall surfaces at 30 seconds and clears only after actual persistence',async t=>{
@@ -479,7 +496,7 @@ test('runtime event-consumer stall surfaces at 30 seconds and clears only after 
   ownsActiveRunForAuditDrain:(id,current)=>activeRuns.get(id)===current,publish:(id,event)=>published.push({id,event})});
  const models=createServerReadModels({activeRuns,scheduledSessionRollovers:new Map(),runtimeStallAfterMs:30000,
   workspace:{listDecisions:()=>[]},store:{latestHealthObservation:()=>undefined,getRunHealthSummaries:()=>[],activeExecutionPhase:()=>undefined,uncertainProviderContextRecoveryBoundary:()=>undefined},
-  coordinationV3:{contextRecovery:{active:()=>undefined},activeContextRollovers:()=>[],getAgentAvailability:()=> 'running',providerBlockedState:()=>undefined},
+  coordinationV3:{contextRecovery:{active:()=>undefined},activeContextRollovers:()=>[],getAgentAvailability:()=> 'running',providerBlockedState:()=>undefined,activationDeliveryEligibility:()=>[]},
   transitionRun:authority.transitionRun,reusableRuntime:()=>undefined});
  const health=()=>models.agentHealth({type:'project',id:'project'},[agent]).agents[0];
  assert.equal(authority.receiveRuntimeEvent(agent.id,run),true);
@@ -1483,4 +1500,101 @@ test('push suppression preserves a pending deletion notice until its receipt com
   assert.equal(retained().status, 'resolved');
   await drain();
   assert.equal(sent, 0);
+});
+
+test('unavailable Project defers retained notice and push until projection recovery', async t => {
+ const f = quietRecoveryFixture(t), affected = [f.create(), f.create()];
+ for (const id of affected) f.failure(id, 'failed', 'permanent_failure');
+ const [first, second] = affected;
+ const healthy = f.store.createProject({ label: 'Healthy neighbor', hostPath: f.project.hostPath, defaultEngine: 'codex' });
+ const healthyAgent = f.store.createAgent(healthy.id, {
+  title: 'Healthy owner', conversationId: healthy.lastConversationId, engine: 'codex',
+ });
+ const healthyId = f.create();
+ f.failure(healthyId, 'failed', 'permanent_failure');
+ Object.assign(f.failures.get(healthyId), {
+  projectId: healthy.id, agentId: healthyAgent.id, scopeKey: 'conversation:' + healthy.lastConversationId,
+ });
+ f.receipts.get(healthyId).targetAgentId = healthyAgent.id;
+
+ const available = f.store.getProject.bind(f.store);
+ let unavailable = false;
+ f.store.getProject = id => unavailable && id === f.project.id ? undefined : available(id);
+ const notices = [], sent = [];
+ const ops = createOperationalNotifications({
+  store: f.store, coordinationV3: f.c, workspace: f.workspace, publishWorkspaceSince() {},
+  logError(meta, message) { notices.push([meta.projectId, message]); },
+ });
+ const current = id => f.workspace.getNotificationByDedupeKey('communication-delivery:' + id);
+ // Retain one existing actionable notice and its pending push in the outage.
+ const secondFailure = f.failures.get(second), healthyFailure = f.failures.get(healthyId);
+ f.failures.delete(second);
+ f.failures.delete(healthyId);
+ ops.reconcileCommunicationFailureNotifications();
+ const retained = current(first);
+ const pushBefore = f.workspace.listPushDeliveries();
+ assert.equal(pushBefore.length, 1);
+ f.failures.set(second, secondFailure);
+ f.failures.set(healthyId, healthyFailure);
+
+ const originalReceipt = f.c.deliveryReceiptsForCommunication;
+ const originalEvent = f.store.getCommunicationEvent;
+ f.c.deliveryReceiptsForCommunication = (project, ...args) => {
+  assert.ok(!unavailable || project !== f.project.id, 'unavailable receipt must be skipped');
+  return originalReceipt(project, ...args);
+ };
+ f.store.getCommunicationEvent = (project, ...args) => {
+  assert.ok(!unavailable || project !== f.project.id, 'unavailable event must be skipped');
+  return originalEvent(project, ...args);
+ };
+ const authority = () => f.store.sqlite.prepare('SELECT * FROM agent_activations ORDER BY id').all();
+ const before = authority();
+ unavailable = true;
+ ops.reconcileCommunicationFailureNotifications();
+ ops.reconcileCommunicationFailureNotifications();
+ ops.reconcileOperationalActionClassification();
+ assert.ok(current(healthyId));
+ assert.equal(current(second), undefined);
+ assert.deepEqual(current(first), retained);
+ assert.deepEqual(notices, [[f.project.id, 'Delivery notification deferred: Project projection unavailable']]);
+
+ const delivery = new WebPushDeliveryManager({
+  store: f.workspace, onWorkspaceEvents() {},
+  notificationPushEligibility: ops.reconcileNotificationPushEligibility,
+  sender: { async send(_subscription, payload) { sent.push(JSON.parse(payload).notificationId); } },
+ });
+ try {
+  await delivery.drain();
+  assert.deepEqual(sent, [current(healthyId).id]);
+  assert.deepEqual(f.workspace.listPushDeliveries().filter(item => item.notificationId === retained.id), pushBefore);
+  unavailable = false;
+  ops.reconcileCommunicationFailureNotifications();
+  ops.reconcileCommunicationFailureNotifications();
+  assert.equal(f.notices().length, 3);
+  assert.equal(current(first).id, retained.id);
+  assert.deepEqual(authority(), before);
+  await delivery.drain();
+  assert.deepEqual(sent.slice(1).sort(), [retained.id, current(second).id].sort());
+
+  // A healthy projection with a recovering delivery uses the existing
+  // recovery policy, while a confirmed deletion never starts an outage warning.
+  f.receipts.get(first).state = 'recovering';
+  f.receipts.get(first).canRetry = false;
+  ops.reconcileCommunicationFailureNotifications();
+  assert.equal(current(first).kind, 'information');
+  assert.equal(notices.length, 1);
+  const deleted = f.store.createProject({ label: 'Deleted fixture', hostPath: f.project.hostPath, defaultEngine: 'codex' });
+  assert.ok(f.store.commitProjectDeletion(deleted.id));
+  f.failures.set('deleted', { ...healthyFailure, id: 'deleted', projectId: deleted.id });
+  ops.reconcileCommunicationFailureNotifications();
+  assert.equal(current('deleted'), undefined);
+  assert.equal(notices.length, 1);
+  unavailable = true;
+  ops.reconcileCommunicationFailureNotifications();
+  assert.equal(notices.length, 2, 'projection recovery ends the previous warning episode');
+  unavailable = false;
+  const unexpected = new Error('unexpected storage error');
+  f.store.getCommunicationEvent = () => { throw unexpected; };
+  assert.throws(() => ops.reconcileCommunicationFailureNotifications(), error => error === unexpected);
+ } finally { await delivery.stop(); }
 });

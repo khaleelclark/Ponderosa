@@ -15,6 +15,7 @@ export function memorySourceMutations(directory:string){
   if(process.platform!=='win32'){const parent=fs.openSync(path.dirname(directory),'r');try{fs.fsyncSync(parent);}finally{fs.closeSync(parent);}}
   const sync=()=>{if(process.platform!=='win32'){const fd=fs.openSync(directory,'r');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}};
   const syncAudit=(audit:string)=>{if(process.platform!=='win32'){const fd=fs.openSync(audit,'r');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}};
+  let activeMutations=0;
   const digest=(value:unknown)=>createHash('sha256').update(stableJson(value)).digest('hex');
   const filename=(id:string)=>{if(!/^[a-f0-9-]{36}$/.test(id))throw Error('Invalid memory hold identity');return path.join(directory,`${id}.json`);};
   type CollectionDeletion={principal:string;origin:string;scope:string;log:boolean;name:string};
@@ -63,6 +64,7 @@ export function memorySourceMutations(directory:string){
     return {dto,epoch:before.epoch,rows:observed.rows};
   };
   return {
+    hasActiveMutation:()=>activeMutations>0,
     list:():MemoryMutationHoldDto[]=>fs.readdirSync(directory).filter(name=>/^[a-f0-9-]{36}\.json$/.test(name)).sort().map(name=>inspect(name.slice(0,-5))),
     review:async(id:string,observe:(effect:MemoryMutationEffect)=>Promise<{rows:unknown;rowCount:number}>)=>(await review(id,observe)).dto,
     async preserveUnknown(id:string,input:MemoryMutationPreserveUnknownInput):Promise<MemoryMutationPreserveUnknownReceipt>{
@@ -133,6 +135,7 @@ export function memorySourceMutations(directory:string){
     recordCollectionDeletion:recordDeletion,
     async run<T>(work:()=>Promise<T>,effect?:MemoryMutationEffect,acknowledged?:()=>void):Promise<T>{
       const finish=beginSourceMutation(),id=randomUUID(),file=path.join(directory,`${id}.json`);let settled=false;
+      activeMutations++;
       try{
         fs.mkdirSync(directory,{recursive:true,mode:0o700});
         const fd=fs.openSync(file,'wx',0o600);
@@ -140,7 +143,7 @@ export function memorySourceMutations(directory:string){
         const result=await work();
         acknowledged?.();
         fs.unlinkSync(file);sync();settled=true;return result;
-      }finally{finish(settled?undefined:`memory-source-mutation:${id}`);}
+      }finally{activeMutations--;finish(settled?undefined:`memory-source-mutation:${id}`);}
     },
   };
 }

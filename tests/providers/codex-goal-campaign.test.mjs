@@ -38,6 +38,32 @@ test('inert native goal fixture establishes a real accepted session and canonica
   assert.equal(runs(store,agent.id).length,1);
  },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodexGoal(root)).adapter});
 });
+test('an ordinary Run settles once on its accepted turn despite a buffered prior completion',{timeout:30000},async t=>{
+ let store,native;
+ await withFixture(t,async f=>{
+  const chat=await f.createChat('Ordinary turn ownership'),agent=await f.createIdleAgent(chat,'Worker');
+  store.updateAgent(agent.id,{model:'fixture',effort:'medium'});
+  await f.send(agent.id,'Accept this ordinary native turn.');
+  const accepted=await until(()=>store.sqlite.prepare("SELECT i.run_id,i.provider_turn_id FROM scheduler_prompt_injections i JOIN scheduler_runs r ON r.id=i.run_id WHERE r.agent_id=? AND i.kind='turn' AND i.state='acknowledged' AND i.provider_turn_id IS NOT NULL").get(agent.id),'accepted native turn identity');
+  assert.equal(accepted.provider_turn_id,'ordinary-2');
+  await native.control('start-ordinary');
+  await native.control('text',{text:'The accepted ordinary turn is active.'});
+  await observedText(store,agent.id,'The accepted ordinary turn is active.');
+  const terminals=async()=>(await native.requests()).filter(row=>row.notification==='turn/completed').map(row=>row.params.turn.id);
+  assert.deepEqual(await terminals(),['prior-1']);
+  const schedulerRow=()=>store.sqlite.prepare('SELECT status,terminal_at FROM scheduler_runs WHERE id=?').get(accepted.run_id);
+  assert.equal(schedulerRow().status,'running');
+  assert.equal(schedulerRow().terminal_at,null);
+  const events=()=>store.readEvents(agent.id).map(row=>row.event);
+  assert.ok(!events().some(event=>event.type==='text'&&event.delta?.includes('Prior result')));
+  await native.control('reply',{text:'The accepted turn has finished.'});
+  await until(()=>schedulerRow()?.status==='completed','exact accepted turn completed');
+  assert.ok(schedulerRow().terminal_at);
+  assert.deepEqual(await terminals(),['prior-1','ordinary-2']);
+  assert.equal(events().filter(event=>event.type==='turn_done'&&event.executionId===accepted.run_id).length,1);
+  assert.equal(runs(store,agent.id).length,1);
+ },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodexGoal(root,{bufferPriorOrdinaryTurn:true})).adapter});
+});
 test('native Codex goal owns one scheduler Run across two turns and both completion boundaries',{timeout:90000},async t=>{
  let store,native;
  await withFixture(t,async f=>{

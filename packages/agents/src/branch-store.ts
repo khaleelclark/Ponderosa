@@ -1,4 +1,5 @@
-import {hasExactBranchRecoveryProof} from './branch-result-recovery-proof.js';
+import {inspectExactBranchRecoveryProof} from './branch-result-recovery-proof.js';
+import {persistentBranchResultOwner} from './branch-result-resident-owner.js';
 import { branchAdmissionHeld, branchAdmissionHoldsExecution } from "./branch-admission-hold.js";
 import {readBranchExpertCopy,reserveBranchExpertCopy,sealBranchExpertSnapshot,bindBranchExpertCopy,reserveBranchExpertChat,reserveBranchExpertImport,reviewBranchExpertAccess,reserveBranchExpertFinal,sealBranchExpertFinal,verifyBranchExpertFinal,renewBranchExpertSnapshot,renewBranchExpertFinal,resumeBranchExpertSnapshot,type BranchExpertCopyReceipt} from "./branch-expert-copy.js";
 import {fenceBranchFinalResourceExit,fenceBranchExpertCopyExit} from './branch-generation-exit-fence.js';
@@ -63,6 +64,9 @@ import { CapabilityPolicyStore } from "./capability-policy-store.js";
 import {activeAgentProductSql} from './product-scope-sql.js';
 
 type Row = Record<string, any>;
+type SavedBranchResult = {requestId:string;sourceRunId:string;reportId:string;outputSeq:number;text:string;
+  outputHash:string;finalResult:boolean};
+type SavedBranchOwner = {projectId:string;agentId:string;conversationId:string;requiresUserCommunication?:boolean};
 const MERGE_TARGET_STATES:readonly string[]=['queued','running','waiting','completed'];
 /** Durable diagnostic key for a Branch's final deletion step. */
 export const branchDeletionErrorResourceId=(id:string):string=>`branch-finalize:${id}`;
@@ -83,6 +87,8 @@ export class BranchStore {
   private readonly capabilityPolicies: CapabilityPolicyStore;
   readonly unitSaver: BranchUnitSaver;
   private unit?: BranchUnitContext;
+  private savedResultCandidates?: Database.Statement<[string, string], Row>;
+  private nativeSavedResults?: Database.Statement<[string, string, number, string, string, string, string], Row>;
   private unitGeneration = 0;
   private readonly functionalCursors = new Map<string, {preferAttempt:boolean; path:number}>();
   private readonly approvalParked = new Set<string>();
@@ -2519,11 +2525,11 @@ export class BranchStore {
       (SELECT 1 FROM branch_paths p WHERE p.execution_id=e.id AND p.state IN ('active','waiting','joining','canceling'))))
       OR (r.state='retired' AND (EXISTS(SELECT 1 FROM conversations c WHERE c.id=r.chat_id)
         OR EXISTS(SELECT 1 FROM conversation_deletion_receipts d WHERE d.conversation_id=r.chat_id AND (d.storage_cleanup_completed=0 OR d.server_cleanup_completed=0)))))`;
-  resourceCleanupCandidates(): Array<{ stepExecutionId: string; agentIds: string[]; chatId?: string; branchId: string; executionId: string }> {
+  resourceCleanupCandidates(): Array<{ stepExecutionId: string; generation: number; agentIds: string[]; chatId?: string; branchId: string; executionId: string }> {
     let rows=this.rows(`SELECT r.rowid position,r.* ${this.resourceCleanupQuery} AND r.rowid>? AND r.rowid<=? ORDER BY r.rowid LIMIT 20`,this.cleanupCursor,this.cleanupCeiling);
     if(!rows.length){this.cleanupCursor=0;this.cleanupCeiling=this.row("SELECT COALESCE(MAX(rowid),0) n FROM branch_resources")!.n;rows=this.rows(`SELECT r.rowid position,r.* ${this.resourceCleanupQuery} AND r.rowid<=? ORDER BY r.rowid LIMIT 20`,this.cleanupCeiling)}
     if(rows.length)this.cleanupCursor=rows.at(-1)!.position;
-    return rows.map(r=>({stepExecutionId:r.step_execution_id,chatId:r.chat_id??undefined,branchId:this.execution(r.execution_id)!.branchId,executionId:r.execution_id,agentIds:this.rows("SELECT agent_id FROM branch_resource_members WHERE step_execution_id=? ORDER BY agent_id",r.step_execution_id).map(m=>m.agent_id)}));
+    return rows.map(r=>({stepExecutionId:r.step_execution_id,generation:r.generation,chatId:r.chat_id??undefined,branchId:this.execution(r.execution_id)!.branchId,executionId:r.execution_id,agentIds:this.rows("SELECT agent_id FROM branch_resource_members WHERE step_execution_id=? ORDER BY agent_id",r.step_execution_id).map(m=>m.agent_id)}));
   }
   generationExitCapture(executionId:string,stepId:string,generation:number){return readGenerationExitCapture(this.sqlite,executionId,stepId,generation);}
   fenceGenerationExit(stepId:string){return this.unitTransaction(()=>fenceGenerationExitCapture(this.sqlite,stepId)).immediate();}
@@ -2662,8 +2668,9 @@ export class BranchStore {
       reserveBranchExpertFinal(this.sqlite,executionId,stepId,source,fenceSha256);return source;
     }).immediate();
   }
-  retryExpertFinal(executionId:string,stepId:string,previous:import('@ponderosa/core').CheckpointPackageSource):void {
-    this.unitTransaction(()=>renewBranchExpertFinal(this.sqlite,executionId,stepId,previous,{...previous,checkpointId:randomUUID()}))();
+  retryExpertFinal(executionId:string,stepId:string,previous:import('@ponderosa/core').CheckpointPackageSource,reason:import("./branch-expert-copy.js").ExpertFinalRetryReason="source_changed"):void {
+    const replacement=reason==="source_changed"||reason==="interrupted"?{...previous,checkpointId:randomUUID()}:undefined;
+    this.unitTransaction(()=>renewBranchExpertFinal(this.sqlite,executionId,stepId,previous,reason,replacement))();
   }
   sealExpertFinal(executionId:string,stepId:string,receipt:import('@ponderosa/core').CheckpointPackageReceipt):void {
     if(!this.sqlite.inTransaction)throw Error('Expert final seal requires the package owner transaction');
@@ -2718,6 +2725,8 @@ export class BranchStore {
     if(actionProvenance&&stableJson(actionProvenance)!==stableJson(BRANCH_RESOURCE_RETIREMENT_ACTION_PROVENANCE))throw Error('Unknown resource retirement provenance');
     this.unitTransaction(()=>{
       const r=this.row("SELECT * FROM branch_resources WHERE step_execution_id=?",stepExecutionId); if(!r)return;
+      const expert=readBranchExpertCopy(this.sqlite,r.execution_id,stepExecutionId);
+      if(expert?.state==='active'&&expert.copyChatId)requireGenerationExitDeletionReady(this.sqlite,{conversationId:expert.copyChatId});
       if(r.state==='retired'){this.run('UPDATE branch_resources SET error=NULL WHERE step_execution_id=?',stepExecutionId);this.run('DELETE FROM branch_retirement_errors WHERE resource_id=?',r.chat_id);return;}
       const ids=this.rows("SELECT agent_id FROM branch_resource_members WHERE step_execution_id=?",stepExecutionId).map(m=>m.agent_id);
       if(!this.resourceCanRetire(stepExecutionId,ids) || this.row("SELECT 1 FROM branch_resource_members m JOIN agents a ON a.id=m.agent_id WHERE m.step_execution_id=? AND a.deleted_at IS NULL",stepExecutionId))throw new Error("Resource retirement is no longer eligible");
@@ -3953,26 +3962,14 @@ export class BranchStore {
     })();
   }
   private recoverExactResult(execution:BranchExecutionDto,attempt:Row,step:BranchStep,now:string):void {
-    if(step.kind!=='agent'||step.target.kind!=='ephemeral_agent'||step.requireUserCommunication||!this.functionalReady(execution.id))return;
-    const owner=this.row(`SELECT request.project_id AS projectId,request.recipient_agent_id AS agentId,
-      request.conversation_id AS conversationId FROM branch_resources resource
-      JOIN coordination_requests request ON request.id=?
-        AND request.recipient_agent_id=resource.root_agent_id AND request.conversation_id=resource.chat_id
-      JOIN agents agent ON agent.id=request.recipient_agent_id AND agent.project_id=request.project_id
-        AND agent.conversation_id=request.conversation_id AND agent.deleted_at IS NULL
-      WHERE resource.execution_id=? AND resource.step_execution_id=?
-        AND resource.state='active' AND resource.retry_draining=0`,attempt.request_id,execution.id,attempt.step_execution_id);
-    if(!owner)return;
+    if(step.kind!=='agent'||step.requireUserCommunication||
+       (step.target.kind!=='persistent_agent'&&step.target.kind!=='ephemeral_agent')||!this.functionalReady(execution.id))return;
     const saved=this.savedResultCandidate(execution.id,attempt.step_execution_id);
     if(!saved?.finalResult||saved.requestId!==attempt.request_id)return;
-    if(step.stateWrites?.length){
-      try {branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),
-        this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,{failed:false,output:saved.text});}
-      catch{return;}
-    }
-    const proof=hasExactBranchRecoveryProof(this.sqlite,{...saved,agentId:owner.agentId,projectId:owner.projectId,
-      conversationId:owner.conversationId});
-    if(!proof)return;
+    const owner=this.savedResultOwner(execution.id,attempt.step_execution_id,step,saved.requestId);
+    if(!owner||owner.requiresUserCommunication||!this.validSavedStateWrites(execution,step,saved.text))return;
+    const proof=this.savedResultProof(step,saved,owner);
+    if(!('sourceFence' in proof))return;
     const outcome=this.coordination.recordExactBranchResult({...saved,...proof,now});
     if(outcome.state!=='completed')throw Error('Exact Branch Request result could not be recorded');
     const terminal=this.row(`SELECT id FROM coordination_request_updates WHERE request_id=? AND resulting_version=?
@@ -3990,21 +3987,113 @@ export class BranchStore {
     },now);
   }
 
-  savedResultCandidate(executionId:string,stepExecutionId:string):{requestId:string;sourceRunId:string;reportId:string;outputSeq:number;text:string;outputHash:string;finalResult:boolean;canComplete:boolean}|undefined {
+  private savedResultOwner(executionId:string,stepExecutionId:string,step:Extract<BranchStep,{kind:'agent'}>,
+    requestId:string):SavedBranchOwner|undefined {
+    if(step.target.kind==='persistent_agent'){
+      const resident=persistentBranchResultOwner(this.sqlite,requestId);
+      return resident?.executionId===executionId&&resident.stepExecutionId===stepExecutionId?resident:undefined;
+    }
+    if(step.target.kind!=='ephemeral_agent')return;
+    return this.row(`SELECT request.project_id AS projectId,request.recipient_agent_id AS agentId,
+      request.conversation_id AS conversationId FROM branch_resources resource
+      JOIN coordination_requests request ON request.id=?
+        AND request.recipient_agent_id=resource.root_agent_id AND request.conversation_id=resource.chat_id
+      JOIN agents agent ON agent.id=request.recipient_agent_id AND agent.project_id=request.project_id
+        AND agent.conversation_id=request.conversation_id AND agent.deleted_at IS NULL
+      WHERE resource.execution_id=? AND resource.step_execution_id=?
+        AND resource.state='active' AND resource.retry_draining=0`,requestId,executionId,stepExecutionId) as SavedBranchOwner|undefined;
+  }
+
+  private validSavedStateWrites(execution:BranchExecutionDto,step:Extract<BranchStep,{kind:'agent'}>,text:string):boolean {
+    if(!step.stateWrites?.length)return true;
+    try {
+      branchStateResult(this.definition(execution),this.rows('SELECT id,step_id FROM branch_step_executions WHERE execution_id=?',execution.id),
+        this.rows('SELECT * FROM branch_sealed_results WHERE execution_id=?',execution.id),step.id,{failed:false,output:text});
+      return true;
+    } catch {return false;}
+  }
+
+  private savedResultProof(step:Extract<BranchStep,{kind:'agent'}>,saved:SavedBranchResult,owner:SavedBranchOwner) {
+    return inspectExactBranchRecoveryProof(this.sqlite,{...saved,...owner,
+      persistentRequestId:step.target.kind==='persistent_agent'?saved.requestId:undefined});
+  }
+
+  private savedResultStep(execution:BranchExecutionDto,stepExecutionId:string) {
+    const stepRow=this.row('SELECT step_id FROM branch_step_executions WHERE id=? AND execution_id=?',stepExecutionId,execution.id);
+    const step=this.definition(execution).steps.find(item=>item.id===stepRow?.step_id);
+    return step?.kind==='agent'?step:undefined;
+  }
+
+  private savedResultCompletionRefusal(execution:BranchExecutionDto,step:Extract<BranchStep,{kind:'agent'}>,text:string) {
+    if(step.requireUserCommunication)return 'This step requires a separate Communication to the operator.';
+    if(!this.validSavedStateWrites(execution,step,text))return 'The saved output does not satisfy the step’s declared state writes.';
+  }
+
+  inspectOperatorSavedResult(executionId:string,stepExecutionId:string) {
+    const selection=this.savedResultSelection(executionId,stepExecutionId);
+    if(!selection)return;
+    const {execution,step,saved}=selection;
+    const completionBlockedReason=this.savedResultCompletionRefusal(execution,step,saved.text);
+    // Pinned recovery diagnostics explain automatic holds without controlling operator review.
+    const reason=completionBlockedReason??(step.target.kind==='persistent_agent'||step.target.kind==='ephemeral_agent'
+      ?this.inspectPinnedSavedResult(execution,stepExecutionId,step,saved,completionBlockedReason).reason:undefined);
+    return {saved,completionBlockedReason,reason};
+  }
+
+  inspectSavedResult(executionId:string,stepExecutionId:string) {
+    const selection=this.savedResultSelection(executionId,stepExecutionId);
+    if(!selection)return;
+    const {execution,step,saved}=selection;
+    const completionBlockedReason=this.savedResultCompletionRefusal(execution,step,saved.text);
+    return this.inspectPinnedSavedResult(execution,stepExecutionId,step,saved,completionBlockedReason);
+  }
+
+  private inspectPinnedSavedResult(execution:BranchExecutionDto,stepExecutionId:string,
+    step:Extract<BranchStep,{kind:'agent'}>,saved:SavedBranchResult,completionBlockedReason:string|undefined) {
+    const candidate={saved,review:undefined};
+    const owner=this.savedResultOwner(execution.id,stepExecutionId,step,saved.requestId);
+    if(!owner)return {...candidate,owner:undefined,reason:'The original Agent, Chat or current attempt no longer matches the pinned step.'} as const;
+    const proof=this.savedResultProof(step,saved,owner);
+    if('reason' in proof)return {...candidate,owner,reason:proof.reason} as const;
+    if(!this.functionalReady(execution.id))return {...candidate,owner,reason:'The execution is paused for an admission or checkpoint hold.'} as const;
+    if(!this.row(`SELECT 1 FROM branch_attempts attempt JOIN branch_step_executions step ON step.id=attempt.step_execution_id
+      JOIN branch_paths path ON path.id=step.path_id AND path.execution_id=step.execution_id
+      WHERE attempt.request_id=? AND attempt.purpose='step' AND path.state IN ('active','waiting')
+        AND NOT EXISTS(SELECT 1 FROM branch_gates gate WHERE gate.step_execution_id=step.id AND gate.state='waiting')`,saved.requestId))
+      return {...candidate,owner,reason:'The current path or step still requires separate intervention.'} as const;
+    const canComplete=!completionBlockedReason;
+    const reason=completionBlockedReason??(!saved.finalResult?'The saved text lacks an exact native final-result receipt.':
+      'The native final result passes automatic proof and is awaiting reconciliation.');
+    const requestVersion:number=this.row('SELECT version FROM coordination_requests WHERE id=?',saved.requestId)!.version;
+    return {...candidate,owner,reason,review:{executionRevision:execution.revision,versionId:execution.versionId,
+      bindingRevisionId:execution.bindingRevisionId,requestVersion,sourceFence:proof.sourceFence,canComplete}} as const;
+  }
+
+  savedResultCandidate(executionId:string,stepExecutionId:string):SavedBranchResult|undefined {
+    return this.savedResultSelection(executionId,stepExecutionId)?.saved;
+  }
+
+  private savedResultSelection(executionId:string,stepExecutionId:string) {
     const execution=this.execution(executionId);
     if(!execution||!['queued','running','waiting'].includes(execution.state))return;
-    const stepRow=this.row('SELECT step_id FROM branch_step_executions WHERE id=? AND execution_id=?',stepExecutionId,executionId);
-    const step=this.definition(execution).steps.find(item=>item.id===stepRow?.step_id);
-    if(step?.kind!=='agent')return;
+    const step=this.savedResultStep(execution,stepExecutionId);
+    if(!step)return;
+    const saved=this.readSavedResultCandidate(executionId,stepExecutionId);
+    if(saved)return {execution,step,saved};
+  }
+
+  private readSavedResultCandidate(executionId:string,stepExecutionId:string):SavedBranchResult|undefined {
+    // Bind the latest attempt by step and number before probing the exact Request links.
     // Both forms of evidence require one exclusive, acknowledged Request.
-    const rows=this.rows(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
+    const candidates=this.savedResultCandidates??=this.sqlite.prepare(`SELECT request.id AS requestId,source.id AS sourceRunId,report.id AS reportId,
         source.agent_id AS agentId,source.fencing_token AS fence,source.lease_owner AS workerId,source.terminal_at AS terminalAt
       FROM branch_executions execution JOIN branch_step_executions step ON step.execution_id=execution.id
       JOIN branch_paths path ON path.id=step.path_id AND path.step_execution_id=step.id
       JOIN branch_attempts attempt ON attempt.step_execution_id=step.id
+        AND attempt.number=(SELECT MAX(latest.number) FROM branch_attempts latest WHERE latest.step_execution_id=step.id)
       JOIN coordination_requests request ON request.id=attempt.request_id
-      JOIN activation_sources report_link ON report_link.source_kind='request' AND report_link.source_id=request.id
-      JOIN agent_activations report ON report.id=report_link.activation_id AND report.project_id=request.project_id
+      CROSS JOIN activation_sources report_link ON report_link.source_kind='request' AND report_link.source_id=request.id
+      CROSS JOIN agent_activations report ON report.id=report_link.activation_id AND report.project_id=request.project_id
         AND report.agent_id=request.recipient_agent_id AND report.kind='coordination_request'
         AND report.scope_key=CASE WHEN request.conversation_id IS NOT NULL THEN 'conversation:'||request.conversation_id
           ELSE 'agent:'||request.recipient_agent_id END
@@ -4014,7 +4103,6 @@ export class BranchStore {
         AND packet.agent_id=source.agent_id AND packet.project_id=source.project_id
       WHERE execution.id=? AND step.id=? AND execution.cancel_requested=0 AND attempt.cancel_requested=0
         AND step.state='waiting' AND attempt.state='waiting' AND request.state IN ('open','in_progress')
-        AND NOT EXISTS(SELECT 1 FROM branch_attempts newer WHERE newer.step_execution_id=step.id AND newer.number>attempt.number)
         AND json_extract(report.payload_json,'$.requestId')=request.id
         AND source.status='completed' AND source.terminal_at IS NOT NULL AND source.prompt_injection_state='injected'
         AND report.state IN ('pending','retry_pending') AND report.dispatch_policy='next_run'
@@ -4052,11 +4140,12 @@ export class BranchStore {
             AND (rollover.terminal_at IS NULL OR EXISTS(SELECT 1 FROM scheduler_run_activations held
               JOIN scheduler_runs run ON run.id=held.run_id WHERE held.activation_id=handoff.id
                 AND (run.terminal_at IS NULL OR ${runExitUnprovenSql('run.id','run.prompt_injection_state')}))))
-      LIMIT 2`,executionId,stepExecutionId);
+      LIMIT 2`);
+    const rows=candidates.all(executionId,stepExecutionId);
     if(rows.length!==1)return;
     const {requestId,sourceRunId,reportId,agentId,fence,workerId,terminalAt}=rows[0]!;
     // Older receipts can still be reviewed. Only a matching worker and independently bound turn can auto-complete.
-    const native=this.rows(`SELECT receipt.seq AS outputSeq,json_extract(receipt.payload_json,'$.text') AS text,
+    const nativeResults=this.nativeSavedResults??=this.sqlite.prepare(`SELECT receipt.seq AS outputSeq,json_extract(receipt.payload_json,'$.text') AS text,
         json_extract(receipt.payload_json,'$.outputHash') AS outputHash,
         json_extract(receipt.payload_json,'$.workerId')=? AND
           delivery.provider_turn_id=json_extract(receipt.payload_json,'$.providerTurnId') AS nativeCustody,
@@ -4072,8 +4161,8 @@ export class BranchStore {
         ON delivery.id=json_extract(receipt.payload_json,'$.injectionId') AND delivery.run_id=?
         AND delivery.kind='turn' AND delivery.state='acknowledged'
       WHERE receipt.agent_id=? AND receipt.type='provider_final_result'
-        AND json_extract(receipt.payload_json,'$.executionId')=? LIMIT 2`,
-      workerId,terminalAt,fence,workerId,sourceRunId,agentId,sourceRunId);
+        AND json_extract(receipt.payload_json,'$.executionId')=? LIMIT 2`);
+    const native=nativeResults.all(workerId,terminalAt,fence,workerId,sourceRunId,agentId,sourceRunId);
     const proof=native.length===0
       ? this.savedWorkLogResult(agentId,sourceRunId)
       : native.length===1&&native[0]?.valid ? native[0] : undefined;
@@ -4084,7 +4173,7 @@ export class BranchStore {
     const outputHash=createHash('sha256').update(text).digest('hex');
     if(native.length&&proof.outputHash!==outputHash)return;
     return {requestId,sourceRunId,reportId,outputSeq:proof.outputSeq,text,outputHash,
-      finalResult:native.length===1&&proof.nativeCustody===1,canComplete:!step.requireUserCommunication};
+      finalResult:native.length===1&&proof.nativeCustody===1};
   }
 
   private savedWorkLogResult(agentId:string,sourceRunId:string):Row|undefined {
@@ -4125,7 +4214,11 @@ export class BranchStore {
       const saved=this.savedResultCandidate(executionId,stepExecutionId);
       if(!saved||saved.sourceRunId!==input.sourceRunId)throw Error('This step no longer has a recoverable saved result.');
       if(saved.outputHash!==input.outputHash)throw Error('The saved result changed.');
-      if(input.disposition==='completed'&&!saved.canComplete)throw Error('This step requires user Communication. Review the saved text and record the step as blocked.');
+      if(input.disposition==='completed'){
+        const step=this.savedResultStep(execution,stepExecutionId)!;
+        const refusal=this.savedResultCompletionRefusal(execution,step,saved.text);
+        if(refusal)throw Error(refusal+' Review the saved text and record the step as blocked.');
+      }
       const result=this.coordination.recordReviewedBranchResult({requestId:saved.requestId,
         updateId:`branch-result-recovery:${payloadHash({executionId,stepExecutionId,key:input.commandKey})}`,
         kind:input.disposition,text:saved.text,sourceRunId:saved.sourceRunId,outputSeq:saved.outputSeq,outputHash:input.outputHash,now});

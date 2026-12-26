@@ -63,7 +63,16 @@ for(const stage of ['active','requested refresh','handoff','replacement'])test(`
   assert.equal(store.sqlite.prepare('SELECT state FROM coordination_requests WHERE id=?').get(request.id).state,request.state);
   assert.deepEqual(store.sqlite.prepare('SELECT activation_id FROM scheduler_run_activations WHERE run_id=? ORDER BY activation_id').all(run.id),attached);
   assert.ok((await f.detail(agent.id)).coordinationV3.pause);
-  await f.send(agent.id,'Queued while paused remains future work',{activeRunDelivery:'queue'});
+  const queued=await f.send(agent.id,'Queued while paused remains future work',{activeRunDelivery:'queue'});
+  const health=f.ok(await f.api('GET', `/api/conversations/${chat.id}/agent-health`)).agents.find(row=>row.agentId===agent.id);
+  assert.equal(health.deliveryQueue?.ready,0);
+  assert.ok(health.deliveryQueue.holds.some(hold=>hold.reason==='scope_paused'));
+  const refresh=f.ok(await f.api('POST', `/api/conversations/${chat.id}/message-delivery-receipts`, {
+   communicationEventIds:[queued.communicationEventId], activationIds:[],
+  }));
+  assert.equal(refresh.items[0].deliveryReceipts[0].eligibility?.reason,'scope_paused');
+  const composer=f.ok(await f.api('GET', `/api/agents/${agent.id}/queued-messages`));
+  assert.ok(composer.some(row=>row.communicationEventId===queued.communicationEventId),'Manageable explicit next-Run delivery remains in the composer');
   assert.equal(f.turns.filter(x=>x.agentId===agent.id).length,before);
   if(stage==='active'){
    await f.reopen();

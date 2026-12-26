@@ -1,5 +1,6 @@
+import { observeIndependentSourceWrite } from './source-capture-boundary.js';
 import type {WorkingFileTransportPart} from "./working-file-transport.js";
-import { uncertainContextRecoverySourceSql, stoppedContextSourceSql, stoppedContextRecoverySourceSql } from './coordination-v3-context-recovery-authority.js';
+import { completedUnknownSteeringSql, uncertainContextRecoverySourceSql, stoppedContextSourceSql, stoppedContextRecoverySourceSql } from './coordination-v3-context-recovery-authority.js';
 import type {CanonicalGeneratedHooksProof} from '@ponderosa/core';
 import {validateGeneratedHookNamespaceProof} from './generated-hook-namespace-proof.js';
 import {destinationAdmissionHeld} from './coordination-v3-destination-staging.js';
@@ -420,7 +421,7 @@ export class AgentStore extends AgentEventSessionFacade {
    * making transport retries idempotent while detecting identity collisions.
    */
   appendCommunicationEvent(input: CommunicationEvent): { event: CommunicationEvent; replayed: boolean } {
-    return this.projectionProgress.run([
+    const append = () => this.projectionProgress.run([
       communicationEventsPath(this.dataDirectory, input.projectId),
       communicationProjectionsPath(this.dataDirectory, input.projectId),
     ], () => {
@@ -441,6 +442,10 @@ export class AgentStore extends AgentEventSessionFacade {
       );
       return result;
     });
+    // Plain human broadcasts only append to the validated Project journal and its indexes.
+    return input.intent === "broadcast" && input.sender.kind === "user" &&
+      !input.attachments?.length && !input.artifactIds?.length && !input.document
+      ? observeIndependentSourceWrite(this.client, input.projectId, append) : append();
   }
 
   private ensureCommunicationBehaviorProjections(event: CommunicationEvent): void {
@@ -533,7 +538,7 @@ export class AgentStore extends AgentEventSessionFacade {
     const rolloverId = snapshot?.type === "context_rollover_session_accepted" ? snapshot.rolloverId : undefined;
     if (!boundaryExecutionId) return undefined;
     const boundaryRun = this.client.prepare(`
-      SELECT r.provider_session_id, r.prompt_injection_state, (r.status='completed' AND ${uncertainContextRecoverySourceSql('r')}) AS recovery_eligible FROM scheduler_runs r
+      SELECT r.provider_session_id, r.prompt_injection_state, ${completedUnknownSteeringSql('r')} AS recovery_eligible FROM scheduler_runs r
       WHERE r.id = ? AND r.agent_id = ?
     `).get(boundaryExecutionId, agentId) as {
       provider_session_id: string | null;
@@ -554,14 +559,17 @@ export class AgentStore extends AgentEventSessionFacade {
     if (!boundary || !accepted?.toolContractHash || this.acceptedProviderSessionContextUsage(agentId) ||
         this.acceptedProviderSessionInputEstimate(agentId)) return undefined;
     const source = this.client.prepare(`SELECT r.id, r.status, r.provider_session_id, r.fencing_token, r.scope_key, r.project_id,
-      ${uncertainContextRecoverySourceSql('r')} AS eligible
+      ${uncertainContextRecoverySourceSql('r')} AS eligible,
+      ${completedUnknownSteeringSql('r')} AS completed_unknown_steering
       FROM scheduler_runs r WHERE r.agent_id=? AND r.prompt_injection_state<>'not_injected'
       ORDER BY fencing_token DESC LIMIT 1`).get(agentId) as {
         id:string;status:string;provider_session_id:string;fencing_token:number;scope_key:string;project_id:string;eligible:number;
+        completed_unknown_steering:number;
       } | undefined;
     if (!source?.eligible || source.provider_session_id !== boundary.sessionId) return undefined;
     return { agentId, projectId:source.project_id, providerSessionId:boundary.sessionId,
-      toolContractHash:accepted.toolContractHash, sourceRunId:source.id, sourceFence:source.fencing_token, scopeKey:source.scope_key };
+      toolContractHash:accepted.toolContractHash, sourceRunId:source.id, sourceFence:source.fencing_token, scopeKey:source.scope_key,
+      completedUnknownSteering:Boolean(source.completed_unknown_steering) };
   }
 
   /** Exact policy packet attributed to the currently accepted session, never
@@ -577,13 +585,22 @@ export class AgentStore extends AgentEventSessionFacade {
     return row?.id;
   }
 
+  /** Possible writes still fence the accepted session when recovery proof is incomplete. */
+  acceptedProviderSessionHasUnresolvedSteering(agentId: string, sessionId = this.resumeSessionState(agentId)?.sessionId): boolean {
+    return Boolean(sessionId && this.client.prepare(`SELECT 1 FROM scheduler_runs r
+      JOIN scheduler_prompt_injections steer ON steer.run_id=r.id
+      WHERE r.agent_id=? AND r.provider_session_id=? AND steer.kind='steer'
+        AND steer.state IN ('submitted','outcome_unknown')
+      LIMIT 1`).get(agentId, sessionId));
+  }
+
   /** The accepted snapshot proves a generation, not its latest turn. Same-contract
    * continuations intentionally do not rewrite that snapshot. */
   private acceptedProviderSessionCompletedRun(agentId: string) {
     const boundary = this.acceptedProviderSessionBoundary(agentId);
     if (!boundary) return undefined;
     const run = this.client.prepare(`SELECT id, status, fencing_token, provider_session_id, prompt_injection_state
-      FROM scheduler_runs WHERE agent_id=? AND fencing_token >=
+      FROM scheduler_runs r WHERE agent_id=? AND fencing_token >=
         (SELECT fencing_token FROM scheduler_runs WHERE id=?)
         AND (provider_session_id=? OR provider_session_id IS NULL)
         AND prompt_injection_state <> 'not_injected'
@@ -591,7 +608,7 @@ export class AgentStore extends AgentEventSessionFacade {
         id: string; status: string; fencing_token: number; provider_session_id: string | null; prompt_injection_state: string;
       } | undefined;
     if (run?.status !== "completed" || run.provider_session_id !== boundary.sessionId ||
-        run.prompt_injection_state !== "injected") return undefined;
+        run.prompt_injection_state !== "injected" || this.acceptedProviderSessionHasUnresolvedSteering(agentId, boundary.sessionId)) return undefined;
     const range = (type: string, lifecycle = false) => this.client.prepare(`SELECT seq FROM events
       WHERE agent_id=? AND type=? AND json_extract(payload_json, '$.executionId')=?
         ${lifecycle ? "AND json_extract(payload_json, '$.status')='running'" : ""}
@@ -916,7 +933,6 @@ export class AgentStore extends AgentEventSessionFacade {
       ...input,
       sqlite: this.client,
       agent,
-      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -932,7 +948,7 @@ export class AgentStore extends AgentEventSessionFacade {
   searchCompactionHistory(input: Omit<
     SearchCompactionHistoryInput,
     "sqlite" | "agent" | "getConversation" | "getAgent" | "getCommunicationEvent" |
-    "getLatestCommunicationRevision" | "observeMaterialization" | "boundary"
+    "getLatestCommunicationRevision" | "observeMaterialization" | "boundary" | "providerHistoryFloor"
   > & { agentId: string; boundary?: CompactionHistoryBoundary }) {
     const agent = this.getAgent(input.agentId);
     if (!agent) throw new Error("compaction-history agent is unavailable");
@@ -941,7 +957,6 @@ export class AgentStore extends AgentEventSessionFacade {
       boundary: input.boundary ?? this.communicationHistoryBoundary(agent.projectId),
       sqlite: this.client,
       agent,
-      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -955,7 +970,7 @@ export class AgentStore extends AgentEventSessionFacade {
   readCompactionHistory(input: Omit<
     ReadCompactionHistoryInput,
     "sqlite" | "agent" | "getConversation" | "getAgent" | "getCommunicationEvent" |
-    "getLatestCommunicationRevision" | "observeMaterialization" | "boundary"
+    "getLatestCommunicationRevision" | "observeMaterialization" | "boundary" | "providerHistoryFloor"
   > & { agentId: string; boundary?: CompactionHistoryBoundary }) {
     const agent = this.getAgent(input.agentId);
     if (!agent) throw new Error("compaction-history agent is unavailable");
@@ -964,7 +979,6 @@ export class AgentStore extends AgentEventSessionFacade {
       boundary: input.boundary ?? this.communicationHistoryBoundary(agent.projectId),
       sqlite: this.client,
       agent,
-      providerHistoryFloor: this.assistantMemoryHistoryFloor(agent.id,agent.projectId),
       getConversation: id => this.getConversation(id),
       getAgent: id => this.getAgent(id),
       getCommunicationEvent: (projectId, eventId) =>
@@ -1138,6 +1152,21 @@ export class AgentStore extends AgentEventSessionFacade {
     projectId: string,
   ): CommunicationReconciliationReport {
     return this.communicationProjectionLedger.reconcileCommunicationEvents(projectId);
+  }
+
+  async reconcileCommunicationEventsCooperatively(
+    projectId: string,
+    isCurrent: () => boolean,
+  ): Promise<CommunicationReconciliationReport | undefined> {
+    const steps = this.communicationProjectionLedger.communicationReconciliationSteps(projectId);
+    let deadline = performance.now() + 4;
+    while (isCurrent()) {
+      const next = steps.next();
+      if (next.done) return next.value;
+      if (performance.now() < deadline) continue;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      deadline = performance.now() + 4;
+    }
   }
 
   /** Mark executions whose durable start survived a daemon crash without a terminal record. */
@@ -1643,7 +1672,7 @@ export class AgentStore extends AgentEventSessionFacade {
   ): ConversationMessageDto | undefined {
     const conversation = this.getConversation(conversationId);
     if (!conversation) return undefined;
-    return this.projectionProgress.run([
+    const append = () => this.projectionProgress.run([
       conversationJsonPath(this.dataDirectory, conversation.projectId, conversationId),
       messageDispatchesPath(this.dataDirectory, conversation.projectId),
       communicationProjectionsPath(this.dataDirectory, conversation.projectId),
@@ -1657,6 +1686,13 @@ export class AgentStore extends AgentEventSessionFacade {
         messageReceiptKey,
         communicationEventId,
       ));
+    // This projection touches only the validated Chat, its Project journals
+    // and the append-only delivery order cursor (not an export input).
+    const event = communicationEventId && this.getCommunicationEvent(conversation.projectId, communicationEventId);
+    return event && event.intent === "broadcast" && event.sender.kind === "user" &&
+      event.conversationId === conversationId && channel === "main" && !authorAgentId &&
+      !input.attachments?.length && !input.artifactIds?.length && !deliveryIntents?.length
+      ? observeIndependentSourceWrite(this.client, conversation.projectId, append) : append();
   }
 
   getConversationDeliveryIntents(conversationId: string, createdAtOrAfter?: string): Array<{
@@ -1937,8 +1973,11 @@ export class AgentStore extends AgentEventSessionFacade {
   updateAgent(id: string, patch: UpdateAgentRequest): AgentDto | undefined {
     const agent = this.getAgent(id);
     if (!agent) return undefined;
-    return this.projectionProgress.run([agentJsonPath(this.dataDirectory, agent.projectId, id)],
+    const update = () => this.projectionProgress.run([agentJsonPath(this.dataDirectory, agent.projectId, id)],
       () => this.agentManagement.updateAgent(id, patch));
+    // A title edit writes this Agent and its Project-local handle reservation.
+    return patch.title !== undefined && Object.entries(patch).every(([key, value]) => key === "title" || value === undefined)
+      ? observeIndependentSourceWrite(this.client, agent.projectId, update) : update();
   }
 
   /** Internal installation compensation; preserves the exact reserved handle. */

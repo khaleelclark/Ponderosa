@@ -1,3 +1,4 @@
+import { useAgentLeaseClock } from "./useAgentLeaseClock";
 import AddIcon from "@mui/icons-material/Add";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
 import DownloadOutlinedIcon from "@mui/icons-material/DownloadOutlined";
@@ -69,7 +70,7 @@ import {
   type AgentStatus,
 } from "../agents";
 import { SemanticStatus, SemanticStatusCircle, semanticStatusColorToken } from "./SemanticStatus";
-import { useWorkspaceConnection } from "./WorkspaceConnectionContext";
+import { phaseResourceFresh, useWorkspaceConnection } from "./WorkspaceConnectionContext";
 import {
   agentHasCollapsedAncestor,
   agentHierarchyContextIds,
@@ -200,6 +201,8 @@ export function AgentsTab({
   scopeConversationId,
   statusByAgentId,
   healthByAgentId,
+  healthConfirmedByAgentId,
+  healthConfirmedAt,
   onOpenAgent,
   onOpenAgentSettings,
   onAgentsDeleted,
@@ -242,6 +245,8 @@ export function AgentsTab({
   scopeConversationId?: string;
   statusByAgentId: ReadonlyMap<string, AgentStatus>;
   healthByAgentId: ReadonlyMap<string, AgentHealthDto>;
+  healthConfirmedAt?: string;
+  healthConfirmedByAgentId?: ReadonlyMap<string, string | undefined>;
   onOpenAgent(agentId: string): void;
   onOpenAgentSettings?(agentId: string): void;
   onAgentsDeleted?(projectId: string, agentIds: string[]): void;
@@ -287,6 +292,7 @@ export function AgentsTab({
 }): JSX.Element {
   const queryClient = useQueryClient();
   const workspaceConnection = useWorkspaceConnection();
+  const healthNow = useAgentLeaseClock(healthByAgentId.values());
   const [statusFilters, setStatusFilters] = useState<StatusFilter[]>([]);
   const [masterFilter, setMasterFilter] = useState<string>("all");
   const effectiveMasterFilter = conversationFilterValue ?? masterFilter;
@@ -994,7 +1000,9 @@ export function AgentsTab({
               const statusPresentation = agentStatusPresentation(health, {
                 status,
                 connectionStatus: workspaceConnection.status,
-                phaseEvidenceFresh: workspaceConnection.phaseEvidenceFresh,
+                phaseEvidenceFresh: phaseResourceFresh(workspaceConnection, "Agent Statuses"),
+                confirmedAt: healthConfirmedByAgentId?.get(agent.id) ?? healthConfirmedAt,
+                now: healthNow,
                 agentNameForId: agentId => agentNamesById.get(agentId),
               });
               const projectName = projectByAgentId?.get(agent.id)?.label;
@@ -1166,10 +1174,10 @@ export function AgentsTab({
                       <Tooltip title={statusPresentation.detail} describeChild>
                         <Box component="span" role="img" tabIndex={0} aria-label={statusPresentation.accessibleLabel}
                           sx={{ display: "inline-flex", alignItems: "center", mx: .75, minHeight: 24, color: theme => semanticStatusColorToken(statusPresentation.status, theme.palette.mode) }}>
-                          {statusPresentation.status !== "needs_decision" && <Box component="span" sx={{ display: "none", [compact]: { display: "inline-flex" } }}>
+                          {statusPresentation.status !== "needs_decision" && !statusPresentation.lastSeenWorking && <Box component="span" sx={{ display: "none", [compact]: { display: "inline-flex" } }}>
                             <SemanticStatusCircle />
                           </Box>}
-                          <Box component="span" aria-hidden="true" sx={{ display: "inline-flex", ...(statusPresentation.status === "needs_decision" ? {} : { [compact]: { display: "none" } }) }}>
+                          <Box component="span" aria-hidden="true" sx={{ display: "inline-flex", ...(statusPresentation.status === "needs_decision" || statusPresentation.lastSeenWorking ? {} : { [compact]: { display: "none" } }) }}>
                             <SemanticStatus status={statusPresentation.status} label={statusPresentation.label} />
                           </Box>
                         </Box>

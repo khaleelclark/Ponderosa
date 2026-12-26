@@ -5,6 +5,7 @@ import { writeJsonAtomic, lstatSync, readFileSync } from "@ponderosa/native-host
 import { chatBrowserOwnerId, type BrowserSessionDto } from "@ponderosa/core";
 import type { FastifyInstance } from "fastify";
 import { guardedAttemptConsumer, guardedFixtureScope, readGuardedFixtureAttempt } from "./guarded-browser-fixture.js";
+import { managedBrowserDisabled } from "./browser-security.js";
 import { BrowserSessionError, type BrowserSessionManager, type BrowserScope } from "./browser-session-manager.js";
 import { formHash, formId, formObject, parseRuntimeFormMapping, parseRuntimeFormPacket, runtimeFormAvailable,
   runtimeFormEnrollment, runtimeFormJson, runtimeFormMultipart, runtimeFormRequest, runtimeFormTarget, type RuntimeFormPacket } from "./runtime-form-contract.js";
@@ -37,6 +38,7 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
   app.post("/internal/guarded-browser-form-admission", async (request, reply) => {
     const token = /^Bearer ([A-Za-z0-9_-]{43})$/u.exec(request.headers.authorization ?? "")?.[1];
     if (!isLoopback(request) || !token) return reply.code(404).send();
+    if (manager.managedBrowserEnabled === false) return reply.code(503).send(managedBrowserDisabled);
     const admitted = manager.admitRuntimeFormPreparation({ agentId: chatBrowserOwnerId(chatId), projectId, runId: "", conversationId: chatId }, token);
     const scope = admitted && resolveScope(agentId, admitted.runId, chatId, admitted.opening);
     if (!scope || scope.projectId !== projectId || scope.conversationId !== chatId ||
@@ -53,8 +55,11 @@ export function registerGuardedFormRoute(app: FastifyInstance, dataDir: string, 
       }
       reply.header("Cache-Control", "no-store");
     },
-  }, async request => {
+  }, async (request, reply) => {
     const body = formObject(request.body);
+    if (manager.managedBrowserEnabled === false && body?.kind !== "read_attempt" && body?.kind !== "close") {
+      return reply.code(503).send(managedBrowserDisabled);
+    }
     const hold = (reason: string) => ({ status: "blocked", reason });
     if (!body || body.agentId !== agentId || body.conversationId !== chatId) return hold("wrong_browser_owner");
     if (body.kind === "capabilities") return { preparation: "runtime-form-v1", scope: "disposable-origin-allowlist",

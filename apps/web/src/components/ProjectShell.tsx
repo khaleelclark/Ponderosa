@@ -32,7 +32,7 @@ import { useProjectBrowser, type ProjectBrowserRequest } from "./ProjectBrowserC
 import { WorkspaceErrorBoundary } from "./WorkspaceErrorBoundary";
 import { useReportWorkspaceRead } from "./WorkspaceRefreshContext";
 import {WorkspaceQueryError,WorkspaceQueryErrors} from "./WorkspaceQueryError";
-import { resourceUnavailable, workspaceRead } from "../workspaceAvailability";
+import { resourceUnavailable, retryableWorkspaceReadFailure, workspaceRead } from "../workspaceAvailability";
 
 const loadAgentDetail = () => import("./AgentDetail").then(module => ({ default: module.AgentDetail }));
 
@@ -98,7 +98,7 @@ export function ProjectShell({
   const { agentId: routeAgentId, conversationId: routeConversationId } = nestedProjectRouteResources(route);
   const routedAgentQuery = useRoutedAgent(routeAgentId);
   const exactAgent = routedAgentQuery.data?.agent;
-  const routedAgent = !routedAgentQuery.isError && exactAgent && exactAgent.id === routeAgentId && exactAgent.projectId === projectId &&
+  const routedAgent = (!routedAgentQuery.isError || retryableWorkspaceReadFailure(routedAgentQuery.error)) && exactAgent && exactAgent.id === routeAgentId && exactAgent.projectId === projectId &&
     (!routeConversationId || exactAgent.conversationId === routeConversationId) ? exactAgent : undefined;
   const healthQuery = useAgentHealth(projectId);
   const conversations = conversationsQuery.data ?? [];
@@ -237,7 +237,7 @@ export function ProjectShell({
 
 
   if (routeResourceLoading) return <LinearProgress aria-label="Loading Requested Resource" />;
-  if (routeAgentId && routedAgentQuery.isError && !resourceUnavailable(routedAgentQuery.error)) {
+  if (routeAgentId && !routedAgent && routedAgentQuery.isError && !resourceUnavailable(routedAgentQuery.error)) {
     return <WorkspaceQueryError initial read={workspaceRead(`agent:${routeAgentId}`, "Agent", routedAgentQuery, false)} />;
   }
   if (routeResourceError) {
@@ -261,6 +261,11 @@ export function ProjectShell({
     const onClose = assistant ? onCloseBrowserOverlay! : () => navigate(browserRoute.conversationId
       ? { kind: "conversation", projectId, conversationId: browserRoute.conversationId }
       : browserRoute.agentId ? { kind: "agent", projectId, agentId: browserRoute.agentId } : { kind: "home" });
+    if (projectBrowser.managedBrowserOff) return <Box sx={{ p: 2 }}>
+      <Alert severity="info" action={<Button onClick={onClose}>{backLabel}</Button>}>
+        {projectBrowser.managedBrowserChecking ? "Checking Browser availability…" : "Ponderosa Browser is unavailable on this Engine."}
+      </Alert>
+    </Box>;
     return browserRoute.agentId && browserRoute.runId ? (
       <RecoverableLazyRoute key={`agent-browser:${browserRoute.agentId}:${browserRoute.runId}`} load={loadAgentBrowserDialog}
         componentProps={{ projectId, conversationId: browserRoute.conversationId ?? browserAgent?.conversationId,
@@ -310,7 +315,7 @@ export function ProjectShell({
         healthByAgentId={healthByAgentId}
         projectAgents={agents}
         onOpenProject={() => navigate({ kind: "home" })}
-        onOpenProjectBrowser={() => projectBrowser.open()}
+        onOpenProjectBrowser={projectBrowser.managedBrowserOff ? undefined : () => projectBrowser.open()}
         onOpenAgent={openAgent}
         onOpenVoiceReply={openVoiceReply}
         onOpenProviderError={openProviderError}
@@ -319,7 +324,7 @@ export function ProjectShell({
             onResourceDeleted?.({ kind: "agent", projectId, agentId }),
           )}
         onOpenReview={openAgentReview}
-        onOpenBrowser={(agentId, runId) => projectBrowser.openAgent?.(agentId, runId)}
+        onOpenBrowser={projectBrowser.managedBrowserOff ? undefined : projectBrowser.openAgent}
         onOpenFileActivity={openAgentFileActivity}
         onNewAgent={(master, managerAgentId) => onCreate("agent", {
           projectId,
@@ -358,6 +363,7 @@ export function ProjectShell({
           onRefreshCapabilities: refreshCapabilities,
           projectedStatus: statusByAgentId.get(route.agentId),
           projectedHealth: healthByAgentId.get(route.agentId),
+          healthConfirmedAt: healthQuery.data?.generatedAt,
           statusLoading: healthQuery.data === undefined,
           statusByAgentId: statusByAgentId,
           healthByAgentId: healthByAgentId,
@@ -385,7 +391,7 @@ export function ProjectShell({
           },
           onOpenArtifact: (artifactId) => openProjectArtifact(route.agentId, artifactId),
           onOpenReview: (path, executionId) => navigate({ kind: "review", projectId, agentId: route.agentId, ...(path ? { path } : {}), ...(executionId ? { executionId } : {}), returnTo: routeToPath(route) }),
-          onOpenBrowser: (runId) => projectBrowser.openAgent?.(route.agentId, runId),
+          onOpenBrowser: projectBrowser.managedBrowserOff ? undefined : (runId) => projectBrowser.openAgent?.(route.agentId, runId),
           onNewSubagent: openNewSubagent,
           onDeleted: (deletedAgentIds) =>
           deletedAgentIds.forEach(agentId =>

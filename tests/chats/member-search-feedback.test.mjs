@@ -22,7 +22,7 @@ const { queryKeys } = await import('../../apps/web/src/queryKeys.ts');
 const { api } = await import('../../apps/web/src/api/index.ts');
 const chat = { id: 'chat', projectId: 'project', title: 'Search fixture', defaultEngine: 'codex' };
 const agent = { id: 'reader', projectId: 'project', conversationId: chat.id, title: 'Unfiltered reader', handle: 'reader', activeEngine: 'codex', role: 'worker', createdAt: '2026-10-17T00:00:00Z', updatedAt: '2026-10-17T00:00:00Z' };
-const props = { conversationId: chat.id, initialView: 'agents', engines: [], engineCapabilities: [], projectAgents: [agent], statusByAgentId: new Map(), healthByAgentId: new Map(), preferences: {}, onRefreshCapabilities() {}, onOpenProject() {}, onOpenProjectBrowser() {}, onOpenAgent() {}, onAgentsDeleted() {}, onOpenAgentWork() {}, onOpenBrowser() {}, onNewAgent() {}, onPreferences() {}, onDeleted() {} };
+const props = { historySnapshot: {current: undefined}, conversationId: chat.id, initialView: 'agents', engines: [], engineCapabilities: [], projectAgents: [agent], statusByAgentId: new Map(), healthByAgentId: new Map(), preferences: {}, onRefreshCapabilities() {}, onOpenProject() {}, onOpenProjectBrowser() {}, onOpenAgent() {}, onAgentsDeleted() {}, onOpenAgentWork() {}, onOpenBrowser() {}, onNewAgent() {}, onPreferences() {}, onDeleted() {} };
 const page = items => ({ items, total: items.length, hasMore: false });
 const data = items => ({ pages: [page(items)], pageParams: [undefined] });
 const findRoster = node => {

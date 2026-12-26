@@ -7,6 +7,7 @@ interface CachedStatus {
   expiresAt: number;
   value?: EngineAuthStatus;
   pending?: Promise<EngineAuthStatus>;
+  observationFenced?: true;
   error?: unknown;
   observedAt?: number;
   refreshAttempted?: boolean;
@@ -21,6 +22,7 @@ type PublishAuthProbe = (authenticated: boolean, billingMode?: EngineAuthStatus[
  * spawning a new CLI process for every health poll.
  */
 export class EngineAuthStatusCache {
+  private codexRechecks = 0;
   private readonly entries = new Map<string, CachedStatus>();
   private readonly authentication = new Map<string, { authenticated: boolean; billingMode?: EngineAuthStatus["billingMode"] }>();
   constructor(
@@ -55,7 +57,13 @@ export class EngineAuthStatusCache {
       if (publishProbe) publishProbe(outcome?.authenticated === true && outcome.status !== "unknown", outcome?.billingMode);
       else this.changed(id);
     };
-    const failed = (error: unknown): never => {
+    const settleFenced = (): EngineAuthStatus => {
+      this.entries.set(id, { expiresAt: 0, lastKnown });
+      this.changed(id);
+      return { status: "unknown", authenticated: false, reason: "probe_pending" };
+    };
+    const failed = (error: unknown): EngineAuthStatus => {
+      if (entry.observationFenced) return settleFenced();
       if (this.entries.get(id) === entry) {
         const failedAt = Date.now();
         this.entries.set(id, entry.value && entry.expiresAt > failedAt
@@ -67,6 +75,7 @@ export class EngineAuthStatusCache {
     };
     const pending = Promise.resolve().then(load).then(
       (rawValue) => {
+        if (entry.observationFenced) return settleFenced();
         let value: EngineAuthStatus;
         try {
           value = projectProviderAuthStatus(rawValue);
@@ -113,14 +122,16 @@ export class EngineAuthStatusCache {
   }
 
   /** Read-only scheduling/read-model observation; never launches a probe. */
-  snapshot(id: string): { billingMode?: EngineAuthStatus["billingMode"]; diagnosticFailure?:EngineAuthStatus["diagnosticFailure"]; state: "known" | "unknown"; authenticated?: boolean; observedAt?: string; lastKnown?: { authenticated: boolean; observedAt: string } } {
+  snapshot(id: string): { billingMode?: EngineAuthStatus["billingMode"]; diagnosticFailure?:EngineAuthStatus["diagnosticFailure"]; state: "known" | "unknown"; reason?: EngineAuthStatus["reason"]; nextAttemptAt?: string; authenticated?: boolean; observedAt?: string; lastKnown?: { authenticated: boolean; observedAt: string } } {
     const current = this.entries.get(id);
     const now = Date.now();
     if (current?.value && current.value.status !== "unknown" && current.expiresAt > now) {
       return { state: "known", ...(current.value.billingMode ? { billingMode: current.value.billingMode } : {}), ...(current.value.diagnosticFailure?{diagnosticFailure:current.value.diagnosticFailure}:{}), authenticated: current.value.authenticated, observedAt: new Date(current.observedAt!).toISOString() };
     }
     const known = current?.lastKnown;
-    return { state: "unknown", ...(current?.observedAt ? { observedAt: new Date(current.observedAt).toISOString() } : {}), ...(known && now - known.observedAt <= 300_000
+    return { state: "unknown", reason: current?.pending || !current || current.expiresAt === 0 ? "probe_pending" : current.value?.reason,
+      ...(current && !current.pending && current.expiresAt > now ? { nextAttemptAt: new Date(current.expiresAt).toISOString() } : {}),
+      ...(current?.observedAt ? { observedAt: new Date(current.observedAt).toISOString() } : {}), ...(known && now - known.observedAt <= 300_000
       ? { lastKnown: { authenticated: known.authenticated, observedAt: new Date(known.observedAt).toISOString() } } : {}) };
   }
 
@@ -137,6 +148,21 @@ export class EngineAuthStatusCache {
     return this.get(id, load);
   }
 
+  codexAccountBoundary(): import("@ponderosa/core").CodexAccountBoundary {
+    return { prepared: this.codexRechecks, current: () => this.codexRechecks };
+  }
+
+  recheck(id: string, load: () => Promise<EngineAuthStatus>): Promise<EngineAuthStatus> {
+    if (id === "codex") this.codexRechecks++;
+    const current = this.entries.get(id);
+    // Collect a fresh result without expiring still-valid sign-in proof. The
+    // Recheck caller receives the probe result itself, not the fallback.
+    if (current?.value?.authenticated && !current.value.diagnosticFailure && current.expiresAt > Date.now()) {
+      return this.load(id, load, true);
+    }
+    return this.refresh(id, load);
+  }
+
   confirmDiagnosticExit(id: string, observedAt: string): boolean {
     const current = this.entries.get(id);
     if (!current?.value?.diagnosticFailure || current.pending || current.expiresAt <= Date.now() ||
@@ -145,6 +171,19 @@ export class EngineAuthStatusCache {
     this.entries.set(id, { ...current, value });
     this.changed(id);
     return true;
+  }
+
+  /** Re-enable requires a new observation. A pre-enable diagnostic still
+   * owns its slot until it settles, and its result cannot authorize intake. */
+  resetObservation(id: string): void {
+    const current = this.entries.get(id);
+    if (!current) return;
+    if (current.pending) {
+      current.observationFenced = true;
+      current.expiresAt = 0;
+    } else {
+      this.entries.set(id, { expiresAt: 0, lastKnown: current.lastKnown });
+    }
   }
 
   invalidate(id: string): void {

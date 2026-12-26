@@ -730,11 +730,22 @@ test('a held report can record the exact finished Branch result once across rest
   const candidate=(await app.inject(url)).json();
   assert.deepEqual(candidate,{available:true,sourceRunId:source.runId,text:output,
    outputHash:createHash('sha256').update(output).digest('hex')});
+  const detail=branches.detail(f.execution.id);
+  const native=branches.inspectSavedResult(f.execution.id,detail.steps[0].id);
+  assert.equal(native.review,undefined);
+  assert.match(native.reason,/no longer matches the pinned step/);
   const {sourceRunId,outputHash}=candidate;
-  const payload={commandKey:'recover-shortlist',expectedRevision:branches.execution(f.execution.id).revision,
+  const payload={commandKey:'recover-shortlist',expectedRevision:detail.execution.revision,
    sourceRunId,outputHash,disposition:'completed'};
+  const request=()=>opened.sqlite.prepare('SELECT state,version FROM coordination_requests WHERE id=?').get(requestId);
+  const before=request();
+  assert.equal(before.state,'open');
   assert.equal((await app.inject({method:'POST',url,payload:{...payload,outputHash:'0'.repeat(64)}})).statusCode,409);
-  assert.equal((await app.inject({method:'POST',url,payload})).statusCode,200);
+  assert.deepEqual(request(),before);
+  assert.equal(branches.execution(f.execution.id).revision,payload.expectedRevision);
+  assert.deepEqual((await app.inject(url)).json(),candidate);
+  const committed=await app.inject({method:'POST',url,payload});
+  assert.equal(committed.statusCode,200);
   const afterCommand=new AgentStore(f.root);
   try{
    const restarted=new BranchStore(afterCommand.sqlite,new CoordinationV3Store(afterCommand.sqlite));
@@ -742,7 +753,9 @@ test('a held report can record the exact finished Branch result once across rest
    assert.equal(restarted.execution(f.execution.id).state,'completed');
    assert.equal(restarted.detail(f.execution.id).steps[0].result.output,output);
   }finally{afterCommand.close()}
-  assert.equal((await app.inject({method:'POST',url,payload})).statusCode,200);
+  const replay=await app.inject({method:'POST',url,payload});
+  assert.equal(replay.statusCode,200);
+  assert.deepEqual(replay.json(),committed.json());
   assert.equal(opened.sqlite.prepare('SELECT count(*) n FROM coordination_request_updates WHERE request_id=?').get(requestId).n,1);
   assert.equal(opened.sqlite.prepare('SELECT count(*) n FROM scheduler_runs').get().n,2);
   assert.equal(coordination.peekNextRunnable(),undefined);

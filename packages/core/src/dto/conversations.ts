@@ -219,6 +219,15 @@ export type MessageDeliveryReceiptState =
   | "failed"
   | "cancelled";
 
+/** Committed queue and provider evidence, independent of reply completion. */
+export interface DeliveryEligibilityDto {
+  state: "ready" | "timed" | "held" | "attached" | "acknowledged" | "finished";
+  since: string;
+  nextAt?: string;
+  reason?: "settings_transition" | "scope_paused" | "current_run" | "recovery_required" |
+    "scheduler_hold" | "deployment_drain" | "scheduler_capacity" | "asset_maintenance" | QueuedAdmissionBlockerDto["kind"];
+}
+
 /** Operational receipt; the authored Communication remains immutable. */
 export interface MessageDeliveryReceiptDto {
   activationId: string;
@@ -228,6 +237,7 @@ export interface MessageDeliveryReceiptDto {
   /** Exact provider execution reached by a recovery activation, when distinct. */
   recoveryExecutionId?: string;
   state: MessageDeliveryReceiptState;
+  eligibility?: DeliveryEligibilityDto;
   /** Exact queued work held by a failed or uncertain settings handoff. */
   settingsTransitionHold?: "retry_available" | "review_required";
   /** This saved input is blocked by this Agent's exact uncertain retained session. */
@@ -266,7 +276,7 @@ export interface MessageDeliveryReceiptDto {
     "provider_not_ready" | "provider_unsupported" | "preparation_retry" | "run_starting" | "scheduler_pending";
   /** Current shared health/admission projection for an unstarted delivery;
    * never evidence that this message reached an earlier Run. */
-  queueWaitReason?: QueuedAdmissionBlockerDto["kind"] | "current_run" | "provider_retry" | "deployment_drain" | "scheduler_capacity";
+  queueWaitReason?: QueuedAdmissionBlockerDto["kind"] | "current_run" | "provider_retry" | "deployment_drain" | "scheduler_capacity" | "asset_maintenance";
   /** Temporary, bounded public commentary for this exact acknowledged delivery.
    * Not authored Communication, completion, or proof of semantic understanding. */
   liveProgress?: { text: string; createdAt: string; seq: number; truncated?: true; recipientHandle: string;
@@ -959,10 +969,15 @@ export interface AssistantCorrectionChoice {
   label: string;
 }
 
+export interface AssistantTaskResultReference {
+  taskId: string;
+  receipt: string;
+}
+
 type ImmediateAgentMessageRequest = AgentMessageRequestBase & (
-  | { intent?: undefined; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}> }
+  | { intent?: undefined; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}>; taskResults?: AssistantTaskResultReference[]; taskResultsReplySourceEventId?: string }
   | { intent: "broadcast"; recipientAgentIds?: never }
-  | { intent: "direct_to_user"; recipientAgentIds?: never; terminalResults?: Array<{requestId: string; version: number}> }
+  | { intent: "direct_to_user"; recipientAgentIds?: never; messagePurpose?: "progress"; taskProgress?: {taskId: string; instructionRevision: number; milestone: "queued"}; terminalResults?: Array<{requestId: string; version: number}>; taskResults?: AssistantTaskResultReference[]; taskResultsReplySourceEventId?: string }
   | {
       intent: "collaboration";
       /** Stable agent IDs; display handles are presentation only. Must be non-empty. */

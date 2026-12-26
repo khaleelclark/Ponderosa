@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from '../../apps/server/dist/app.js';
 import { processBirthMarker } from '@ponderosa/engines';
@@ -20,6 +21,25 @@ class Events {
   end() { this.ended = true; for (const resolve of this.waiters.splice(0)) resolve({ done: true }); }
   [Symbol.asyncIterator]() { return this; }
   next() { return this.items.length ? Promise.resolve({ value: this.items.shift(), done: false }) : this.ended ? Promise.resolve({ done: true }) : new Promise(resolve => this.waiters.push(resolve)); }
+}
+
+export async function holdInertDiagnostic(options, started, release) {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+  const exited = once(child, 'exit');
+  try {
+    await once(child, 'spawn');
+    const handle = {
+      processIdentity: { pid: child.pid, pgid: child.pid, birthMarker: processBirthMarker(child.pid) },
+      isAlive: () => child.exitCode === null && child.signalCode === null,
+      close: async () => { child.kill(); await exited; },
+    };
+    options.onRuntimeSpawned(handle);
+    started(handle);
+    await release;
+  } finally {
+    child.kill();
+    await exited;
+  }
 }
 
 export async function until(read, label, timeout = 10_000) {
@@ -48,7 +68,7 @@ export function runtimeAttachmentPaths(value) {
 // The child is real but inert: no shell, network, provider account or user data.
 // Inert Windows roots cannot spawn descendants and are assigned to an exact
 // kill-on-close Job before publication; POSIX roots keep their detached group.
-export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, browserServiceSocket, diagnosticProvider = false, beforeRuntimeClose, operatorOrigins, providerAuthStatus, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, shareWorkspaceActivity, supportsVoiceReplyStream = false, assistantGmailArrival, assistantIntakeOracle } = {}) {
+export async function fixture({ serverFactory = createServer, suppliedRoot, onProviderOpen, onProviderSession, agentBaseUrl, browserServiceSocket, diagnosticProvider = false, beforeRuntimeClose, operatorOrigins, providerAuthStatus, codexAvailabilityProbe, providerInstalled, steeringResponse, modelCatalog, modelValidator, capabilityCatalog, socketIdleTimeoutMs, storeFactory, authToken, resourceAdmissionObservation, providerContextUsage, providerCommandResult, providerContextRecoverySupport, providerValidatesResumeBeforeTurn = false, schedulerMaxConcurrentRuns = 4, startDrained = false, nativeAdapterForOpen, nativeAdapterForEngine, localMemoryForRoot, providerRunPlan, webDist, shareWorkspaceActivity, supportsVoiceReplyStream = false, assistantGmailArrival, assistantIntakeOracle } = {}) {
   const root = suppliedRoot ?? await mkdtemp(path.join(tmpdir(), 'ponderosa-regression-'));
   const dataDir = path.join(root, 'data');
   const plans = new Map(), sessions = new Map(), turns = [], children = [], failures = [], openingSessions = new Set(), commands = [], steers = [];
@@ -98,6 +118,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
         child.kill(); await exited; job.close(); record.close = async () => {}; throw error;
       }
       let closing;
+      let activeTurnId;
       const session = {
         engineAgentId, events,
         ...(providerValidatesResumeBeforeTurn ? { validatesResumeBeforeTurn: true } : {}),
@@ -128,21 +149,39 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
         contextUsage: () => providerContextUsage
           ? providerContextUsage({ agentId: options.agentId, sessionId: session.engineAgentId })
           : { usedTokens: 1000, windowTokens: 200000 },
-        steer: async input => { steers.push({ agentId: options.agentId, input }); return steeringResponse ? await steeringResponse({agentId:options.agentId,input}) : { status: 'accepted' }; },
+        activeSteeringTurn: () => activeTurnId,
+        steer: async input => {
+          steers.push({ agentId: options.agentId, input });
+          const turnId = activeTurnId;
+          input.beforeSubmit?.();
+          const result = steeringResponse ? await steeringResponse({agentId:options.agentId,input}) : { status: 'accepted' };
+          if (result.status === 'accepted') return { ...result, turnId: result.turnId ?? turnId };
+          return { ...result, deliveryEvidence: result.deliveryEvidence ?? 'rejected' };
+        },
         interrupt: async () => { events.push({ type: 'error', terminalStatus: 'interrupted', message: 'Controlled interruption' }); session.finish(); },
         elicit: request => options.handleElicitation(request),
         tool: (name, args, id = randomUUID()) => options.handleDynamicToolCall({ id, name, arguments: args }),
         exitWithDetail: async detail => { record.rootExitDetail = detail; await session.close(); },
-        finish: nativeFinalResult => events.push({ type: 'turn_done', usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28 },
-          ...(nativeFinalResult ? {nativeFinalResult} : {}) }),
+        finish: nativeFinalResult => {
+          activeTurnId = undefined;
+          events.push({ type: 'turn_done', usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28 },
+            ...(nativeFinalResult ? {nativeFinalResult} : {}) });
+        },
         async startTurn(input) {
           const turnId = randomUUID(), plan = (plans.get(options.agentId) ?? []).shift() ?? providerRunPlan?.({agentId:options.agentId,input}) ?? {};
           const turn = { agentId: options.agentId, sessionId: session.engineAgentId, turnId, input, history: options.history };
+          activeTurnId = turnId;
           turns.push(turn);
           setImmediate(async () => {
             if (closing || record.exited) return;
             try {
-              if (plan.emitSession !== false) events.push({ type: 'session', sessionId: session.engineAgentId });
+              if (plan.emitSession !== false) {
+                if (input.requireVerifiedInput) {
+                  input.assertCurrent?.();
+                  input.onVerifiedInput?.();
+                }
+                events.push({ type: 'session', sessionId: session.engineAgentId });
+              }
               if (plan.output !== false) events.push({ type: 'text', delta: 'Ordinary fixture execution output' });
               if (plan.onStart) await plan.onStart(session,input,turn);
               if (plan.hold) return;
@@ -182,7 +221,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
     // Controlled inert providers use a fixed sample, independent of CI host pressure.
     resourceAdmissionObservation: resourceAdmissionObservation ?? { sample: async () => ({ availableBytes: 8 * 1024 ** 3, memoryFullPercent: 0, ioFullPercent: 0, source: 'linux_host' }) },
     assistantGmailArrival,
-    engines: [{ adapter:registeredAdapter, isInstalled: () => providerInstalled?.(registeredAdapter.id) !== false, authStatus: async () => providerAuthStatus ? providerAuthStatus(adapter.id) : ({ authenticated: true, billingMode: 'subscription', source: 'cli_status', detail: 'Controlled native mode observation; no provider account' }), availabilityProbe: async () => { providerProbes.push({ engineId: adapter.id }); return { available: true }; } },
+    engines: [{ adapter:registeredAdapter, isInstalled: () => providerInstalled?.(registeredAdapter.id) !== false, authStatus: async options => providerAuthStatus ? providerAuthStatus(adapter.id, options) : ({ authenticated: true, billingMode: 'subscription', source: 'cli_status', detail: 'Controlled native mode observation; no provider account' }), availabilityProbe: async options => { providerProbes.push({ engineId: adapter.id }); return codexAvailabilityProbe ? codexAvailabilityProbe(options) : { available: true }; } },
       ...(diagnosticProvider ? [{ adapter: { ...adapter, id: 'claude', displayName: 'Controlled diagnostic provider' },
         isInstalled: () => providerInstalled?.('claude') !== false,
         authStatus: async () => ({ authenticated: true, billingMode: 'subscription', source: 'cli_status', detail: 'Controlled diagnostic native mode; no provider account' }),
@@ -190,7 +229,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
       }] : [])],
     browserServiceSocket, startDrained, communicationV3: { pollMs: 10, maxConcurrentRuns: schedulerMaxConcurrentRuns } };
   let app;
-  const open = async () => { closingFixture = false; app = createServer({ ...options, ...(storeFactory ? { store: storeFactory(dataDir) } : {}) }); if (socketIdleTimeoutMs !== undefined) app.server.setTimeout(socketIdleTimeoutMs); await app.ready(); };
+  const open = async () => { closingFixture = false; app = serverFactory({ ...options, ...(storeFactory ? { store: storeFactory(dataDir) } : {}) }); if (socketIdleTimeoutMs !== undefined) app.server.setTimeout(socketIdleTimeoutMs); await app.ready(); };
   const close = async () => { if (app) {
     const current = app; app = undefined; closingFixture = true; current.prepareForShutdown();
     // Include roots still opening when a failed assertion initiated shutdown.
@@ -242,6 +281,7 @@ export async function fixture({ suppliedRoot, onProviderOpen, onProviderSession,
     listen: (options = { host: '127.0.0.1', port: 0 }) => app.listen(options),
     // Exercise product shutdown before fixture-owned child cleanup.
     async shutdownProduct() { app.prepareForShutdown(); await app.close(); productShutdownComplete = true; },
+    async retryProductShutdown() { await app.retryShutdownCleanup(); productShutdownComplete = true; },
     async restartAfterProductShutdown() {
       assert.equal(productShutdownComplete, true, 'Product shutdown has not completed');
       app = undefined; productShutdownComplete = false; await open();

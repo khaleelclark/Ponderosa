@@ -12,36 +12,41 @@ function delegationOriginsCte(candidateWhere: string, pending = false): string {
       SELECT canonical_source.* FROM task_wake_candidates candidate
       CROSS JOIN activation_sources canonical_source WHERE canonical_source.activation_id=candidate.id
     ), ${requestSourceLineageBody("task_wake_sources")},
-    delegation_origins(activation_id, origin_run_id) AS (
-    SELECT DISTINCT activation.id, origin.id
+    delegation_origins(activation_id, origin_run_id, reply_source_activation_id) AS (
+    SELECT DISTINCT activation.id, origin.id, NULL
     FROM task_wake_candidates activation
     JOIN request_source_lineage lineage ON lineage.activation_id = activation.id
     JOIN coordination_requests request ON request.id = lineage.request_id
     JOIN scheduler_runs origin ON origin.id = request.origin_run_id
-    WHERE request.requester_agent_id = activation.agent_id
+    WHERE activation.kind <> 'required_reply_recovery' AND request.requester_agent_id = activation.agent_id
       AND origin.agent_id = activation.agent_id AND origin.project_id = activation.project_id
       AND origin.scope_key = activation.scope_key
     UNION
-    SELECT activation.id, origin.run_id FROM task_wake_candidates activation
+    SELECT activation.id, origin.run_id, origin.source_activation_id FROM task_wake_candidates activation
     CROSS JOIN required_reply_obligations origin
     WHERE origin.recovery_activation_id = activation.id
       AND activation.kind = 'required_reply_recovery' AND origin.agent_id = activation.agent_id
       AND origin.project_id = activation.project_id AND origin.scope_key = activation.scope_key
+      AND origin.run_id = (SELECT current.run_id FROM required_reply_obligations current
+        JOIN scheduler_runs owner ON owner.id = current.run_id
+        WHERE current.source_activation_id = origin.source_activation_id AND current.project_id = origin.project_id
+          AND current.agent_id = origin.agent_id AND current.scope_key = origin.scope_key
+        ORDER BY owner.rowid DESC LIMIT 1)
     UNION
-    SELECT DISTINCT activation.id, origin.id
+    SELECT DISTINCT activation.id, origin.id, NULL
     FROM task_wake_candidates activation
     JOIN task_wake_sources source ON source.activation_id = activation.id AND source.source_kind = 'join'
     JOIN coordination_joins dependency ON dependency.id = source.source_id
     JOIN scheduler_runs origin ON origin.id = dependency.origin_run_id
-    WHERE dependency.owner_agent_id = activation.agent_id
+    WHERE activation.kind <> 'required_reply_recovery' AND dependency.owner_agent_id = activation.agent_id
       AND origin.agent_id = activation.agent_id AND origin.project_id = activation.project_id
       AND origin.scope_key = activation.scope_key
     UNION
-    SELECT activation.id, origin.run_id FROM required_reply_obligations origin
+    SELECT activation.id, origin.run_id, NULL FROM required_reply_obligations origin
     JOIN task_wake_sources source ON source.source_kind = 'task_decision'
       AND source.source_id = origin.blocking_decision_id
     JOIN task_wake_candidates activation ON activation.id = source.activation_id
-    WHERE origin.agent_id = activation.agent_id
+    WHERE activation.kind <> 'required_reply_recovery' AND origin.agent_id = activation.agent_id
       AND origin.project_id = activation.project_id AND origin.scope_key = activation.scope_key
     )`;
 }
@@ -64,9 +69,13 @@ export function openWorkerQuestionSql(wake: string): string {
 }
 
 export function delegationOriginsForActivation(sqlite: Database.Database, activationId: string): string[] {
-  return (sqlite.prepare(`${delegationOriginsCte("id=?")}
-    SELECT DISTINCT origin_run_id AS id FROM delegation_origins`)
-    .all(activationId) as Array<{ id: string }>).map(row => row.id);
+  return [...new Set(delegationReplyOrigins(sqlite, activationId).map(origin => origin.runId))];
+}
+
+export function delegationReplyOrigins(sqlite: Database.Database, activationId: string) {
+  return sqlite.prepare(`${delegationOriginsCte("id=?")}
+    SELECT DISTINCT origin_run_id AS runId, reply_source_activation_id AS sourceActivationId FROM delegation_origins`)
+    .all(activationId) as Array<{ runId: string; sourceActivationId: string | null }>;
 }
 
 /** Fence old source work while the exact successor owns its lease, and keep
@@ -82,7 +91,14 @@ export function interruptedProviderSwitchSourceIds(sqlite:Database.Database,agen
     WHERE reference.source_kind='interrupted_provider_switch'
       AND successor.agent_id=? AND successor.project_id=? AND successor.scope_key=?
       AND (successor.status IN ('leased','running') OR successor.prompt_injection_state<>'not_injected')
-  `).all(agentId,projectId,scopeKey) as {id:string}[]).map(row=>row.id);
+    UNION SELECT old.id FROM provider_context_recovery_requests recovery
+      JOIN scheduler_runs old ON old.id=recovery.source_run_id AND old.agent_id=recovery.agent_id
+        AND old.project_id=recovery.project_id AND old.scope_key=recovery.scope_key
+        AND old.fencing_token=recovery.source_fence AND old.provider_session_id=recovery.provider_session_id
+      WHERE recovery.agent_id=? AND recovery.project_id=? AND recovery.scope_key=? AND recovery.state='dismissed'
+        AND json_extract(recovery.progress_json,'$.phase')='canonical_reconstructed'
+        AND json_type(recovery.progress_json,'$.retiredBrowserReconstruction')='object'
+  `).all(agentId,projectId,scopeKey,agentId,projectId,scopeKey) as {id:string}[]).map(row=>row.id);
 }
 
 export function wakesInterruptedProviderWork(sqlite:Database.Database,activationId:string,sourceRunIds:ReadonlySet<string>):boolean {
@@ -94,7 +110,7 @@ export function wakesInterruptedProviderWork(sqlite:Database.Database,activation
 
 /** Bound after structural lineage filtering, never after unrelated inbox rows. */
 export function pendingTaskWakeIds(sqlite: Database.Database, input: {
-  projectId: string; agentId: string; scopeKey: string; originRunIds: string[];
+  projectId: string; agentId: string; scopeKey: string; originRunIds: string[]; replyRunId: string;
 }): string[] {
   if (!input.originRunIds.length) return [];
   return (sqlite.prepare(`${delegationOriginsCte(`project_id=? AND agent_id=? AND scope_key=?
@@ -103,8 +119,9 @@ export function pendingTaskWakeIds(sqlite: Database.Database, input: {
     SELECT DISTINCT wake.id FROM task_wake_candidates wake
     JOIN delegation_origins origin ON origin.activation_id=wake.id
     WHERE origin.origin_run_id IN (SELECT value FROM json_each(?))
+      AND (origin.reply_source_activation_id IS NULL OR origin.origin_run_id = ?)
     ORDER BY wake.priority DESC, wake.created_at, wake.selection_rowid LIMIT 64`)
-    .all(input.projectId, input.agentId, input.scopeKey, JSON.stringify(input.originRunIds)) as Array<{ id: string }>).map(row => row.id);
+    .all(input.projectId, input.agentId, input.scopeKey, JSON.stringify(input.originRunIds), input.replyRunId) as Array<{ id: string }>).map(row => row.id);
 }
 
 /** All Runs carrying the same durable task roots, with exact ownership/scope. */

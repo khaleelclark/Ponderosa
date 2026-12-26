@@ -279,19 +279,20 @@ PR sandbox from silently leasing durable work while it remains reachable.
 
 ### Pine development service
 
-Pine's development channel uses the checked-in user unit so a disconnected SSH
-scope cannot orphan the daemon:
+For a **new** Pine Dev installation, use the checked-in user unit so a disconnected
+SSH scope cannot orphan the daemon. For an existing installation, follow the
+[Dev retirement and rollback runbook](PINE_DEV_BROWSER_OFF.md) before replacing
+units or restarting:
 
 ```sh
 mkdir -p ~/.config/systemd/user ~/.config/ponderosa
 cp deploy/ponderosa-agent-workloads.slice ~/.config/systemd/user/ponderosa-agent-workloads.slice
-cp deploy/ponderosa-browser-dev.service ~/.config/systemd/user/ponderosa-browser-dev.service
 cp deploy/ponderosa-dev.service ~/.config/systemd/user/ponderosa-dev.service
 printf 'PONDEROSA_BUILD_VERSION=%s\nPONDEROSA_BUILD_SHA=%s\n' "$release" "$commit" \
   >~/.config/ponderosa/dev.env.next
 mv ~/.config/ponderosa/dev.env.next ~/.config/ponderosa/dev.env
 systemctl --user daemon-reload
-systemctl --user enable --now ponderosa-browser-dev.service ponderosa-dev.service
+systemctl --user enable --now ponderosa-dev.service
 ```
 
 Install and reload the Agent slice **before** starting a revision with
@@ -331,9 +332,9 @@ use `PartOf=` to track a system-manager service.
 The deploy operation must still drain the currently running revision and wait
 for `deploymentDrain.readyForRestart`. Update the `current` symlink and the
 environment file atomically, restart the user unit, then verify `/api/ready`
-reports the exact commit. Do not start an additional SSH-owned daemon beside
-the unit. If startup verification fails, restore both the previous symlink and
-environment file before restarting the unit.
+reports the exact commit. Run only the unit-owned daemon. If startup verification
+fails, follow the matched-state rollback instructions in the
+[Dev retirement and rollback runbook](PINE_DEV_BROWSER_OFF.md).
 
 ### Resource admission and runtime evidence
 
@@ -410,15 +411,9 @@ progress nor a running session grants completion/authentication authority.
 Existing stale usage, delivery receipts and uncertain-submission recovery
 remain authoritative.
 
-The browser supervisor is a separate user unit so a shared Project browser can
-survive an application restart. The application waits for its owner-only Unix
-socket before starting. Do not restart the browser supervisor during an ordinary
-application-only deployment. When a release changes the browser-service protocol
-or implementation, first explicitly close all shared Project browsers, verify
-the drain reports zero browser authorities, update `current`, restart
-`ponderosa-browser-dev.service`, and only then restart `ponderosa-dev.service`.
-This ordering prevents a new application from talking to a stale broker without
-silently discarding open tabs or unsaved forms.
+Pine Dev retires the hosted browser supervisor. Preserve its retained data and
+review receipts. For explicit legacy browser recovery, see the
+[legacy browser recovery runbook](PINE_LEGACY_BROWSER_RECOVERY.md).
 
 ### Initial upgrade from a daemon without deployment drain
 

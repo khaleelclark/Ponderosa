@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { AgentStore, CoordinationV3Store } from '../../packages/agents/dist/index.js';
 import { withFixture, until } from '../shared/fixture.mjs';
+import { CodexAppServerSession } from '../../packages/engines/dist/index.js';
 import { inertCodex } from '../shared/inert-codex.mjs';
 import { ResourceAdmission } from '../../apps/server/dist/resource-admission.js';
 
@@ -10,7 +11,17 @@ for (const mode of ['settled','open join','open decision','worker question','rac
  const workerQuestion=mode==='worker question';
  const racing=mode.endsWith('race');
  const waitForLastWorker=mode.startsWith('open')||workerQuestion;
- let store,native;
+ let store,native,decisionReplacementThread;
+ if(mode==='open decision'){
+  const steer=CodexAppServerSession.prototype.steer;
+  CodexAppServerSession.prototype.steer=async function(input){
+   // This branch exercises a queued Decision answer. Prove non-delivery
+   // before calling the inert RPC, which has no steering receipt.
+   if(this.engineAgentId===decisionReplacementThread)return {status:'unsupported',deliveryEvidence:'not_written'};
+   return steer.call(this,input);
+  };
+  t.after(()=>{CodexAppServerSession.prototype.steer=steer;});
+ }
  await withFixture(t,async f=>{
   const chat=await f.createChat('Three-worker Chat handoff');
   const lead=await f.createIdleAgent(chat,'Lead');
@@ -24,7 +35,7 @@ for (const mode of ['settled','open join','open decision','worker question','rac
    assert.equal(response.result.success,true,JSON.stringify(response.result));
    return JSON.parse(response.result.contentItems[0].text);
   };
-  await f.send(lead.id,'Synthesize three synthetic reports.');
+  const original=await f.send(lead.id,'Synthesize three synthetic reports.');
   const first=await nextTurn(1,'lead starts');
   const leadThread=first.params.threadId;
   const workerThreads=[];
@@ -96,11 +107,11 @@ for (const mode of ['settled','open join','open decision','worker question','rac
    assert.equal((await turns()).length,5);
    holdReplacement=false;
   }
-  let decisionWakeId;
+  let decisionWakeId,queuedInstruction;
   if(waitForLastWorker){
    await until(()=>store.sqlite.prepare("SELECT id FROM context_rollovers WHERE agent_id=? AND state='session_retiring'").get(lead.id),'durable retirement wait',12_000);
    await f.settled(lead.id);
-   await f.send(lead.id,'Queued instruction: include failure explicitly.',{activeRunDelivery:'queue'});
+   queuedInstruction=await f.send(lead.id,'Queued instruction: include failure explicitly.',{activeRunDelivery:'queue'});
    const health=f.ok(await f.api('GET',`/api/conversations/${chat.id}/agent-health`)).agents.find(agent=>agent.agentId===lead.id);
    assert.equal(health.status,decision?'needs_decision':'waiting');
    if(!decision)assert.deepEqual(health.phase.requestIds,[assignments[2]]);
@@ -145,6 +156,7 @@ for (const mode of ['settled','open join','open decision','worker question','rac
   assert.doesNotMatch(JSON.stringify(replacement),/Exact report [1-3] earned/);
   assert.ok(wakes().every(wake=>wake.state==='pending'));
   if(decisionWakeId)assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(decisionWakeId).state,'pending');
+  if(decisionWakeId)decisionReplacementThread=replacement.params.threadId;
   await native.sendAnswer('Reconstructed and verified.',replacement.params.threadId);
   const delivered=[];
   let next=7;
@@ -206,6 +218,17 @@ for (const mode of ['settled','open join','open decision','worker question','rac
      WHERE injection.state='acknowledged'`).get(wake.id);
    assert.equal(acknowledged.n,1,JSON.stringify(wake));
   }
+  if(decisionWakeId){
+   const latest=store.sqlite.prepare(`SELECT root.state,root.delivery_phase,root.blocking_decision_id
+    FROM required_reply_obligations root JOIN scheduler_runs run ON run.id=root.run_id
+    WHERE root.agent_id=? AND root.scope_key=? AND root.source_activation_id=? ORDER BY run.rowid DESC LIMIT 1`);
+   const scope='conversation:'+chat.id;
+   assert.deepEqual(latest.get(lead.id,scope,original.deliveryId),
+    {state:'satisfied',delivery_phase:'final',blocking_decision_id:null});
+   assert.deepEqual(latest.get(lead.id,scope,queuedInstruction.deliveryId),
+    {state:'satisfied',delivery_phase:'initial',blocking_decision_id:null});
+   assert.equal(latest.get(lead.id,scope,decisionWakeId),undefined);
+  }
   for (const marker of [...allReports,...(decision?['Exact decision: mark the last result failed.']:[]),...(waitForLastWorker?['Queued instruction: include failure explicitly.']:[])]) {
    assert.equal(delivered.filter(prompt=>prompt.includes(marker)).length,1,marker);
   }
@@ -222,5 +245,5 @@ for (const mode of ['settled','open join','open decision','worker question','rac
    return createHash('sha256').update(result[0].text).digest('hex');
   });
   t.diagnostic(JSON.stringify({leadThread,replacementThread:replacement.params.threadId,turns:(await turns()).length,wakes:wakes().length,reportHashes}));
- },{storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
+ },{schedulerMaxConcurrentRuns:5,storeFactory:p=>(store=new AgentStore(p)),nativeAdapterForEngine:async root=>(native=await inertCodex(root,{advertiseModels:true,uniqueThreads:true})).adapter});
 });

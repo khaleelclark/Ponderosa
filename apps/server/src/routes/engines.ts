@@ -42,7 +42,7 @@ interface OperationalNotificationInput {
 interface EngineRoutesContext {
   engines: ReadonlyMap<string, EngineRegistration>;
   store: Pick<AgentStore, "getAgent" | "getProject" | "resumeSessionState">;
-  workspace: Pick<WorkspaceStore, "cursor" | "getPreferences" | "updatePreferences">;
+  workspace: Pick<WorkspaceStore, "getPreferences">;
   engineDto(registration: EngineRegistration, refreshModels?: boolean): Promise<EngineDto>;
   resourceAdmissionHeld?(): Promise<boolean>;
   providerUsageCenter(refresh: "none" | "stale"): Promise<ProviderUsageCenterDto>;
@@ -50,9 +50,10 @@ interface EngineRoutesContext {
     registration: EngineRegistration,
     refresh: "none" | "stale" | "force",
   ): Promise<ProviderUsageStateDto>;
-  publishWorkspaceSince(cursor: number): void;
+  updateWorkspacePreferences: WorkspaceStore["updatePreferences"];
+  captureProviderAvailability(id: string): () => boolean;
   notifyScheduler(): void;
-  authStatuses: Pick<EngineAuthStatusCache, "invalidate" | "get">;
+  authStatuses: Pick<EngineAuthStatusCache, "invalidate" | "get" | "recheck">;
   availability: Pick<EngineAvailabilityStore, "denial" | "record">;
   createOperationalNotification(input: OperationalNotificationInput): unknown;
   resolveOperationalNotification(dedupeKey: string): void;
@@ -97,7 +98,8 @@ export function registerEngineRoutes(
     engineDto,
     providerUsageCenter,
     providerUsageState,
-    publishWorkspaceSince,
+    updateWorkspacePreferences,
+    captureProviderAvailability,
     notifyScheduler,
     authStatuses,
     availability,
@@ -166,15 +168,12 @@ export function registerEngineRoutes(
       if (typeof request.body?.enabled !== "boolean") {
         return reply.code(400).send({ error: "enabled must be a boolean" });
       }
-      const cursor = workspace.cursor();
-      workspace.updatePreferences({
+      updateWorkspacePreferences({
         providerAvailability: {
           ...workspace.getPreferences().providerAvailability,
           [request.params.id]: request.body.enabled,
         },
       });
-      publishWorkspaceSince(cursor);
-      if (request.body.enabled) notifyScheduler();
       allowProviderWait(request);
       return engineDto(registration);
     },
@@ -189,21 +188,27 @@ export function registerEngineRoutes(
       const current = rechecks.get(request.params.id);
       if (current) return current;
       const operationStartedAt = new Date().toISOString();
+      const availabilityIsCurrent = captureProviderAvailability(request.params.id);
+      const canRecheck = () => availabilityIsCurrent() && workspace.getPreferences().providerAvailability[request.params.id] !== false;
       const operation = (async (): Promise<EngineDto> => {
-      if (workspace.getPreferences().providerAvailability[request.params.id] === false || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.()) return engineDto(registration);
-      authStatuses.invalidate(request.params.id);
+      if (!canRecheck() || registration.isInstalled?.() === false || await context.resourceAdmissionHeld?.() || !canRecheck()) return engineDto(registration);
+      const { id } = request.params;
+      if (id !== "codex") authStatuses.invalidate(id);
       let auth: EngineAuthStatus;
       try {
-        auth = registration.authStatus
-          ? await authStatuses.get(request.params.id, registration.authStatus)
-          : { authenticated: true };
+        auth = !registration.authStatus ? { authenticated: true }
+          : await (id === "codex"
+            ? authStatuses.recheck(id, registration.authStatus)
+            : authStatuses.get(id, registration.authStatus));
       } catch {
         return engineDto(registration);
       }
-      if (!auth.authenticated || auth.diagnosticFailure) return engineDto(registration);
+      if (!auth.authenticated || auth.diagnosticFailure || !canRecheck()) {
+        return engineDto(registration);
+      }
       if (!registration.availabilityProbe) {
         const refreshed = await engineDto(registration, true);
-        if (refreshed.intakeReady) {
+        if (refreshed.intakeReady && canRecheck()) {
           resolveOperationalNotification(`provider:${request.params.id}:unavailable`);
           notifyScheduler();
         }
@@ -223,6 +228,7 @@ export function registerEngineRoutes(
           detail: publicProviderExceptionResponse(error, "unavailable").error,
         };
       }
+      if (!canRecheck()) return engineDto(registration);
       const evidence = availability.record({
         engineId: request.params.id,
         available: result.available,

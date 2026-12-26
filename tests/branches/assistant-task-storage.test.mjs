@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { assistantTaskTitle } from "../../packages/core/dist/assistant-tasks.js";
+import { assistantProjectTitle } from "../../apps/server/dist/assistant-result-delivery.js";
 import { normalizeTriggerSourceConfig } from "../../apps/server/dist/branch-trigger-service.js";
 import { createServer } from "../../apps/server/dist/app.js";
 import { scanAssistantReport } from "../../apps/server/dist/routes/agent-workspace.js";
@@ -862,7 +864,9 @@ test("a scheduled watch retains its zone and wake after restart and edits in pla
   assert.equal(updated.target.nextCheckAt,"2026-11-01T15:00:00.000Z");
 });
 
-test("explicitly queued Assistant sends preserve separate Branch watches", async t => {
+for (const combined of [false,true]) test(combined
+  ? "one editorial Assistant delivery closes two independently verified Branch tasks"
+  : "explicitly queued Assistant sends preserve separate Branch watches", async t => {
   const {withFixture, until}=await import('../shared/fixture.mjs');
   const taskByText = new Map();
   let assistantId, releaseFirst, firstStarted, releaseSecond, secondActive, store;
@@ -908,9 +912,21 @@ test("explicitly queued Assistant sends preserve separate Branch watches", async
       const busyRun = store.sqlite.prepare("SELECT id FROM scheduler_runs WHERE agent_id=? AND status='running'").get(assistantId);
       assert(busyRun);
       releaseSecond();
+      let reportInput;
+      if (combined) {
+        await until(() => [...taskByText.values()].every(({taskId}) =>
+          store.sqlite.prepare("SELECT json_type(details_json,'$.resultVerification') verified FROM assistant_tasks WHERE id=?")
+            .get(taskId)?.verified==='object'), 'two exact verified results before final report');
+        reportInput = await send('Publish the first combined report for both samples.','ordinary-final-report');
+      }
       const replies=await until(async()=>{
         const detail=await f.detail(assistantId,'/api/branches/engine');
         const updates=detail.messages.filter(message=>message.communicationEventId?.startsWith('assistant-watch-task-result:'));
+        if (combined) {
+          const report = detail.messages.filter(message=>message.text.startsWith('The two independent samples are ready.'));
+          return report.length===1 && [...taskByText.values()].every(({taskId}) =>
+            store.sqlite.prepare("SELECT state FROM assistant_tasks WHERE id=?").get(taskId)?.state==='completed') && detail.messages;
+        }
         return updates.length===2 && detail.messages;
       },'two verified result notices');
       const runs=(await f.detail(assistantId,'/api/branches/engine')).runs;
@@ -925,17 +941,29 @@ test("explicitly queued Assistant sends preserve separate Branch watches", async
         assert(latency>=0 && latency<=5000,'wake is enqueued after settlement within five seconds');
         const lease=store.sqlite.prepare(`SELECT r.created_at FROM scheduler_run_activations a
           JOIN scheduler_runs r ON r.id=a.run_id WHERE a.activation_id=?`).get(activationId);
-        const result=replies.find(message=>message.text.startsWith('Verified: '+text));
+        const result=replies.find(message=>combined ? message.text.includes('Verified: '+text) : message.text.startsWith('Verified: '+text));
         assert(result);
         t.diagnostic(JSON.stringify({settlementToEnqueueMs:latency,
           enqueueToLeaseMs:Date.parse(lease.created_at)-Date.parse(wake.created_at),
           leaseToReplyMs:Date.parse(result.createdAt)-Date.parse(lease.created_at)}));
         assert.equal(replies.filter(message=>message.text===text).length,1);
         assert.equal(replies.filter(message=>message.text.startsWith('Saved: '+text)).length,1);
-        assert.equal(replies.filter(message=>message.text.startsWith('Verified: '+text)).length,1);
+        assert.equal(replies.filter(message=>message.text.includes('Verified: '+text)).length,1);
+        if (combined) {
+          assert.ok(result.text.includes('#assistant-task='+entry.taskId));
+          assert.equal(store.sqlite.prepare(`SELECT communication_id FROM assistant_report_sources
+            WHERE speaker_agent_id=? AND source_key GLOB ?`).get(assistantId,`task-result:${entry.taskId}:*`).communication_id,
+            result.communicationEventId);
+        }
         const wakes=f.turns.filter(turn=>turn.agentId===assistantId &&
           (turn.input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./)?.[1] ?? '').includes(entry.taskId));
-        assert.equal(wakes.length,1);
+        if (!combined) assert.equal(wakes.length,1);
+      }
+      if (combined) {
+        const report = replies.find(message => message.text.startsWith('The two independent samples are ready.'));
+        const reply = store.sqlite.prepare(`SELECT state,satisfied_communication_id FROM required_reply_obligations
+          WHERE source_activation_id=?`).get(reportInput.deliveryId);
+        assert.deepEqual(reply,{state:'satisfied',satisfied_communication_id:report.communicationEventId});
       }
       assert.equal(f.steers.length,0);
     } finally { releaseFirst?.(); releaseSecond?.(); }
@@ -950,19 +978,46 @@ test("explicitly queued Assistant sends preserve separate Branch watches", async
       const taskTool=args=>call('ponderosa_assistant_task',args);
       const branch=args=>call('ponderosa_branches',args);
       const wakes=input.prompt.match(/Assistant watch wakes for task IDs: (\[[^\n]+?\])\./);
-      if(wakes){
-        for(const taskId of JSON.parse(wakes[1])){
+      const finalReport = combined && input.prompt.includes('Publish the first combined report for both samples.');
+      if(wakes || finalReport){
+        const ready = [];
+        const taskIds = combined ? [...taskByText.values()].map(entry=>entry.taskId) : JSON.parse(wakes[1]);
+        for(const taskId of taskIds){
           const {task}=await taskTool({operation:'get',taskId});
+          if (task.state==='completed') continue;
           const {target}=task.watches.find(watch=>watch.target.kind==='execution');
           const {execution}=await branch({operation:'execution',branchId:target.branchId,executionId:target.id});
           assert.equal(execution.state,'completed');
           const evidence=task.evidence.find(item=>item.referenceId===execution.id);
           assert(evidence);
           const result='Verified: '+task.outcome;
-          await taskTool({operation:'update',taskId,revision:task.revision,patch:{result}});
-          await taskTool({operation:'notify',taskId,evidenceId:evidence.id,text:result});
-          const {task:published} = await taskTool({operation:'get',taskId});
-          await taskTool({operation:'update',taskId,revision:published.revision,patch:{state:'completed'}});
+          const {task:verified} = await taskTool({operation:'update',taskId,revision:task.revision,patch:{result}});
+          const notice = {operation:'notify',taskId,evidenceId:evidence.id,text:result};
+          if (combined) ready.push({verified,notice});
+          else {
+            await taskTool(notice);
+            await taskTool({operation:'update',taskId,revision:verified.revision,patch:{state:'completed'}});
+          }
+        }
+        if (ready.length && finalReport) {
+          assert.equal(ready.length,2);
+          const taskResults = ready.map(({verified}) => ({taskId:verified.id,receipt:verified.resultVerification.receiptId}));
+          const [taskResultsReplySourceEventId] = JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+          const report = {intent:'direct_to_user',text:'The two independent samples are ready.',taskResults,taskResultsReplySourceEventId};
+          const stale = await session.tool('ponderosa_message',{...report,taskResults:[taskResults[0],{...taskResults[1],receipt:'stale'}]});
+          assert.equal(stale.success,false);
+          const wrongSource = await session.tool('ponderosa_message',{...report,
+            taskResultsReplySourceEventId:taskByText.get('Verify the workflow').communicationEventId});
+          assert.equal(wrongSource.success,false);
+          assert.match(wrongSource.text,/exact current, unblocked human reply/);
+          const publication = await call('ponderosa_message',report);
+          const retry = await call('ponderosa_message',{...report,text:'Different editorial wrapper for the same verified results.'});
+          assert.equal(retry.eventId,publication.eventId);
+          assert.equal(retry.replayed,true);
+          for (const {verified,notice} of ready) {
+            assert.equal((await taskTool(notice)).communicationEventId,publication.eventId);
+            await taskTool({operation:'update',taskId:verified.id,revision:verified.revision,patch:{state:'completed'}});
+          }
         }
         return;
       }
@@ -1427,8 +1482,35 @@ for (const supported of [true,false]) test(`STRESS716-STEER exact native correct
         f.ok(await f.tool(current,'ponderosa_update_request',{text:'Original rent evidence'}));
       }
       current.finish();
-      if (!supported) await until(()=>f.turns.some(turn=>turn.agentId===worker.recipientAgentId &&
-        turn.input.prompt.includes(input.text)),'next Run gets the refused live steer');
+      if (!supported) {
+        const attempts = () => f.turns.filter(turn=>turn.agentId===worker.recipientAgentId && turn.input.prompt.includes(input.text));
+        await until(()=>attempts().length,'next Run gets the refused live steer');
+        const delivered = await until(()=>store.sqlite.prepare(`
+          SELECT a.id AS activationId, run.id AS runId FROM activation_sources source
+          JOIN agent_activations a ON a.id=source.activation_id
+          JOIN scheduler_run_activations attached ON attached.activation_id=a.id
+          JOIN scheduler_runs run ON run.id=attached.run_id
+          JOIN scheduler_prompt_injections injection ON injection.run_id=run.id
+          JOIN prompt_injection_members member ON member.injection_id=injection.id AND member.activation_id=a.id
+          WHERE source.source_kind='request' AND source.source_id=? AND run.agent_id=?
+            AND injection.kind='turn' AND injection.state='acknowledged'
+        `).get(correction.requestId,worker.recipientAgentId),'acknowledged correction turn');
+        const packet = store.getProviderInput(delivered.runId, true);
+        assert.deepEqual(packet.sourceManifest.activationIds,[delivered.activationId]);
+        assert.ok(packet.exactPrompt.includes(input.text));
+        assert.equal(independentReader.getRequest(rentRequest).state,'completed');
+        assert.equal(independentReader.getRequest(correction.requestId).state,'open');
+        const resumed = f.sessions.get(worker.recipientAgentId);
+        f.ok(await f.tool(resumed,'ponderosa_update_request',{requestId:correction.requestId,text:'Corrected rent evidence'}));
+        resumed.finish();
+        await until(()=>store.sqlite.prepare("SELECT status FROM scheduler_runs WHERE id=?").get(delivered.runId)?.status==='completed',
+          'the exact fallback Run completes');
+        assert.equal(independentReader.getRequest(correction.requestId).state,'completed');
+        assert.equal(attempts().length,1,'the correction reached exactly one fallback turn');
+        assert.deepEqual((await tasks()).filter(task=>task.id!==ids[0]).map(({id,revision,outcome})=>({id,revision,outcome})),before);
+        t.diagnostic(JSON.stringify({originalRequest:rentRequest,correctionRequest:correction.requestId,
+          revision:correction.revision,activationId:delivered.activationId,runId:delivered.runId,fallbackTurns:attempts().length}));
+      }
       assert.equal(f.steers.filter(steer=>steer.input.prompt.includes(input.text)).length,1);
     }, {
       storeFactory:dataDir=>(store=new AgentStore(dataDir)),
@@ -1698,12 +1780,27 @@ test("Assistant specialists retain exact identity across interruption and isolat
     assert.equal((await finished(first.id)).result,'116');
     await f.settled(reserved.id,[],product);
 
-
+    const sourceRun = (workerId, sessionId) => {
+      const row = store.sqlite.prepare(`SELECT id FROM scheduler_runs WHERE agent_id=? AND provider_session_id=?
+        AND status='completed' AND prompt_injection_state='injected' ORDER BY fencing_token DESC LIMIT 1`).get(workerId,sessionId);
+      assert.ok(row,'A completed, acknowledged Run owns the old provider session');
+      return row.id;
+    };
+    const historicalId=randomUUID(), historicalMarker='Obsolete specialist handoff sentinel';
+    store.appendEvent(reserved.id,{type:'continuation_handoff',handoffId:historicalId,
+      executionId:sourceRun(reserved.id,warm.sessionId),text:historicalMarker});
+    const savedHandoff = id => store.sqlite.prepare('SELECT * FROM continuation_handoffs WHERE id=?').get(id);
+    const historical=savedHandoff(historicalId);
+    assert.ok(historical);
+    await f.reopen();
+    assert.deepEqual(savedHandoff(historicalId),historical);
     const second = await submit('Second calculation: 341 plus 11.', 'pool-second');
     const reused = await turn('Second calculation:');
     assert.equal(reused.agentId,reserved.id,'same eligible specialist');
     assert.notEqual(reused.sessionId,original.sessionId,'independent objectives use a fresh native session');
     assert(!JSON.stringify([reused.input,reused.history]).includes('HAWK-137'));
+    assert.ok(!JSON.stringify([reused.input,reused.history]).includes(historicalMarker),'Fresh packet excludes the obsolete handoff');
+    assert.deepEqual(savedHandoff(historicalId),historical);
     assert.equal(store.findAgentCreation(assistant.projectId,'assistant-assignment:'+second.id),undefined);
     const third = await submit('Third calculation: 32 plus 12.', 'pool-third');
     assert.equal(third.dispatch,'queued');
@@ -1712,13 +1809,14 @@ test("Assistant specialists retain exact identity across interruption and isolat
     const correction = f.ok(await f.api('POST',path+'/'+first.id+'/feedback',{
       text:'Recheck the first calculation with 4 instead of 7.',idempotencyKey:'pool-correction',
     },headers)).task.corrections.at(-1);
-    const coordination = new CoordinationV3Store(store.sqlite);
+    let coordination = new CoordinationV3Store(store.sqlite);
     assert.equal(coordination.getRequest(correction.requestId).recipientAgentId,reserved.id);
     assert.equal(coordination.requestDelivery(correction.requestId).deliveryState,'queued_behind_active_run');
     const current = f.sessions.get(reserved.id);
     f.ok(await f.tool(current,'ponderosa_update_request',{text:'352'}));
     current.finish();
     await finished(second.id);
+    assert.equal(f.turns.filter(item=>item.agentId!==rootId&&item.input.prompt.includes('Second calculation:')).length,1);
     await finished(third.id);
     await until(()=>coordination.getRequest(correction.requestId).state==='completed','exact queued correction finishes');
     assert.equal(f.steers.some(item=>item.input.prompt.includes('Recheck the first calculation')),false);
@@ -1736,7 +1834,43 @@ test("Assistant specialists retain exact identity across interruption and isolat
     assert.equal(coordination.getRequest('assistant-assignment:'+first.id).state,'completed');
     assert.equal(store.getAgent(reserved.id).id,reserved.id);
     await finished(fourth.id);
-    await f.settled(alternative,[],product);
+    const beforeRollover=(await f.settled(alternative,[],product)).runs.map(run=>run.id);
+    const scopedInput=f.ok(await f.api('POST',product+'/agents/'+alternative+'/messages',{
+      text:'Rollover source fixture message.',idempotencyKey:'pool-rollover-source',
+    }));
+    await f.settled(alternative,beforeRollover,product);
+    const accepted=store.resumeSessionState(alternative), ownedId=randomUUID(), rolloverId=randomUUID();
+    assert.ok(accepted);
+    const ownedRun=sourceRun(alternative,accepted.sessionId), now=new Date().toISOString();
+    store.appendEvent(alternative,{type:'continuation_handoff',handoffId:ownedId,
+      executionId:ownedRun,text:'Held rollover handoff sentinel'},now);
+    // Simulate a persisted rollover whose replacement outcome is unresolved.
+    const ownedInputs=coordination.activationIdsAttachedToRun(ownedRun,alternative);
+    const submitted=store.acceptedProviderSessionCommunicationEventIds(alternative);
+    assert.ok(submitted.includes(scopedInput.communicationEventId));
+    const tail=store.bindContextRolloverBoundary({agentId:alternative,currentConversationId:assistant.conversationId,
+      submittedCommunicationEventIds:submitted,maxUtf8Bytes:12000});
+    assert.ok(ownedInputs.length);
+    store.sqlite.prepare(`INSERT INTO context_rollovers(id,project_id,agent_id,state,old_provider_session_id,provider_session_generation,
+      detected_occupancy,threshold,low_water_mark,source_run_id,compaction_cutoff_ordinal,compaction_cutoff_event_id,
+      recent_tail_event_ids_json,recent_tail_hashes_json,source_activation_ids_json,scope_key,conversation_id,
+      handoff_event_id,handoff_committed_at,created_at,updated_at,terminal_at)
+      VALUES(?,?,?,'outcome_unknown',?,?,100000,160000,90000,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(rolloverId,assistant.projectId,alternative,
+        accepted.sessionId,accepted.sessionId,ownedRun,tail.canonicalOrdinal,tail.communicationEventId,
+        JSON.stringify(tail.recentTail.map(item=>item.communicationEventId)),JSON.stringify(tail.recentTail.map(item=>item.contentSha256)),
+        JSON.stringify(ownedInputs),`conversation:${assistant.conversationId}`,assistant.conversationId,ownedId,now,now,now,now);
+    const owned=savedHandoff(ownedId);
+    await f.reopen();
+    coordination = new CoordinationV3Store(store.sqlite);
+    assert.equal(coordination.contextRollover(rolloverId).state,'outcome_unknown');
+    assert.equal(coordination.rolloverOwnsContinuationHandoff(alternative,ownedId),true);
+    const fenced = await submit('Owned rollover control calculation: 40 plus 2.', 'pool-owned-fence');
+    assert.notEqual((await until(()=>request(fenced.id),'assignment avoiding the held rollover')).recipientAgentId,alternative);
+    const fencedTurn=await turn('Owned rollover control calculation:');
+    assert.notEqual(fencedTurn.agentId,alternative);
+    assert.ok(!JSON.stringify([fencedTurn.input,fencedTurn.history]).includes('Held rollover handoff sentinel'));
+    assert.equal((await finished(fenced.id)).result,'42');
+    assert.deepEqual(savedHandoff(ownedId),owned);
     const branch = store.getConversation(assistant.conversationId).branchId;
     f.ok(await f.api('PUT',`/api/branches/${branch}/agents/${rootId}/capabilities`,{
       revision:0,restrictedCapabilityIds:['browser.read'],
@@ -1750,13 +1884,17 @@ test("Assistant specialists retain exact identity across interruption and isolat
       projectId:assistant.projectId,conversationId:assistant.conversationId,recordId:'assistant-assignment:'+fifth.id,
     }).updates.find(update=>update.kind==='completed');
     assert.equal(result.text,'51');
-    t.diagnostic('Five assignments and two corrections retained exact Requests. The second assignment used the same Agent and a fresh session. The first correction retained the original session.');
+    t.diagnostic('Six assignments and two corrections retained exact Requests. Historical-only handoff survived restart and reuse in a fresh session. An owned unresolved rollover fenced reuse after restart.');
   },{storeFactory:dir=>store=new AgentStore(dir),providerRunPlan:({agentId,input})=>{
     if (agentId!==rootId) {
+      if (input.prompt.includes('Rollover source fixture message.')) return {run:async session=>{
+        assert.equal((await session.tool('ponderosa_message',{text:'Rollover source reply.'})).success,true);
+      }};
       if (input.prompt.includes('Second calculation:')) return {hold:true};
       return {run:async session=>{
         const result = input.prompt.includes('Third calculation:') ? '44'
-          : input.prompt.includes('Fifth calculation:') ? '51' : input.prompt.includes('Fourth calculation:') ? '42'
+          : input.prompt.includes('Fifth calculation:') ? '51'
+          : /Fourth calculation:|Owned rollover control calculation:/.test(input.prompt) ? '42'
           : input.prompt.includes('Recheck the first calculation') ? '114'
           : input.prompt.includes('Verify the first calculation') ? '116' : '117';
         assert.equal((await session.tool('ponderosa_update_request',{text:result})).success,true);
@@ -1907,6 +2045,38 @@ for (const capacity of [1,3]) test(`V8-shaped Assistant Request fan-out uses nat
 test("an incompatible reserved worker holds only its exact Assistant assignment", {timeout:45000}, async t => {
   const {withFixture,until}=await import("../shared/fixture.mjs");
   let store, rootId;
+  const expectedWatches = new Map();
+  const watchPlan = ({agentId}) => {
+    if (agentId !== rootId) return {hold:true};
+    const activations = store.sqlite.prepare(`
+      SELECT sr.id runId, sr.fencing_token fence, a.id activationId, a.kind, a.priority,
+        a.project_id projectId, a.scope_key scopeKey, x.source_kind sourceKind, x.source_id sourceId,
+        ev.id evidenceId, ev.state evidenceState, ev.reference_id referenceId, w.id watchId,
+        w.task_id watchTask, w.target_kind targetKind, w.target_id requestId
+      FROM scheduler_runs sr JOIN scheduler_run_activations sa ON sa.run_id=sr.id
+      JOIN agent_activations a ON a.id=sa.activation_id
+      LEFT JOIN activation_sources x ON x.activation_id=a.id
+      LEFT JOIN assistant_task_watch_evidence ev ON ev.activation_id=a.id
+      LEFT JOIN assistant_task_watches w ON w.id=ev.watch_id
+      WHERE sr.agent_id=? AND sr.status IN ('leased','running')
+    `).all(agentId);
+    const completed = new Map([...expectedWatches].flatMap(([taskId, requestId]) => {
+      const request = new CoordinationV3Store(store.sqlite).getRequest(requestId);
+      return request?.state === 'completed' && request.requesterAgentId === rootId
+        ? [[requestId, {taskId, ...request}]] : [];
+    }));
+    const owned = activations.length > 0 && activations.every(row => {
+      const request = completed.get(row.kind === 'coordination_outcome' ? row.sourceId : row.requestId);
+      if (!request || row.priority !== 70 || row.projectId !== request.projectId ||
+          row.scopeKey !== 'conversation:'+request.conversationId) return false;
+      return row.kind === 'coordination_outcome' ? row.sourceKind === 'request'
+        : row.kind === 'assistant_task_watch' && row.sourceKind === 'assistant_task' &&
+          row.sourceId === request.taskId && row.watchTask === request.taskId &&
+          row.targetKind === 'request' && row.referenceId === request.id && row.evidenceState === 'completed';
+    });
+    if (!owned) return {hold:true};
+    return {run:async()=>{}};
+  };
   await withFixture(t, async f => {
     const root = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app;
     rootId = root.agentId;
@@ -1932,6 +2102,7 @@ test("an incompatible reserved worker holds only its exact Assistant assignment"
     await f.reopen();
     const second = await submit('Independent second assignment: 41 plus 1.', 'reviewer-second');
     const newer = await until(()=>request(second.id),'independent assignment advances past the held receipt');
+    expectedWatches.set(second.id,newer.id);
     assert.notEqual(newer.recipientAgentId,reserved.id);
     const held = (await list()).find(task=>task.id===first.id);
     assert.equal(held.dispatch,'queued');
@@ -1962,7 +2133,7 @@ test("an incompatible reserved worker holds only its exact Assistant assignment"
     assert(thirdWorkerTurn<0 || firstWorkerTurn<thirdWorkerTurn,
       JSON.stringify({admissions,firstWorkerTurn,thirdWorkerTurn}));
     assert.equal(store.findAgentCreation(assistant.projectId,'assistant-assignment:'+first.id).id,reserved.id);
-  }, {storeFactory:dir=>store=new AgentStore(dir), providerRunPlan:()=>({hold:true})});
+  }, {storeFactory:dir=>store=new AgentStore(dir), schedulerMaxConcurrentRuns:1, providerRunPlan:watchPlan});
 });
 test("a correction isolates its context after settled unrelated operator work", {timeout:45000}, async t => {
   const {withFixture,until}=await import("../shared/fixture.mjs");
@@ -2270,4 +2441,288 @@ test("Assistant skips a pending acknowledgement after publishing that assignment
     providerRunPlan:()=>({hold:true,output:false}),
     assistantIntakeOracle:async ()=>'{"kind":"assignment"}',
   });
+});
+
+for (const decisionRoute of [undefined,'watch','direct']) test(decisionRoute
+  ? `a verified ${decisionRoute} result preserves an unassociated blocking Decision across restart`
+  : "a verified Branch watch settles the exact human reply before recovery", async t => {
+  const {withFixture, until} = await import('../shared/fixture.mjs');
+  let assistantId, store, target, unrelated, published, release, recoveredWithWatch, unrelatedPublished;
+  let projectionInterrupted = false, decisionRetry, decisionRetried;
+  const decisionQuestion = 'Fixture requires operator input before final delivery';
+  const decisionAnswer = 'Exact Workflow 19 Decision answer';
+  const baseline = process.env.PONDEROSA_BASELINE_WORKFLOW_19 === '1';
+  const mount = process.env.PONDEROSA_MOUNT_WORKFLOW_19 === '1';
+  const gateResolved = new Promise(resolve => { release = resolve; });
+  await withFixture(t, async f => {
+    assistantId = f.ok(await f.api('POST','/api/branches/assistant',{initialize:true})).app.agentId;
+    const path = '/api/branches/engine/agents/' + assistantId;
+    try {
+      f.ok(await f.api('POST', path + '/messages', {
+        text:'Set up the unrelated sample.', idempotencyKey:'workflow-19-unrelated',
+      }));
+      await until(() => unrelated, 'unrelated watch set up');
+      await f.settled(assistantId, [], '/api/branches/engine');
+      const human = f.ok(await f.api('POST', path + '/messages', {
+        text:'Run the sample Branch and report the verified outcome.', idempotencyKey:'workflow-19',
+      }));
+      await until(() => target, 'owned Branch created by Assistant');
+      // Align only the unrelated wake's availability with a baseline recovery
+      // when one exists. Both activations and their outcomes come from the Engine.
+      assert.match(unrelated.taskId,/^[a-f0-9-]+$/u);
+      assert.match(human.deliveryId,/^[a-f0-9-]+$/u);
+      store.sqlite.exec(`CREATE TEMP TRIGGER coalesce_workflow19_watch AFTER INSERT ON agent_activations
+        WHEN NEW.kind='assistant_task_watch'
+          AND json_extract(NEW.payload_json,'$.taskId')='${unrelated.taskId}'
+        BEGIN
+          UPDATE agent_activations SET available_at=COALESCE((
+            SELECT a.available_at FROM required_reply_obligations o JOIN agent_activations a ON a.id=o.recovery_activation_id
+            WHERE o.source_activation_id='${human.deliveryId}' AND o.state='recovery_pending'
+          ),NEW.available_at) WHERE id=NEW.id;
+        END`);
+      for (const id of [target,unrelated.executionId]) {
+        const gate = await until(async () => f.ok(await f.api('GET','/api/branch-executions/'+id))
+          .gates.find(candidate => candidate.state === 'waiting'), 'sample gate');
+        f.ok(await f.api('POST','/api/branch-gates/'+gate.id+'/resolve',
+          {commandKey:'workflow-19-approve-'+id,expectedRevision:gate.revision,decision:'approve'}));
+      }
+      release();
+      await until(() => published, 'verified canonical watch publication');
+      const obligation = () => store.sqlite.prepare(`
+        SELECT o.* FROM required_reply_obligations o JOIN activation_sources s
+          ON s.activation_id=o.source_activation_id AND s.source_kind='communication'
+        WHERE s.source_id IN (?,?) AND o.agent_id=? ORDER BY o.created_at DESC,o.rowid DESC LIMIT 1`)
+        .get(human.communicationEventId, `dispatch:${human.communicationEventId}:${assistantId}`, assistantId);
+      if (decisionRoute) {
+        const pending = f.ok(await f.api('GET','/api/branches/engine/decisions?agentId='+assistantId+'&status=pending'))
+          .find(d=>d.question===decisionQuestion);
+        assert.ok(pending?.blocking);
+        assert.equal(obligation().state,'pending');
+        assert.equal(obligation().satisfied_communication_id,null);
+        assert.equal(obligation().blocking_decision_id,pending.id);
+        await until(() => unrelatedPublished, 'unrelated watch independently delivered');
+        await f.settled(assistantId, [], '/api/branches/engine');
+        await f.reopen();
+        assert.equal(obligation().state,'pending');
+        assert.equal(obligation().blocking_decision_id,pending.id);
+        f.ok(await f.api('POST',`/api/branches/engine/decisions/${pending.id}/respond`,{text:decisionAnswer}));
+        await until(() => decisionRetried, 'the Decision answer was accepted and the original publication replayed');
+        assert.equal(decisionRetried,published);
+      }
+      await until(() => obligation() && obligation().state !== 'pending', 'terminal original reply state');
+      const original = obligation();
+      const recovery = original?.recovery_activation_id && await until(() => {
+        const successor = store.sqlite.prepare(`SELECT o.* FROM required_reply_obligations o
+          JOIN scheduler_run_activations a ON a.run_id=o.run_id WHERE a.activation_id=?`)
+          .get(original.recovery_activation_id);
+        return successor?.state === 'satisfied' && successor;
+      }, 'explicit missing-required-reply recovery');
+      await until(() => unrelatedPublished, 'unrelated watch independently delivered');
+      const messages = (await f.settled(assistantId, [], '/api/branches/engine')).messages;
+      t.diagnostic(JSON.stringify({original,recovery,published,recoveredWithWatch,unrelatedPublished,
+        resultMessages:messages.filter(m=>m.text.includes('Sample outcome verified')).map(m=>m.communicationEventId)}));
+      assert.equal(original.state,'satisfied');
+      assert.equal(original.satisfied_communication_id,published);
+      assert.equal(original.recovery_activation_id,null);
+      assert.deepEqual(messages.filter(m=>m.text.includes('Sample outcome verified')).map(m=>m.communicationEventId),[published]);
+      assert.equal(recoveredWithWatch,undefined);
+      assert.notEqual(unrelatedPublished,published);
+      await f.reopen();
+      const reopened = await f.detail(assistantId,'/api/branches/engine');
+      assert.deepEqual(reopened.messages.filter(m=>m.text.includes('Sample outcome verified')).map(m=>m.communicationEventId),[published]);
+      assert.equal(obligation().satisfied_communication_id,published);
+      assert(projectionInterrupted);
+      if (mount) {
+        const {createRequire} = await import('node:module');
+        const {chromium} = createRequire(new URL('../../apps/server/package.json',import.meta.url))('playwright-core');
+        const origin = await f.listen();
+        const browser = await chromium.launch({headless:true,
+          executablePath:process.env.PONDEROSA_BROWSER_EXECUTABLE || '/usr/bin/google-chrome'});
+        try {
+          const context = await browser.newContext({serviceWorkers:'block'});
+          await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+          const page = await context.newPage();
+          await page.goto(origin+'/assistant',{waitUntil:'domcontentloaded'});
+          const replies = page.locator('[data-assistant-layout] .chat-message-frame')
+            .filter({hasText:'Sample outcome verified'});
+          await replies.first().waitFor({timeout:18000});
+          assert.equal(await replies.count(),1);
+          await page.reload();
+          await replies.first().waitFor({timeout:18000});
+          assert.equal(await replies.count(),1);
+          t.diagnostic('Mounted Assistant showed one Workflow 19 result before and after browser reload.');
+        } finally { await browser.close(); }
+      }
+    } finally { release(); }
+  }, {
+    ...(mount ? {webDist:new URL('../../apps/web/dist',import.meta.url).pathname} : {}),
+    storeFactory:directory=>{
+      store = new AgentStore(directory);
+      const append = store.appendCommunicationEvent.bind(store);
+      store.appendCommunicationEvent = event => {
+        if (!baseline && !projectionInterrupted && event.text.startsWith('Sample outcome verified')) {
+          projectionInterrupted = true;
+          throw Error('Fixture interrupted projection after commit');
+        }
+        return append(event);
+      };
+      return store;
+    }, providerRunPlan:({agentId,input})=>{
+    if(agentId!==assistantId) return;
+    return {run:async session=>{
+      const call = async (name,args)=>{
+        const response = await session.tool(name,args);
+        assert(response.success,response.text);
+        return JSON.parse(response.text);
+      };
+      const branch = args=>call('ponderosa_branches',args);
+      const taskTool = args=>call('ponderosa_assistant_task',args);
+      if (target) {
+        if (decisionRetry && input.prompt.includes(decisionAnswer)) {
+          const {name,args,taskId,revision} = decisionRetry;
+          const receipt = await call(name,args);
+          assert.equal(receipt.replayed,true);
+          await taskTool({operation:'update',taskId,revision,patch:{state:'completed'}});
+          decisionRetried = receipt.communicationEventId ?? receipt.eventId;
+        }
+        const due = input.prompt.includes('Assistant watch wakes for task IDs:') && input.prompt.includes(unrelated.taskId);
+        if (input.prompt.includes('without publishing this source')) {
+          recoveredWithWatch = due;
+          await call('ponderosa_message',{intent:'direct_to_user',text:'Sample outcome verified in recovery.'});
+        }
+        if (due) {
+          const {task} = await taskTool({operation:'get',taskId:unrelated.taskId});
+          const evidence = task.evidence.find(item=>item.referenceId===unrelated.executionId && item.state==='completed');
+          const result = 'The unrelated sample passed.';
+          const {task:verified} = await taskTool({operation:'update',taskId:task.id,revision:task.revision,patch:{result}});
+          const receipt = await taskTool({operation:'notify',taskId:task.id,evidenceId:evidence.id,text:result});
+          await taskTool({operation:'update',taskId:task.id,revision:verified.revision,patch:{state:'completed'}});
+          unrelatedPublished = receipt.communicationEventId;
+        }
+        return;
+      }
+      const [communicationEventId] = JSON.parse(input.prompt.match(/Assistant assignment source IDs for this Run: (\[[^\n]+?\])\./)[1]);
+      const prelude = !unrelated;
+      const name = prelude ? 'Unrelated sample' : 'Workflow 19';
+      const key = operation => `${name}:${operation}`;
+      const {task} = await taskTool({operation:'create',assignment:{
+        communicationEventId, outcome:name, acceptanceCriteria:['Read the exact completed sample execution'],
+      }});
+      const {branchId,draftRevision} = await branch({operation:'create',name,idempotencyKey:key('create')});
+      const edited = await branch({operation:'save',branchId,versionId:'',draftRevision,idempotencyKey:key('save'),
+        definition:{schema:'ponderosa.branch.v1',name,entry:'review',trigger:{kind:'manual'},
+          steps:[{id:'review',kind:'human_gate',prompt:'Approve disposable sample',editable:false}],controls:[],edges:[],
+          policy:{maxConcurrentExecutions:1,failure:{action:'stop'}}},bindings:{agents:{},directories:{}}});
+      const saved = await branch({operation:'publish',branchId,versionId:'',draftRevision:edited.draftRevision,idempotencyKey:key('publish')});
+      const {executionId} = await branch({operation:'test',branchId,versionId:saved.versionId,bindingRevisionId:saved.bindingRevisionId,
+        input:'Workflow 19 sample',idempotencyKey:key('test'),taskId:task.id});
+      if (prelude) {
+        await call('ponderosa_message',{text:'I started the unrelated sample.'});
+        unrelated = {taskId:task.id,executionId};
+        return;
+      }
+      target = executionId;
+      await gateResolved;
+      const current = await until(async ()=>{
+        const {task:latest} = await taskTool({operation:'get',taskId:task.id});
+        return latest.evidence.some(item=>item.referenceId===executionId && item.state==='completed') && latest;
+      }, 'completed watch evidence in the original Run');
+      const evidence = current.evidence.find(item=>item.referenceId===executionId && item.state==='completed');
+      const {execution} = await branch({operation:'execution',branchId,executionId});
+      assert.equal(execution.state,'completed');
+      const result = 'Sample outcome verified from the exact Branch execution.';
+      const {task:verified} = await taskTool({operation:'update',taskId:task.id,revision:current.revision,patch:{result}});
+      const notice = {operation:'notify',taskId:task.id,evidenceId:evidence.id,text:result};
+      if (!baseline) {
+        assert.match(task.id,/^[a-f0-9-]+$/u);
+        store.sqlite.exec(`CREATE TEMP TRIGGER fail_workflow19_coverage BEFORE INSERT ON assistant_report_sources
+          WHEN NEW.source_key GLOB 'task-result:${task.id}:*'
+          BEGIN SELECT RAISE(ABORT,'fixture coverage failure'); END`);
+        try {
+          const failed = await session.tool('ponderosa_assistant_task',notice);
+          assert.equal(failed.success,false);
+          assert.match(failed.text,/fixture coverage failure/);
+          assert.equal(store.sqlite.prepare("SELECT id FROM runtime_communications WHERE id GLOB ?")
+            .get(`assistant-watch-task-result:${task.id}:*`),undefined);
+        } finally { store.sqlite.exec('DROP TRIGGER fail_workflow19_coverage'); }
+      }
+      if (decisionRoute) {
+        store.sqlite.exec(`CREATE TEMP TRIGGER drop_exact_decision_association
+          BEFORE UPDATE OF blocking_decision_id ON required_reply_obligations WHEN NEW.blocking_decision_id IS NOT NULL
+          BEGIN SELECT RAISE(ABORT,'fixture Decision association failure'); END`);
+        const direct = {intent:'direct_to_user',text:result,idempotencyKey:'decision-milestone',
+          taskResults:[{taskId:task.id,receipt:verified.resultVerification.receiptId}]};
+        try {
+          const failed = await session.tool('ponderosa_decision',{
+            mode:'text',question:decisionQuestion,blocking:true,idempotencyKey:'workflow19-blocking-decision',
+          });
+          assert.equal(failed.success,false);
+          assert.match(failed.text,/fixture Decision association failure/);
+          if (decisionRoute==='direct') {
+            const premature = await session.tool('ponderosa_message',{...direct,
+              taskResultsReplySourceEventId:communicationEventId});
+            assert.equal(premature.success,false);
+            assert.match(premature.text,/exact current, unblocked human reply obligation/);
+          }
+        } finally { store.sqlite.exec('DROP TRIGGER drop_exact_decision_association'); }
+        const replay = decisionRoute==='direct' ? {name:'ponderosa_message',args:direct}
+          : {name:'ponderosa_assistant_task',args:notice};
+        const first = await call(replay.name,replay.args);
+        const communicationId = first.eventId ?? first.communicationEventId;
+        assert.equal(first.recovering,true);
+        const repeated = await call(replay.name,replay.args);
+        assert.equal(repeated.eventId ?? repeated.communicationEventId,communicationId);
+        assert.equal(repeated.replayed,true);
+        decisionRetry = {...replay,taskId:task.id,revision:verified.revision};
+        published = communicationId;
+        return;
+      }
+      const first = await taskTool(notice);
+      if (!baseline) assert.equal(first.recovering,true);
+      assert.deepEqual(await taskTool(notice),{communicationEventId:first.communicationEventId,replayed:true});
+      if (!baseline) {
+        const direct = await call('ponderosa_message',{intent:'direct_to_user',text:'Reviewed the sample.',
+          taskResults:[{taskId:task.id,receipt:verified.resultVerification.receiptId}]});
+        assert.equal(direct.eventId,first.communicationEventId);
+        assert.equal(direct.replayed,true);
+      }
+      await taskTool({operation:'update',taskId:task.id,revision:verified.revision,patch:{state:'completed'}});
+      published = first.communicationEventId;
+    }};
+  }});
+});
+
+test("Task and Chat labels preserve the distinguishing end of a long outcome", () => {
+  const prefix = "Reconcile the independently reviewed worksheets for the named project and confirm the exported total for";
+  const amber = prefix + " AMBER";
+  const indigo = prefix + " INDIGO";
+  assert.match(assistantTaskTitle(amber), /^Reconcile .*….*AMBER$/u);
+  assert.match(assistantTaskTitle(indigo), /^Reconcile .*….*INDIGO$/u);
+  assert.equal(assistantProjectTitle(amber), assistantTaskTitle(amber));
+  assert.equal(assistantProjectTitle(indigo), assistantTaskTitle(indigo));
+  assert.equal(assistantTaskTitle("# User-specified title\n\nAuthored detail"), "User-specified title");
+});
+
+test("Long final identifiers keep their distinguishing prefix and shared suffix", () => {
+  const prefix = "Reconcile the independently reviewed worksheets for the named project and confirm the exported total for ";
+  const suffix = "x".repeat(40);
+  const amber = assistantTaskTitle(prefix + "AMBER" + suffix);
+  const indigo = assistantTaskTitle(prefix + "INDIGO" + suffix);
+  assert.ok(amber.endsWith("AMBER" + suffix));
+  assert.ok(indigo.endsWith("INDIGO" + suffix));
+  assert.notEqual(amber, indigo);
+});
+
+test("Task labels respect the length boundary, numeric tokens, graphemes, and RTL endings", () => {
+  for (const length of [95, 96]) {
+    const outcome = "x".repeat(length - 1) + "Z";
+    assert.equal(assistantTaskTitle(outcome), outcome);
+  }
+  assert.equal(assistantTaskTitle("x".repeat(96) + "Z"), "x".repeat(58) + "…" + "x".repeat(34) + "Z");
+  assert.match(assistantTaskTitle("x".repeat(100) + " 123456789.10 final"), /123456789\.10 final$/u);
+  assert.match(assistantTaskTitle("x".repeat(55) + " 123456789.10 " + "ending ".repeat(9)), /^x{55}…ending/u);
+
+  const emoji = "👩🏽‍💻";
+  assert.equal(assistantTaskTitle(emoji.repeat(97)), emoji.repeat(58) + "…" + emoji.repeat(35));
+  assert.match(assistantTaskTitle("תיאום התוצאות הסופיות ".repeat(8) + "ירח"), /^תיאום .*….*ירח$/u);
 });

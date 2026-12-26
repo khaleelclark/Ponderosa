@@ -58,6 +58,8 @@ export interface CreateServerOptions {
   };
   /** Explicit bootstrap authority for the persistent local browser service. */
   browserServiceSocket?: string;
+  /** Process-start installation authority. Omitted embeddings use the installation environment. */
+  managedBrowserPolicy?: import("./managed-browser-policy.js").InstallationManagedBrowserPolicy;
   /** Starts only canonical crash cleanup, never listeners or Run leasing. */
   startupMode?: "serve" | "shutdown_recovery";
   /** Qualification instances accept explicit inspection but lease no Runs until resumed. */
@@ -295,6 +297,8 @@ export interface PendingTurn {
 export interface AgentMessageCapability {
   /** Host route admission waits until the current native input is verified. */
   inputVerificationPending?: boolean;
+  /** Exact admitted runtime settings for the foreground Task handoff. */
+  assistantForegroundRuntime?: {engine:string; model?:string; effort?:string; speed?:string};
   agentId: string;
   conversationId?: string;
   runId: string;

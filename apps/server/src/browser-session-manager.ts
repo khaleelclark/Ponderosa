@@ -44,6 +44,7 @@ import {
 import {
   boundBrowserSnapshot,
   BrowserSessionError,
+  managedBrowserDisabled,
   redactBrowserText,
   redactPageInfo,
   validateBrowserUrl,
@@ -320,6 +321,9 @@ export class BrowserSessionManager {
     private readonly admissionAllowed: (scope: BrowserScope) => boolean = () => true,
     private readonly retainShared = false,
     private readonly operatorRecordingAuthority?: BrowserOperatorRecordingAuthority,
+    private readonly assertRecoveredBeforeOpen?: () => void,
+    private readonly verifyManagedOpen?: () => Promise<void>,
+    readonly managedBrowserEnabled = true,
   ) {
     this.retainedBrowsers = launchAuthority?.retainedBrowsers ?? new BrowserRetainedInventory(dataDir);
   }
@@ -335,7 +339,14 @@ export class BrowserSessionManager {
     }
   }
 
+  private assertManagedBrowserEnabled(): void {
+    if (!this.managedBrowserEnabled) {
+      throw new BrowserSessionError(managedBrowserDisabled.error, 503, managedBrowserDisabled.code);
+    }
+  }
+
   private assertAdmission(scope: BrowserScope): void {
+    this.assertManagedBrowserEnabled();
     if (!this.admissionAllowed(scope)) {
       throw new BrowserSessionError(
         "browser admission is unavailable while its Project or Agent is being deleted",
@@ -380,7 +391,7 @@ export class BrowserSessionManager {
 
   get(agentId: string): BrowserSessionDto | undefined {
     const session = this.sessions.get(agentId);
-    if (session) this.syncLocalState(session);
+    if (session && this.managedBrowserEnabled) this.syncLocalState(session);
     return session ? publicDto(session) : undefined;
   }
 
@@ -554,6 +565,7 @@ export class BrowserSessionManager {
   }
 
   private ready(scope: BrowserScope): ManagedSession & { driver: BrowserDriver } {
+    this.assertManagedBrowserEnabled();
     const session = this.owned(scope);
     this.syncLocalState(session);
     if (session.dto.status !== "ready" || !session.driver) {
@@ -877,6 +889,7 @@ export class BrowserSessionManager {
 
   open(scope: BrowserScope, url?: string, initialOwner: BrowserControlOwner = "agent", localFactory?: BrowserDriverFactory, nativeManual = false, connectOnOpen = false, runtimeForm?: RuntimeFormBrowserInput & { authority: NonNullable<ManagedSession["runtimeForm"]> }): Promise<BrowserSessionDto> {
     this.assertAdmission(scope);
+    this.assertRecoveredBeforeOpen?.();
     if (connectOnOpen && !nativeManual) throw new BrowserSessionError("An initial Chrome connection requires an owned native browser.", 409);
     if (nativeManual && (localFactory || initialOwner !== "operator")) throw new BrowserSessionError("Manual hosted sessions must be opened by the operator.", 409);
     const initialUrl = nativeManual && url ? validateBrowserUrl(url) : undefined;
@@ -929,6 +942,7 @@ export class BrowserSessionManager {
     opening = (async () => {
       let createdDriver: BrowserDriver | undefined;
       try {
+        if (!localFactory && this.verifyManagedOpen) await this.verifyManagedOpen();
         if (existing) {
           await existing.queue.catch(() => undefined);
           // existing.opening now names this replacement, not the old factory.
@@ -952,6 +966,9 @@ export class BrowserSessionManager {
           this.retainedBrowsers.finishCleanup(retained, existing.observedTermination === true);
         } else {
           await recoverBrowserResidue(this.dataDir);
+          if (this.sessions.has(scope.agentId)) {
+            throw new BrowserSessionError("Another browser opening already owns this scope.", 409, "browser_recovery_required");
+          }
         }
         // No await may separate this deletion fence from installing the session.
         // A deletion beginning afterward will observe the installed opening in
@@ -1032,6 +1049,8 @@ export class BrowserSessionManager {
   }
 
   async reconnect(scope: BrowserScope): Promise<BrowserSessionDto> {
+    this.assertRecoveredBeforeOpen?.();
+    this.assertManagedBrowserEnabled();
     if (this.owned(scope).dto.manualControl) throw new BrowserSessionError("Use Resume agent control to keep this manual browser and its open tabs. Close it explicitly before starting a replacement.", 409);
     this.assertAdmission(scope);
     const session = this.owned(scope);
@@ -1040,6 +1059,14 @@ export class BrowserSessionManager {
     }
     if (session.dto.location === "local") throw new BrowserSessionError("Disconnect and reconnect the tab from the local browser extension.", 409);
     if (session.dto.status === "opening" && session.opening) return session.opening;
+    if (this.verifyManagedOpen) {
+      const epoch = session.lifecycleEpoch;
+      await this.verifyManagedOpen();
+      this.assertAdmission(scope);
+      if (this.owned(scope) !== session || session.lifecycleEpoch !== epoch) {
+        throw new BrowserSessionError("Browser session changed during reconnect verification.", 409, "browser_recovery_required");
+      }
+    }
     const retained = this.retainedBrowsers.beginCleanup(session.dto);
     if (retained && !this.retainedHandles(session).length && !session.observedTermination) {
       throw new BrowserSessionError("Retained browser reconnect has no confirmed termination authority.", 409, "browser_recovery_required");
@@ -1179,6 +1206,7 @@ export class BrowserSessionManager {
   }
 
   bindNextRun(scope: BrowserScope, agentId: string, runId: string, conversationId?: string): void {
+    if (!this.managedBrowserEnabled) return;
     const session = this.sessions.get(scope.agentId), grant = session?.nextRun;
     if (!session || !sameScope(session.dto, scope) || !grant || grant.agentId !== agentId) return;
     if (grant.runId && grant.runId !== runId) { this.expireNextRun(scope, agentId); return; }
@@ -1192,6 +1220,7 @@ export class BrowserSessionManager {
   }
 
   async claimNextRun(scope: BrowserScope, agentId: string, runId: string, conversationId?: string): Promise<boolean> {
+    if (!this.managedBrowserEnabled) return false;
     const session = this.sessions.get(scope.agentId), grant = session?.nextRun;
     if (!session || !sameScope(session.dto, scope) || !grant || grant.agentId !== agentId || grant.runId !== runId || grant.conversationId !== conversationId) return false;
     if (grant.claim) return grant.claim;
@@ -1889,6 +1918,7 @@ export class BrowserSessionManager {
   async openRuntimeForm(scope: BrowserScope, packet: RuntimeFormPacket, packetHash: string,
     recheck: () => boolean, admission: RuntimeFormBrowserInput["admission"], checkApproval: () => boolean,
     replacement?: { sessionId: string; controlEpoch: number }): Promise<BrowserSessionDto> {
+    this.assertManagedBrowserEnabled();
     if (scope.owner?.kind !== "chat" || !scope.actorAgentId || !scope.actorRunId || !this.resolveUploadArtifact) {
       throw new BrowserSessionError("An exact active Chat Run is required.", 409);
     }
@@ -1953,6 +1983,7 @@ export class BrowserSessionManager {
   }
 
   admitRuntimeFormPreparation(scope: BrowserScope, token: string) {
+    if (!this.managedBrowserEnabled) return;
     const session = this.sessions.get(scope.agentId);
     const form = session?.runtimeForm;
     if (!form || form.admissionToken !== token || !form.checkApproval()) return;
@@ -1962,18 +1993,24 @@ export class BrowserSessionManager {
   }
 
   closeRuntimeForm(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string) {
-    const session = this.runtimeFormSession(scope, owner, packetHash);
+    const session = this.managedBrowserEnabled ? this.ready(scope) : this.owned(scope);
+    this.assertRuntimeFormIdentity(session, scope, owner, packetHash);
     return this.close(session.dto, "guarded_form_closed");
   }
 
   private runtimeFormSession(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string) {
     const session = this.ready(scope);
+    this.assertRuntimeFormIdentity(session, scope, owner, packetHash);
+    return session;
+  }
+
+  private assertRuntimeFormIdentity(session: ManagedSession, scope: BrowserScope,
+    owner: { sessionId: string; controlEpoch: number }, packetHash: string) {
     if (scope.owner?.kind !== "chat" || session.runtimeForm?.packetHash !== packetHash ||
         session.runtimeForm.actorAgentId !== scope.actorAgentId || session.runtimeForm.actorRunId !== scope.actorRunId ||
         session.dto.id !== owner.sessionId || session.dto.controlEpoch !== owner.controlEpoch) {
       throw new BrowserSessionError("The guarded form session, Run, or browser control changed.", 409);
     }
-    return session;
   }
 
   runtimeFormAction<T>(scope: BrowserScope, owner: { sessionId: string; controlEpoch: number }, packetHash: string,
@@ -2749,6 +2786,7 @@ export class BrowserSessionManager {
   }
 
   async restoreRetained(ids: string[], factory: BrowserDriverFactory, resolveOwner: (dto: BrowserSessionDto) => BrowserScope = dto => dto): Promise<void> {
+    this.assertManagedBrowserEnabled();
     this.retainedBrowsers.recordBrokerClaim(ids);
     const checkpoints = new Map(this.retainedBrowsers.snapshot().map(entry => [entry.filename, entry]));
     const brokerIds = new Set(ids);

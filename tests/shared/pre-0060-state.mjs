@@ -1,5 +1,11 @@
 export function restorePreAttentionSchema(sqlite) {
   // Admission requires the exact historical schema, including derived indexes and triggers.
+  if (sqlite.prepare("SELECT 1 FROM _schema_version WHERE name='0070_moderator_followups.sql'").get()) {
+    sqlite.exec(`
+      DROP TABLE moderator_followups;
+      DELETE FROM _schema_version WHERE name IN ('0070_moderator_followups.sql','0071_moderator_challenge_resolutions.sql');
+    `);
+  }
   if (sqlite.prepare("SELECT 1 FROM _schema_version WHERE name='0069_assistant_memory_retirements.sql'").get()) {
     sqlite.exec(`
       ALTER TABLE memory_exposure_runs DROP COLUMN assistant_retirement_json;

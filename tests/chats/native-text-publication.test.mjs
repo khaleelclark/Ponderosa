@@ -46,7 +46,8 @@ for(const engine of ['codex','claude'])test(`Native ${engine} Assistant text set
    const open=await until(async()=>{const current=await status();return current.reply?.state==='open'&&current.reply.itemId&&current;},'host binds exact native item to provisional stream');
    assert.equal(open.memoryExposure.state,'valid');
    assert.equal(await localMemoryFor(f.app).speechStatus(run.id),undefined,'native text never opens speech exposure');
-   const prefixText=text.split(' ').slice(0,2).join(' ');
+   // A word ending in a hex digit can overlap a split capability token.
+   const prefixText=text.slice(0,text.lastIndexOf(' ')+1);
    await native.replyFragment('delta',prefixText);
    try{await until(async()=>(await status()).reply?.text===prefixText,'observed preterminal fragment');}
    catch(error){

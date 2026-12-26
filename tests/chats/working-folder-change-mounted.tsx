@@ -36,7 +36,12 @@ async function fixture(run:(args:{host:HTMLDivElement;client:QueryClient;button(
 }
 export async function workingFolderPendingCompletionRegression(){await fixture(async({host,button,setRead})=>{
  let writes=0;const pending=choice('handoff');api.updateAgent=async(_id,input)=>{writes++;assert(input.workingCopyMode==='separate_git','selected mode is the explicit request');setRead(pending);return pending;};
- openSelect(host.querySelector('[role=combobox]'));await tick();(Array.from(document.querySelectorAll('[role=option]')).find(x=>x.textContent==='Separate Git Copy') as HTMLElement).click();await settle();
+ const originalConfirm=window.confirm,confirmations:string[]=[];
+ window.confirm=message=>{confirmations.push(String(message));return true;};
+ try{
+  openSelect(host.querySelector('[role=combobox]'));await tick();(Array.from(document.querySelectorAll('[role=option]')).find(x=>x.textContent==='Separate Git Copy') as HTMLElement).click();await settle();
+  assert(confirmations.length===1,'Separate Git Copy needs one explicit confirmation');
+ }finally{window.confirm=originalConfirm;}
  assert(writes===1&&host.textContent?.includes('preserving this Agent’s context'),'202 projection displays genuine pending Save');
   assertActionLayout(button('Check Status'));
  assert(host.querySelector('[role=combobox]')?.getAttribute('aria-disabled')==='true','pending mode cannot be edited');

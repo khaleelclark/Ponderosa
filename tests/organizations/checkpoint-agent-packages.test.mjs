@@ -71,3 +71,43 @@ test('synchronous admission custody verification binds current retained bytes an
  assert.throws(()=>custody.verifyNow({...receipt,intent:{...receipt.intent,hostCutSha256:'a'.repeat(64)}}),/custody/);
  await custody.release(receipt);assert.throws(()=>custody.verifyNow(receipt));
 }));
+
+test('expert restart distinguishes an interrupted attempt from a published exact receipt',()=>fixture(async directory=>{
+  const state=path.join(directory,'owner.sqlite'),db=new Database(state),competing=new Database(state);
+  db.exec("CREATE TABLE attempt(id TEXT); INSERT INTO attempt VALUES ('checkpoint-1')");
+  const custody=checkpointPackageCustody(directory);
+  let entered, release;
+  const staging=new Promise(resolve=>{entered=resolve;});
+  const gate=new Promise(resolve=>{release=resolve;});
+  const capture=custody.capture(source,'old-cut',async()=>{
+    entered();
+    await gate;
+    return portable();
+  },(publish)=>db.transaction(()=>{
+    assert.equal(db.prepare('SELECT id FROM attempt').get().id,source.checkpointId,'obsolete attempt cannot seal');
+    publish();
+  }).immediate());
+  const outcome=assert.rejects(capture,/obsolete attempt cannot seal/);
+  try{
+    await staging;
+    const reopened=checkpointPackageCustody(directory);
+    assert.equal((await reopened.inspect(source)).state,'capturing');
+    const next={...source,checkpointId:'fresh-attempt'};
+    competing.transaction(()=>reopened.reconcileExpertFinal(source,'capturing',(...authority)=>{
+      assert.deepEqual(authority,[]);
+      competing.prepare('UPDATE attempt SET id=?').run(next.checkpointId);
+    })).immediate();
+    release();
+    await outcome;
+    const published=await reopened.capture(next,'fresh-cut',async()=>portable());
+    db.transaction(()=>reopened.reconcileExpertFinal(next,'retained',(...authority)=>{
+      assert.deepEqual(authority,[],'a valid payload and receipt give no sealing authority');
+      db.prepare('UPDATE attempt SET id=?').run('next-authorized-attempt');
+    })).immediate();
+    assert.equal(reopened.verifyNow(published),published.sha256,'retain the unadopted published evidence');
+    assert.throws(()=>db.transaction(()=>reopened.reconcileExpertFinal(next,'capturing',()=>assert.fail())).immediate(),/interruption evidence changed/);
+    const payload=path.join(directory,'checkpoint-package-custody',published.custodyId+'.payload');
+    await appendFile(payload,'tampered');
+    assert.throws(()=>db.transaction(()=>reopened.reconcileExpertFinal(next,'retained',()=>assert.fail())).immediate(),/custody bytes/);
+  }finally{release();await outcome;competing.close();db.close();}
+}));

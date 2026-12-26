@@ -25,7 +25,7 @@ function useComputerUseStatus() {
   });
 }
 
-export function ComputerUseSettings() {
+export function ComputerUseSettings({ managedBrowserOff = false }: { managedBrowserOff?: boolean }) {
   const status = useComputerUseStatus();
   const client = useQueryClient();
   const change = useMutation({
@@ -71,6 +71,7 @@ export function ComputerUseSettings() {
   }, [checkMacPermission, client]);
   const permissionStatus = checkMacPermission && !permission.isError ? permission.data : undefined;
   const ready = permissionStatus?.code === "available" && permissionStatus.screenRecording && permissionStatus.accessibility;
+  if (managedBrowserOff && status.data?.available !== true) return null;
   return <Paper component="section" variant="outlined" sx={{ p: 2.5 }}>
     <Typography variant="h6" component="h2">Computer Use</Typography>
     <FormControlLabel label="Allow Computer Use" control={<Switch checked={enabled}
@@ -100,7 +101,7 @@ export function ComputerUseSettings() {
     {status.isError ? <Alert severity="error">Computer Use status is unavailable. {status.error.message}</Alert> : null}
     {change.error ? <Alert severity="error">{change.error.message}</Alert> : null}
     {enabled ? <Button onClick={() => setOpen(true)}>Open Computer Use Viewer</Button> : null}
-    {open ? <ComputerUseViewer onClose={() => setOpen(false)} /> : null}
+    {open ? <ComputerUseViewer managedBrowserOff={managedBrowserOff} onClose={() => setOpen(false)} /> : null}
   </Paper>;
 }
 
@@ -119,7 +120,7 @@ function desktopInput(event: KeyboardEvent): ComputerUseInput | undefined {
   if (modifiers.length <= 3) return { kind: "key", key: [...modifiers, target].join("+") };
 }
 
-export function ComputerUseViewer({ onClose }: { onClose(): void }) {
+export function ComputerUseViewer({ onClose, managedBrowserOff = false }: { onClose(): void; managedBrowserOff?: boolean }) {
   const status = useComputerUseStatus();
   const client = useQueryClient();
   const phone = useMediaQuery("(max-width: 599px)");
@@ -143,7 +144,7 @@ export function ComputerUseViewer({ onClose }: { onClose(): void }) {
     onSettled: () => client.invalidateQueries({ queryKey: statusKey }),
   });
   const sessions = (status.data?.sessions ?? (status.data?.session ? [status.data.session] : []))
-    .filter(session => !session.stopped);
+    .filter(session => !session.stopped && (!managedBrowserOff || session.app !== "browser"));
   const active = sessions.find(session => session.id === selectedId) ?? sessions[0];
   const epoch = active && "epoch" in active ? active.epoch : undefined;
   const approval = active?.awaitingForeground && typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 0

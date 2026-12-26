@@ -29,6 +29,7 @@ import { runtimeSelectionError } from "../runtime-selection.js";
 import { registerOperatorProfileImageRoutes } from "./operator-profile-images.js";
 
 interface WorkspacePreferenceRoutesContext {
+  managedBrowserEnabled: boolean;
   pocketVoice: PocketVoice;
   opts: CreateServerOptions;
   store: AgentStore;
@@ -47,7 +48,7 @@ interface WorkspacePreferenceRoutesContext {
   cachedModelOptions(adapter: EngineRegistration["adapter"], projectId?: string): ModelOption[] | undefined;
   applyOperatorModelOptions(): void;
   publishWorkspaceSince(cursor: number): void;
-  setMaxConcurrentRuns(maxConcurrentRuns: number): void;
+  updateWorkspacePreferences: WorkspaceStore["updatePreferences"];
   clearAgentResumeSession(agentId: string, reason: string): void;
   persistentRuntimeForTermination(agentId: string): PersistentRuntime | undefined;
   teardownPersistentRuntime(
@@ -72,7 +73,7 @@ export function registerWorkspacePreferenceRoutes(
     cachedModelOptions,
     applyOperatorModelOptions,
     publishWorkspaceSince,
-    setMaxConcurrentRuns,
+    updateWorkspacePreferences,
   } = context;
   const catalogOperatorAvatarIds = new Set([
     "default-user",
@@ -96,14 +97,14 @@ export function registerWorkspacePreferenceRoutes(
     const cursor = workspace.cursor();
     const preferences = workspace.updatePreferences({ notificationScopes: scopes });
     publishWorkspaceSince(cursor);
-    return preferences;
+    return { ...preferences, managedBrowserEnabled: context.managedBrowserEnabled };
   });
 
-  const voiceCapability = () => {
+  const installationCapabilities = () => {
     const pocketVoiceStatus = context.pocketVoice.status;
-    return { pocketVoiceStatus, pocketVoiceAvailable: pocketVoiceStatus.state === "ready" };
+    return { pocketVoiceStatus, pocketVoiceAvailable: pocketVoiceStatus.state === "ready", managedBrowserEnabled: context.managedBrowserEnabled };
   };
-  app.get("/api/workspace/preferences", async () => ({ ...workspace.getPreferences(), ...voiceCapability() }));
+  app.get("/api/workspace/preferences", async () => ({ ...workspace.getPreferences(), ...installationCapabilities() }));
 
   app.get<{ Querystring: { limit?: string } }>(
     "/api/workspace/recent-resources",
@@ -157,7 +158,8 @@ export function registerWorkspacePreferenceRoutes(
 
   app.patch<{ Body: UpdateWorkspacePreferencesRequest }>("/api/workspace/preferences", async (request, reply) => {
     const patch = request.body ?? {};
-    if ("connectedToolApprovals" in patch) return reply.code(400).send({ error: "Use Tool permissions to update connected tool approvals" });
+    if (Object.hasOwn(patch, "managedBrowserEnabled")) return reply.code(400).send({ error: "Managed browser policy is read-only" });
+    if ("connectedToolApprovals" in patch || "playwrightBrowsingChats" in patch) return reply.code(400).send({ error: "Use Tool permissions to update connected tool approvals" });
     if ("providerBillingModes" in patch) return reply.code(400).send({ error: "Provider authentication is configured through the native CLI" });
     if ('outputApps' in patch) return reply.code(400).send({error:'Use output-app designation settings to change output roles'});
     if (patch.notificationScopes !== undefined) return reply.code(400).send({ error: "use the resource notification settings endpoint" });
@@ -289,8 +291,7 @@ export function registerWorkspacePreferenceRoutes(
     if(patch.branchFolders!==undefined&&patch.branchFoldersRevision!==previousPreferences.revision)return reply.code(409).send({error:'Branch folders changed; refresh and reapply the folder action.'});
     if(patch.branchFolders?.some(folder=>folder.branchIds.some(id=>!store.sqlite.prepare('SELECT 1 FROM branches WHERE id=? AND deleting=0').get(id))))return reply.code(400).send({error:'A Branch in this folder is unavailable. Refresh and retry.'});
     delete patch.branchFoldersRevision;
-    const cursor = workspace.cursor();
-    const preferences = workspace.updatePreferences(mergeProductPreferencePatch(store,previousPreferences,patch,requestProduct(request)));
+    const preferences = updateWorkspacePreferences(mergeProductPreferencePatch(store,previousPreferences,patch,requestProduct(request)));
     // The store owns normalization; compare only fields delivered in the prompt.
     const globalInstructionsChanged = preferences.globalInstructions.trim() !== previousPreferences.globalInstructions.trim();
     const profileChanged = preferences.profile.displayName !== previousPreferences.profile.displayName ||
@@ -299,15 +300,11 @@ export function registerWorkspacePreferenceRoutes(
       applyOperatorModelOptions();
       for (const entry of engineModelCatalogCache.values()) entry.expiresAt = 0;
     }
-    if (preferences.maxConcurrentAgentRuns !== previousPreferences.maxConcurrentAgentRuns) {
-      setMaxConcurrentRuns(preferences.maxConcurrentAgentRuns);
-    }
-    publishWorkspaceSince(cursor);
     if (globalInstructionsChanged || profileChanged) for (const project of store.listProjects()) for (const agent of store.listAgents(project.id)) {
       organizationEnvelopeStates.delete(agent.id);
       // Keep the accepted context: scheduler admission bridges changed prompt
       // guidance through the verified settings handoff before the next input.
     }
-    return { ...preferences, ...voiceCapability() };
+    return { ...preferences, ...installationCapabilities() };
   });
 }

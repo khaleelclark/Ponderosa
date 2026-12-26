@@ -110,6 +110,7 @@ export function RuntimeElicitationActions({
     (option) => option.id === "allow_run",
   );
   const allowForRun = bareConfirmation;
+  const allowBrowsing = decision.options.some(option => option.id === "allow_chat_browsing");
   const submitDisabled =
     pending ||
     !form.supported ||
@@ -299,11 +300,16 @@ export function RuntimeElicitationActions({
               : "Submit"}
         </Button>
         {allowForRun ? <Button size="small" disabled={pending} onClick={() => void onRespond({ optionId: "allow_run" })}>Allow For This Run</Button> : null}
+        {allowBrowsing && <Button size="small" disabled={pending} onClick={() => void onRespond({ optionId: "allow_chat_browsing" })}>
+          Always allow browsing in this Chat
+        </Button>}
         <Button size="small" color="inherit" disabled={pending} onClick={() => void onRespond({ optionId: "decline" })}>Not Now</Button>
         <Button size="small" color="inherit" disabled={pending} onClick={() => setOtherOpen(true)}>Other</Button>
       </Stack>
       {allowForRun ? <Typography variant="caption" color="text.secondary">
-        Run approval applies only to this exact {provider} confirmation until this Agent run ends.
+        {allowBrowsing
+          ? "Chat access covers navigation, page snapshots, typing without Enter and closing pages on any site. Clicks and uploads keep their usual prompts."
+          : <>Allow for this run remembers only this exact {provider} confirmation.</>}
       </Typography> : null}
       {otherResponse}
       <MutationErrorDetails title="Decision Response Needs Review" error={error}/>

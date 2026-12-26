@@ -53,6 +53,11 @@ function openReviewSql(alias: string): string {
       AND receipt.activation_ids_json=json_array(${alias}.activation_id))`;
 }
 
+export function hasCanonicalRefreshReviewSql(activation: string): string {
+  return `EXISTS (SELECT 1 FROM activation_sources pin
+    WHERE pin.activation_id=${activation}.id AND ${openReviewSql('pin')})`;
+}
+
 export function canonicalRefreshLeaseSql(activation: string): string {
   return `NOT EXISTS (
     SELECT 1 FROM agent_activations target JOIN activation_sources pin ON pin.activation_id=target.id
@@ -123,6 +128,18 @@ export function assertCanonicalRefreshDispatch(db: Database.Database, scope: Coo
     throw new Error("The reviewed canonical refresh delivery, access or runtime boundary changed. The queued work remains held for review.");
   }
   return true;
+}
+
+export function canonicalRefreshCandidateEligible(db: Database.Database, scope: CoordinationV3RuntimeScopeAuthority, candidate: {
+  activationId: string; projectId: string; agentId: string; scopeKey: string;
+}): boolean {
+  try {
+    assertCanonicalRefreshDispatch(db, scope, { ...candidate, activationIds: [candidate.activationId] });
+    return true;
+  } catch {
+    // Missing or stale proof leaves the work held for review.
+    return false;
+  }
 }
 
 export function pendingCanonicalRefreshRetirements(db: Database.Database): { id: string; agent_id: string; project_id: string }[] {

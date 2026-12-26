@@ -107,6 +107,8 @@ const schemaExtensions = [
   "0067_coordination_attention_scope.sql",
   "0068_coordination_attention_changes.sql",
   "0069_assistant_memory_retirements.sql",
+  "0070_moderator_followups.sql",
+  "0071_moderator_challenge_resolutions.sql",
 ] as const;
 const schemaVersionTable = "_schema_version";
 const contextRolloverAtomicityMigration = "0005_context_rollover_atomicity.ts";

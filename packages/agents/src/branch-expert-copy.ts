@@ -8,6 +8,8 @@ export interface BranchExpertCopyIdentity {
   sourceAgentId:string; sourceChatId:string; sourceProjectId:string;
   snapshotSource:CheckpointPackageSource;
 }
+export type ExpertFinalRetryReason = "source_changed"|"interrupted"|"writer_pending"|"writer_unknown"|"memory_unknown";
+
 export interface BranchExpertCopyReceipt extends BranchExpertCopyIdentity {
   schema:"branch-expert-copy.v1"; state:"reserved"|"active";
   snapshotReceipt?:CheckpointPackageReceipt;
@@ -15,7 +17,8 @@ export interface BranchExpertCopyReceipt extends BranchExpertCopyIdentity {
   snapshotRetryBase?:number; snapshotRetryHeld?:boolean;
   copyAgentId?:string; copyChatId?:string; copyProjectId?:string; creationOperationId?:string; requestId?:string; task?:{instructions:string;input:string};
   consent?:{snapshotSha256:string;reviewSha256:string;copySourceMemory:boolean;allowFindingsWriteback:boolean};
-  finalSnapshotSource?:CheckpointPackageSource; finalSnapshotReceipt?:CheckpointPackageReceipt; finalFenceSha256?:string; finalVerifiedSha256?:string; finalSnapshotFailures?:Array<{source:CheckpointPackageSource;reason:"source_changed"}>;
+  finalSnapshotSource?:CheckpointPackageSource; finalSnapshotReceipt?:CheckpointPackageReceipt; finalFenceSha256?:string; finalVerifiedSha256?:string; finalSnapshotFailures?:Array<{source:CheckpointPackageSource;reason:"source_changed"|"interrupted"}>;
+  finalSnapshotRetry?:{notBefore:number;count:number;reason:ExpertFinalRetryReason};
   approvalHistory?:import("@ponderosa/core").BranchCopyApprovalRecord[];
   accessReview?:import("@ponderosa/core").AgentAccessImportReviewDto;
   accessChoice?:NonNullable<import("@ponderosa/core").ImportAgentPackageRequest["accessSettingsResolution"]>;
@@ -143,13 +146,26 @@ export function reserveBranchExpertFinal(db:Database.Database,executionId:string
   }
   db.prepare("UPDATE branch_commands SET result_json=? WHERE execution_id=? AND command_key=?").run(stableJson({...r,finalSnapshotSource:source,finalFenceSha256:fenceSha256}),executionId,key(stepId));
 }
-export function renewBranchExpertFinal(db:Database.Database,executionId:string,stepId:string,previous:CheckpointPackageSource,next:CheckpointPackageSource):void {
+export const EXPERT_FINAL_RETRY_STATUS = "Temporary agent copy final custody is pending while its source settles";
+export const EXPERT_FINAL_UNKNOWN_STATUS = "Temporary agent copy final custody is held for source mutation reconciliation";
+
+export function renewBranchExpertFinal(db:Database.Database,executionId:string,stepId:string,previous:CheckpointPackageSource,reason:ExpertFinalRetryReason,next?:CheckpointPackageSource):void {
   const r=readBranchExpertCopy(db,executionId,stepId);
   if(!r||r.state!=="active"||r.finalSnapshotReceipt||stableJson(r.finalSnapshotSource)!==stableJson(previous))throw Error("Temporary agent copy final capture retry is fenced");
+  const discarded=reason==="source_changed"||reason==="interrupted";
+  if(discarded!==Boolean(next))throw Error("Expert final retry does not match its capture disposition");
+  if(next&&(previous.checkpointId===next.checkpointId||stableJson({...previous,checkpointId:next.checkpointId})!==stableJson(next)))throw Error("Temporary agent copy final retry changed its source identity");
   const failures=r.finalSnapshotFailures??[];
-  if(failures.length>=2)throw Error("Temporary agent copy final context changed repeatedly; cleanup held");
-  if(previous.checkpointId===next.checkpointId||stableJson({...previous,checkpointId:next.checkpointId})!==stableJson(next))throw Error("Temporary agent copy final retry changed its source identity");
-  db.prepare("UPDATE branch_commands SET result_json=? WHERE execution_id=? AND command_key=?").run(stableJson({...r,finalSnapshotSource:next,finalSnapshotFailures:[...failures,{source:previous,reason:"source_changed"}]}),executionId,key(stepId));
+  const count=Math.min((r.finalSnapshotRetry?.count??failures.length)+1,7);
+  const notBefore=Date.now()+Math.min(30_000,500*2**(count-1));
+  // Custody retains the original attempt journals. Keep recent provenance and
+  // backoff in the Branch row without growing that row indefinitely.
+  const finalSnapshotFailures=discarded?[...failures.slice(-7),{source:previous,reason}]:failures;
+  db.prepare("UPDATE branch_commands SET result_json=? WHERE execution_id=? AND command_key=?").run(stableJson({
+    ...r,finalSnapshotSource:next??previous,finalSnapshotFailures,
+    finalSnapshotRetry:{notBefore,count,reason}
+  }),executionId,key(stepId));
+  db.prepare("UPDATE branch_resources SET error=? WHERE execution_id=? AND step_execution_id=?").run(reason==="writer_unknown"||reason==="memory_unknown"?EXPERT_FINAL_UNKNOWN_STATUS:EXPERT_FINAL_RETRY_STATUS,executionId,stepId);
 }
 export function sealBranchExpertFinal(db:Database.Database,executionId:string,stepId:string,receipt:CheckpointPackageReceipt):void {
   const r=readBranchExpertCopy(db,executionId,stepId);
@@ -164,5 +180,7 @@ export function sealBranchExpertFinal(db:Database.Database,executionId:string,st
 export function verifyBranchExpertFinal(db:Database.Database,executionId:string,stepId:string,sha256:string):void {
   const r=readBranchExpertCopy(db,executionId,stepId);
   if(!r?.finalSnapshotReceipt||r.finalSnapshotReceipt.sha256!==sha256)throw Error("Temporary agent copy final verification differs");
-  db.prepare("UPDATE branch_commands SET result_json=? WHERE execution_id=? AND command_key=?").run(stableJson({...r,finalVerifiedSha256:sha256}),executionId,key(stepId));
+  const {finalSnapshotRetry:retry,...retained}=r;
+  db.prepare("UPDATE branch_commands SET result_json=? WHERE execution_id=? AND command_key=?").run(stableJson({...retained,finalVerifiedSha256:sha256}),executionId,key(stepId));
+  db.prepare("UPDATE branch_resources SET error=NULL WHERE execution_id=? AND step_execution_id=? AND error IN (?,?)").run(executionId,stepId,EXPERT_FINAL_RETRY_STATUS,EXPERT_FINAL_UNKNOWN_STATUS);
 }

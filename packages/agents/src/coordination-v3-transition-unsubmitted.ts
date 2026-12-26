@@ -1,11 +1,13 @@
+import { openingPromptUnsubmittedSql, refusedSteeringAttemptSql, refusedSteeringMemberSql } from "./coordination-v3-prompt-evidence.js";
+
 function noSubmissionSql(run:string):string {
   return `(${run}.prompt_injection_state='not_injected'
     AND NOT EXISTS(SELECT 1 FROM scheduler_prompt_injections injection WHERE injection.run_id=${run}.id
-      AND (injection.state NOT IN ('pending','cancelled') OR injection.submitted_at IS NOT NULL
-        OR injection.acknowledged_at IS NOT NULL OR injection.provider_turn_id IS NOT NULL)))`;
+      AND NOT (${openingPromptUnsubmittedSql('injection')}
+        OR ${refusedSteeringAttemptSql('injection')})))`;
 }
 
-function runUnsubmittedSql(run:string):string {
+export function runUnsubmittedSql(run:string):string {
   return `(${noSubmissionSql(run)} AND ${run}.started_at IS NULL
     AND NOT EXISTS(SELECT 1 FROM provider_inputs input WHERE input.scheduler_run_id=${run}.id OR input.execution_id=${run}.id))`;
 }
@@ -40,16 +42,23 @@ export function assistantMemoryRefreshUnsubmittedSql(run:string):string {
         AND NOT EXISTS(SELECT 1 FROM scheduler_run_activations other WHERE other.run_id=${run}.id AND other.activation_id<>a.id)))`;
 }
 
-// Only the fenced host return before native submission can attest a prepared
-// ordinary continuation. Keep the exact packet and injection as audit evidence.
-function deferredRetainedPromptSql(activation:string, run:string):string {
+// A fenced host return can attest a prepared packet only before submission.
+// The receipt, packet, and cancelled injection must name the same work.
+function deferredPreparedPromptSql(activation:string, run:string):string {
   return `(${noSubmissionSql(run)} AND ${run}.status='cancelled' AND ${run}.side_effects_fenced_at IS NOT NULL
-    AND ${run}.context_disposition='continued_session'
-    AND EXISTS (SELECT 1 FROM activation_sources receipt WHERE receipt.activation_id=${activation}.id
-      AND receipt.source_kind='retained_prompt_admission_deferred' AND receipt.source_id=${run}.id)
-    AND EXISTS (SELECT 1 FROM provider_inputs packet WHERE packet.execution_id=${run}.id
-      AND packet.scheduler_run_id=${run}.id AND packet.agent_id=${run}.agent_id AND packet.project_id=${run}.project_id
-      AND EXISTS (SELECT 1 FROM json_each(packet.source_manifest_json,'$.activationIds') item WHERE item.value=${activation}.id))
+    AND EXISTS (SELECT 1 FROM provider_inputs packet
+      JOIN activation_sources receipt ON receipt.activation_id=${activation}.id AND receipt.source_id=${run}.id
+      WHERE packet.execution_id=${run}.id AND packet.scheduler_run_id=${run}.id
+        AND packet.agent_id=${run}.agent_id AND packet.project_id=${run}.project_id
+        AND EXISTS (SELECT 1 FROM json_each(packet.source_manifest_json,'$.activationIds') item WHERE item.value=${activation}.id)
+        AND ((receipt.source_kind='retained_prompt_admission_deferred' AND ${run}.context_disposition='continued_session')
+          OR (receipt.source_kind='moderator_prompt_admission_deferred' AND EXISTS (
+            SELECT 1 FROM moderator_followups plan
+            JOIN json_each(packet.source_manifest_json,'$.moderatorChallengeScope') challenge
+              ON challenge.key='moderator-followup:' || plan.id AND challenge.type='array'
+            WHERE plan.reminder_activation_id=${activation}.id AND plan.project_id=${activation}.project_id
+              AND plan.respondent_id=${activation}.agent_id AND ${activation}.scope_key='conversation:' || plan.conversation_id
+              AND plan.id=json_extract(${activation}.payload_json,'$.moderatorFollowupId')))))
     AND EXISTS (SELECT 1 FROM scheduler_prompt_injections delivery WHERE delivery.run_id=${run}.id
       AND delivery.kind='turn' AND delivery.state='cancelled'
       AND EXISTS (SELECT 1 FROM json_each(delivery.activation_ids_json) item WHERE item.value=${activation}.id)))`;
@@ -70,7 +79,7 @@ export function transitionUnsubmittedActivationSql(activation:string):string {
           run.id IS NULL OR run.project_id<>${activation}.project_id OR run.agent_id<>${activation}.agent_id
           OR run.scope_key<>${activation}.scope_key OR run.status NOT IN ('failed','cancelled')
           OR run.terminal_at IS NULL OR attached.consumed_at IS NOT NULL
-          OR NOT (${runUnsubmittedSql('run')} OR ${deferredRetainedPromptSql(activation,'run')}
+          OR NOT (${runUnsubmittedSql('run')} OR ${deferredPreparedPromptSql(activation,'run')}
             OR ${assistantMemoryRefreshUnsubmittedSql('run')})
         )
       ))
@@ -97,9 +106,7 @@ function steeringRefusalSql(activation: string, indexed: boolean): string {
         -- of the attempts were accepted. Every attempt must agree.
         WITH attempts AS (
           SELECT injection.run_id, CASE WHEN
-            injection.kind='steer' AND injection.state='cancelled'
-            AND injection.terminal_at IS NOT NULL AND injection.acknowledged_at IS NULL
-            AND injection.provider_turn_id IS NULL AND source.status='completed'
+            ${refusedSteeringMemberSql('injection', activation+'.id')} AND source.status='completed'
             AND source.terminal_at IS NOT NULL AND source.prompt_injection_state='injected'
             AND source.project_id=${activation}.project_id AND source.agent_id=${activation}.agent_id
             AND source.scope_key=${activation}.scope_key
@@ -126,17 +133,14 @@ function steeringRefusalSql(activation: string, indexed: boolean): string {
       AND EXISTS (
         SELECT 1 FROM ${members('refused')}
         JOIN scheduler_runs source ON source.id=refused.run_id
-        WHERE ${matched('refused')} AND refused.kind='steer' AND refused.state='cancelled'
-          AND refused.submitted_at IS NOT NULL AND refused.terminal_at IS NOT NULL
-          AND refused.acknowledged_at IS NULL AND refused.provider_turn_id IS NULL
+        WHERE ${matched('refused')} AND ${refusedSteeringMemberSql('refused', activation+'.id')}
           AND source.project_id=${activation}.project_id AND source.agent_id=${activation}.agent_id
           AND source.scope_key=${activation}.scope_key AND source.status='completed'
           AND source.terminal_at IS NOT NULL AND source.prompt_injection_state='injected'
           AND NOT EXISTS (
             SELECT 1 FROM ${members('prior')}
             WHERE ${matched('prior')} AND prior.id<>refused.id
-              AND (prior.state<>'cancelled' OR prior.submitted_at IS NOT NULL
-                OR prior.acknowledged_at IS NOT NULL OR prior.provider_turn_id IS NOT NULL)
+              AND NOT ${refusedSteeringMemberSql('prior', activation+'.id')}
           )
       )
       ELSE 0 END))`;

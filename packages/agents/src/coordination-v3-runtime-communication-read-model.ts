@@ -1,3 +1,6 @@
+import { unresolvedSteeringMemberSql } from "./coordination-v3-prompt-evidence.js";
+import { deliveryInjectionMembership, deliveryInjectionOrder, mappedSteeringRecoveryJoins, mappedSteeringRecoverySettledSql } from "./coordination-v3-steering-recovery-read.js";
+import { readSchedulerDeliveryEligibility } from "./coordination-v3-scheduler-lease-authority.js";
 import { settingsTransitionDeliveryHolds } from "./coordination-v3-settings-transition-hold.js";
 import {heldTaskDecisionRepairs,heldTaskDecisionRepairRuns} from './coordination-v3-task-decision-repair-hold.js';
 import {heldHumanRollovers,heldHumanRolloverKey,canRetryHeldHumanRollover} from './coordination-v3-rollover-held-task.js';
@@ -583,18 +586,23 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           root.communication.sender.userId === "local-operator" && cancellationHashes.has(payloadHash({activationId:activation.id})),
       });
     }
-    // One membership scan per batch; enrich only the latest injection for each activation.
+    // Read history once per batch. Keep older uncertainty even when a later
+    // receipt is newer, and enrich only the latest attempt.
+    const { membership, activation: member } = deliveryInjectionMembership(this.sqlite);
     const latestInjections = (ids: string[]) => {
       const rows = ids.length ? this.sqlite.prepare(`
         WITH matches AS MATERIALIZED (
-          SELECT member.value AS activation_id, injection.id, injection.run_id, injection.kind,
+          SELECT ${member} AS activation_id, injection.id, injection.run_id, injection.kind,
             injection.state, injection.updated_at, injection.acknowledged_at,
-            ROW_NUMBER() OVER (PARTITION BY member.value
-              ORDER BY injection.created_at DESC, injection.sequence DESC) AS receipt_rank
-          FROM scheduler_prompt_injections injection, json_each(injection.activation_ids_json) member
-          WHERE member.value IN (SELECT value FROM json_each(?))
+            ROW_NUMBER() OVER (PARTITION BY ${member}
+              ORDER BY ${deliveryInjectionOrder}) AS receipt_rank,
+            MAX(CASE WHEN injection.kind='steer' THEN ${unresolvedSteeringMemberSql('injection', member)} ELSE 0 END)
+              OVER (PARTITION BY ${member}) AS unresolved_steering,
+            MAX(injection.kind='turn' AND injection.state='outcome_unknown')
+              OVER (PARTITION BY ${member}) AS unknown_opening
+          ${membership}
         )
-        SELECT activation_id, id, run_id, kind, state, updated_at, acknowledged_at,
+        SELECT activation_id, id, run_id, kind, state, updated_at, acknowledged_at, unresolved_steering, unknown_opening,
           (SELECT operation.state FROM provider_operation_outbox operation
             WHERE operation.run_id = matches.run_id AND operation.operation = 'interrupt'
               AND operation.idempotency_key LIKE 'cancel:%'
@@ -606,7 +614,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
       `).all(JSON.stringify(ids)) as Array<{
         activation_id: string; id: string; run_id: string; kind: "turn" | "steer";
         state: string; updated_at: string; acknowledged_at: string | null;
-        execution_id: string | null; run_stop_operation_state: string | null;
+        execution_id: string | null; run_stop_operation_state: string | null; unresolved_steering: number; unknown_opening: number;
       }> : [];
       return new Map(rows.map(row => [row.activation_id, row]));
     };
@@ -621,19 +629,24 @@ export class CoordinationV3RuntimeCommunicationReadModel {
     })));
     const decisionRepairRuns = heldTaskDecisionRepairRuns(this.sqlite,projectId,[...new Set([...heldRollovers.values()].map(held=>held.candidate_run_id))]);
     const injections = latestInjections(selected.map(activation => activation.id));
-    const settingsHolds = settingsTransitionDeliveryHolds(this.sqlite,projectId,selected.map(activation=>activation.id));
+    const unresolvedSteering = new Set([...injections.values()]
+      .filter(row => row.unresolved_steering).map(row => row.activation_id));
+    const unresolvedDelivery = new Set([...injections.values()]
+      .filter(row => row.unresolved_steering || row.unknown_opening).map(row => row.activation_id));
+    const settingsHolds = settingsTransitionDeliveryHolds(
+      this.sqlite,projectId,selected.map(activation=>activation.id),"human",unresolvedDelivery,
+    );
     const failures = this.deliveryProviderFailures(projectId, selected.map(activation => activation.id));
     const recoveries = new Map(selected.map(activation => {
       const injection = injections.get(activation.id);
       const recovery = injection
           ? this.sqlite.prepare(`
             SELECT recovery.state, recovery.recover_at, recovery.updated_at,
-              mapping.recovery_activation_id, recovery_activation.state AS recovery_activation_state
-            FROM scheduler_steering_recoveries recovery
-            LEFT JOIN scheduler_steering_recovery_activations mapping
-              ON mapping.injection_id = recovery.injection_id AND mapping.source_activation_id = ?
-            LEFT JOIN agent_activations recovery_activation
-              ON recovery_activation.id = mapping.recovery_activation_id
+              recovery_activation.id AS recovery_activation_id, recovery_activation.state AS recovery_activation_state,
+              (source_run.id IS NOT NULL AND (recovery_activation.id IS NOT NULL OR
+                (mapping.recovery_activation_id IS NULL AND recovery.state <> 'recovery_queued'))) AS valid,
+              (${mappedSteeringRecoverySettledSql}) AS settled
+            ${mappedSteeringRecoveryJoins("?")}
             WHERE recovery.injection_id = ?
           `).get(activation.id, injection.id) as {
             state: "grace_period" | "wait_for_run" | "recovery_queued";
@@ -641,10 +654,17 @@ export class CoordinationV3RuntimeCommunicationReadModel {
             updated_at: string;
             recovery_activation_id: string | null;
             recovery_activation_state: string | null;
+            valid: number;
+            settled: number | null;
           } | undefined
           : undefined;
       return [activation.id, recovery] as const;
     }));
+    const settledSteering = new Set([...recoveries].flatMap(([activationId, recovery]) =>
+      recovery?.settled ? [activationId] : []));
+    const pendingEligibility = new Map(readSchedulerDeliveryEligibility(this.sqlite, {
+      projectId, activationIds: selected.filter(row => ["pending", "retry_pending", "attached", "outcome_unknown"].includes(row.state)).map(row => row.id),
+    }, settledSteering, unresolvedDelivery).map(row => [row.activationId, row.eligibility]));
     const recoveryInjections = latestInjections([...recoveries.values()].flatMap(recovery =>
       recovery?.recovery_activation_id ? [recovery.recovery_activation_id] : []));
     for (const [communicationEventId, latestByRecipient] of latestByCommunication) {
@@ -676,10 +696,10 @@ export class CoordinationV3RuntimeCommunicationReadModel {
         else if (activation.state === "outcome_unknown") {
           if (!recovery) state = injection?.kind === "steer" && injection.state === "outcome_unknown"
             ? "unconfirmed" : injection?.state === "acknowledged" ? "run_unconfirmed" : "undelivered";
-          else if (recovery.state === "grace_period" ||
+          else if (!recovery.valid || recovery.state === "grace_period" ||
             (injection?.kind === "steer" && injection.state === "outcome_unknown" &&
              ["pending","retry_pending"].includes(recovery.recovery_activation_state ?? ""))) state = "unconfirmed";
-          else if (recovery.recovery_activation_state === "consumed") state = "recovered";
+          else if (recovery.settled) state = "recovered";
           else if (
             ["failed", "outcome_unknown", "cancelled"]
               .includes(recovery.recovery_activation_state ?? "")
@@ -688,7 +708,9 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           else {
             state = recovery.state === "wait_for_run" ? "waiting_for_run" : "recovery_queued";
           }
-        } else if (activation.state === "failed") state = "failed";
+        } else if ((unresolvedDelivery.has(activation.id) && ["pending", "retry_pending"].includes(activation.state)) ||
+          (unresolvedSteering.has(activation.id) && activation.state === "failed")) state = "unconfirmed";
+        else if (activation.state === "failed") state = "failed";
         else if (activation.state === "consumed") state = "processed";
         else if (injection?.state === "acknowledged") state = "delivered";
         else if (
@@ -704,6 +726,21 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           ? this.steeringWaitReason(activation) : undefined;
         const liveProgress = injection && recipientCurrentlyAuthorized && state === "delivered"
           ? this.liveProgress(projectId, activation.agent_id, activation.id, injection) : undefined;
+        let eligibility: MessageDeliveryReceiptDto["eligibility"];
+        if (recipientCurrentlyAuthorized) {
+          if (["processed", "recovered", "cancelled"].includes(state)) {
+            eligibility = { state: "finished", since: latestAttemptAt };
+          } else if (state === "unconfirmed" || state === "run_unconfirmed" || activation.state === "outcome_unknown") {
+            eligibility = activation.state === "outcome_unknown" ? pendingEligibility.get(activation.id) : undefined;
+            eligibility ??= { state: "held", reason: settingsHold ? "settings_transition" : "recovery_required", since: latestAttemptAt };
+          } else if (state === "failed" || state === "retry_exhausted") {
+            eligibility = { state: "finished", since: latestAttemptAt };
+          } else if (injection?.state === "acknowledged") {
+            eligibility = { state: "acknowledged", since: injection.acknowledged_at ?? injection.updated_at };
+          } else if (state === "preparing" || state === "started" || state === "steering") {
+            eligibility = { state: "attached", since: latestAttemptAt };
+          } else eligibility = pendingEligibility.get(activation.id);
+        }
         return {
           activationId: heldRollover?.root_activation_id ?? activation.id,
           targetAgentId: activation.agent_id,
@@ -714,6 +751,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
             ? { recoveryExecutionId: recoveryInjection.execution_id }
             : {}),
           state,
+          ...(eligibility ? { eligibility } : {}),
           ...(deleted ? { queueDeletionConfirmed: true as const } : {}),
           ...(explicitlyCancelledQueue && !mayHaveBeenDelivered ? { queueDeliveryCancelled: true as const } : {}),
           ...(decisionRepair ? {taskDecisionRepairHold:true as const} : {}),
@@ -726,7 +764,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           ...(steeringWaitReason ? { steeringWaitReason } : {}),
           updatedAt: [
             latestAttemptAt,
-            recovery?.updated_at,
+            recovery?.valid ? recovery.updated_at : undefined,
             recoveryInjection?.updated_at,
             injection?.updated_at,
             activation.updated_at,
@@ -744,7 +782,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           ...(
             ((settingsHold?.retryable === true) || (!settingsHold &&
               (state === "undelivered" || state === "run_unconfirmed" || state === "retry_exhausted" || state === "failed")))
-            && !decisionRepair && (!settingsHold || !heldRollover)
+            && !unresolvedSteering.has(activation.id) && !decisionRepair && (!settingsHold || !heldRollover)
             && (!heldRollover || canRetryHeldHumanRollover(heldRollover))
             && recipientCurrentlyAuthorized
             && this.runtimeScopeAuthority.recipientAuthorizedForActivationScope(
@@ -762,8 +800,8 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           ),
           ...(injection ? { injectionId: injection.id, injectionKind: injection.kind } : {}),
           ...(liveProgress ? { liveProgress } : {}),
-          ...(recovery ? { recoveryAt: recovery.recover_at } : {}),
-          ...(!decisionRepair && recovery?.state === "grace_period" ? { canLetCurrentRunFinish: true } : {}),
+          ...(recovery?.valid ? { recoveryAt: recovery.recover_at } : {}),
+          ...(!decisionRepair && recovery?.valid && recovery.state === "grace_period" ? { canLetCurrentRunFinish: true } : {}),
           ...(recovery?.recovery_activation_id
             ? { recoveryActivationId: recovery.recovery_activation_id }
             : {}),

@@ -99,7 +99,7 @@ export function checkpointPackageCustody(dataDir:string){
       return {state:'missing'};
     }),
     /** Caller must hold the common source boundary until this promise settles. */
-    capture:(source:CheckpointPackageSource,boundaryId:string,capture:()=>Promise<AgentPortablePackageDto>,commit:(publish:()=>void,receipt:CheckpointPackageReceipt)=>void=publish=>publish())=>serial(async()=>{
+    capture:(source:CheckpointPackageSource,boundaryId:string,capture:()=>Promise<AgentPortablePackageDto>,commit:(publish:()=>void,receipt:CheckpointPackageReceipt)=>void=publish=>publish(),checkStaging?:()=>void)=>serial(async()=>{
       const id=key(source);if(!boundaryId)throw new Error('Checkpoint source boundary required');
       if(syncFs.existsSync(path.join(directory,`${id}.reconciled.json`)))throw Error('Checkpoint capture identity was reconciled');
       await fs.mkdir(directory,{recursive:true,mode:0o700});
@@ -114,7 +114,7 @@ export function checkpointPackageCustody(dataDir:string){
       try{
       const portable=validateMembership(validatePortableAgentPackage(await capture()).package,source);
       const handle=await fs.open(temporary,'wx',0o600),hash=createHash('sha256');let byteLength=0;
-      try{for await(const part of portablePackageJsonChunks(portable)){const bytes=Buffer.from(part,'utf8');byteLength+=bytes.length;if(byteLength>AGENT_PACKAGE_MAX_BYTES)throw new Error('Checkpoint package exceeds package byte limit');hash.update(bytes);await handle.writeFile(bytes);}await handle.sync();}finally{await handle.close();}
+      try{for await(const part of portablePackageJsonChunks(portable)){checkStaging?.();const bytes=Buffer.from(part,'utf8');byteLength+=bytes.length;if(byteLength>AGENT_PACKAGE_MAX_BYTES)throw new Error('Checkpoint package exceeds package byte limit');hash.update(bytes);await handle.writeFile(bytes);}await handle.sync();}finally{await handle.close();}
       await fs.rename(temporary,path.join(directory,`${id}.payload`));await syncDirectory();
       const receipt:CheckpointPackageReceipt={version:1,custodyId:id,...source,agentIds:[...source.agentIds],intent:{...source.intent},boundaryId,sha256:hash.digest('hex'),byteLength};
       // Final source validation and receipt admission must share one synchronous turn.
@@ -131,6 +131,29 @@ export function checkpointPackageCustody(dataDir:string){
         throw error;
       }
     }),
+    /** Run only under the exact owner's write transaction. If a different
+     * process is still staging this identity, replacing the Branch reservation
+     * fences its seal. Its uncommitted files are not retirement evidence. */
+    reconcileExpertFinal(source:CheckpointPackageSource, expected:'capturing'|'retained',
+      replace:()=>void):void {
+      const id=key(source);
+      if(syncFs.existsSync(path.join(directory,`${id}.reconciled.json`))||
+         syncFs.existsSync(path.join(directory,`${id}.released.json`)))throw Error('Expert final custody was released or reconciled');
+      const read=(suffix:string)=>{
+        try{return JSON.parse(syncFs.readFileSync(path.join(directory,id+suffix),'utf8'));}
+        catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
+      };
+      const receipt=read('.json') as CheckpointPackageReceipt|undefined;
+      if(expected==='retained'){
+        if(!receipt||!sameSource(receipt,source))throw Error('Expert final publication evidence changed');
+        verifyNow(receipt);replace();
+        return;
+      }
+      const pending=read('.pending.json') as CheckpointPackageSource&{version:number;state:string;boundaryId:string}|undefined;
+      if(receipt||!pending||pending.version!==1||pending.state!=='capturing'||!pending.boundaryId||!sameSource(pending,source))
+        throw Error('Expert final interruption evidence changed');
+      replace();
+    },
     // Exact original wire text is evidence; parsing or reencoding cannot replace its digest.
     readBytes:(receipt:CheckpointPackageReceipt)=>serial(async()=>{
       await verifiedRead(receipt);

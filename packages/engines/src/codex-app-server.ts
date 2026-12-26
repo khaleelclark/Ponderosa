@@ -30,7 +30,7 @@ import { commandOutcome, mapFileChangeKind, providerErrorCodeFromDetail, codexEr
 import { JsonRpcOutputLimitError, JsonRpcProcess, type JsonRpcNotification } from "./json-rpc-process.js";
 import { renderSeedPrompt } from "./seed-history.js";
 import { normalizeCodexProviderDiscovery } from "./capabilities.js";
-import { codexRateLimitBuckets } from "./provider-usage.js";
+import { codexAccountIdentity, codexRateLimitBuckets } from "./provider-usage.js";
 
 /** Query the exact persisted goal before resuming and at native turn boundaries.
  * Unsupported is limited to explicit protocol/feature refusals; transport and
@@ -81,7 +81,7 @@ interface DynamicToolCallParams {
   arguments: unknown;
 }
 
-function normalizeElicitationRequest(params: unknown): RuntimeElicitationRequest {
+export function normalizeElicitationRequest(params: unknown): RuntimeElicitationRequest {
   const value = object(params);
   if (!value) throw new Error("invalid MCP elicitation request");
   const serverName = typeof value?.serverName === "string"
@@ -115,7 +115,16 @@ function normalizeElicitationRequest(params: unknown): RuntimeElicitationRequest
   if (mode === "form" || mode === "openai/form") {
     const requestedSchema = object(value.requestedSchema);
     if (!requestedSchema) throw new Error("MCP form elicitation is missing its schema");
-    return { mode, serverName, message, requestedSchema };
+    // Codex attaches the tool identity to its confirmation. Never infer it from MCP prose.
+    const meta = object(value._meta);
+    const tool = meta?.codex_approval_kind === "mcp_tool_call" ? meta.tool_name : undefined;
+    const params = object(meta?.tool_params);
+    const browsing = value.serverName === "playwright" && meta?.codex_sensitive_action !== true &&
+      meta?.codex_requires_user_input !== true && (
+        tool === "browser_navigate" || tool === "browser_navigate_back" ||
+        tool === "browser_snapshot" || tool === "browser_close" ||
+        (tool === "browser_type" && params && (params.submit === false || params.submit === undefined)));
+    return { mode, serverName, message, requestedSchema, ...(browsing ? { playwrightBrowsing: true } : {}) };
   }
   throw new Error("unsupported MCP elicitation mode");
 }
@@ -556,7 +565,9 @@ export class CodexAppServerSession implements RuntimeSession {
   private terminalCheckAt?: number;
   private closingNativeTasks = false;
   private activeTurnId?: string;
+  private streamAdmission?: { turnId: string };
   private observedTurnStarts = 0;
+  private submittingTurns?: Map<string, { observedAt: number; completed: boolean }>;
   private goalOwned = false;
   private goalStatus?: NativeGoalSnapshot["status"];
   private goalMarkerEmitted = false;
@@ -592,6 +603,8 @@ export class CodexAppServerSession implements RuntimeSession {
     private readonly onCapabilitiesChanged: (() => void) | undefined,
     private readonly cliVersion: string,
     private readonly expectedBillingMode?: "subscription" | "api",
+    private readonly openedAccount?: CodexAccountObservation,
+    private readonly openedAccountBoundary?: RuntimeTurnInput["codexAccountBoundary"],
   ) {
     this.backgroundTasks = new CodexBackgroundTasks(engineAgentId, (method, params) => rpc.request(method, params));
     this.processIdentity = rpc.processIdentity;
@@ -741,7 +754,14 @@ export class CodexAppServerSession implements RuntimeSession {
       }
       if (tools.size || disableConfiguredAppsMcp || disableGeneratedCua) sessionConfig = { ...restrictedConfig, mcp_servers: servers };
     }
-    if (opts.expectedBillingMode) await requireCodexBillingMode(rpc, opts.expectedBillingMode);
+    const accountBoundary = opts.codexAccountBoundary;
+    const openedAccount = opts.expectedBillingMode || accountBoundary
+      ? await observeCodexAccount(rpc, opts.expectedBillingMode) : undefined;
+    // A cold harness first observed after a Recheck cannot prove the account
+    // under which the older input was prepared.
+    if (accountBoundary && accountBoundary.current() !== accountBoundary.prepared)
+      throw new Error("Codex account continuity could not be verified; input retained");
+
     opts.assertRuntimeCurrent?.();
     const fork = opts.transcriptFork ? await forkCodexTranscript(rpc,opts.transcriptFork.sourceSessionId,opts.transcriptFork.throughId,() => {
       if (opts.signal.aborted) throw new Error("Fork lost Run authority");
@@ -802,6 +822,8 @@ export class CodexAppServerSession implements RuntimeSession {
       opts.onCapabilitiesChanged,
       cliVersion,
       opts.expectedBillingMode,
+      openedAccount,
+      accountBoundary,
     );
     return session;
   }
@@ -1034,6 +1056,15 @@ export class CodexAppServerSession implements RuntimeSession {
         this.observedTurnStarts++;
       }
       if (notification.method === "turn/completed" && turn?.id === this.activeTurnId) this.activeTurnId = undefined;
+      if (this.submittingTurns && typeof turn?.id === "string" && turn.id && turn.id.length <= 1024 &&
+          (notification.method === "turn/started" || notification.method === "turn/completed")) {
+        const prior = this.submittingTurns.get(turn.id);
+        if (!prior && this.submittingTurns.size >= 1_000) throw new Error("Too many native turns before acceptance");
+        this.submittingTurns.set(turn.id, {
+          observedAt: prior?.observedAt ?? this.observedTurnStarts,
+          completed: notification.method === "turn/completed",
+        });
+      }
     }
     if (compact && !compact.closed && params?.threadId === this.engineAgentId) {
       const turn = object(params.turn);
@@ -1122,11 +1153,22 @@ export class CodexAppServerSession implements RuntimeSession {
     this.onCapabilitiesChanged?.();
   }
 
-  private async validateBillingMode(): Promise<void> {
-    if (!this.expectedBillingMode) return;
+  private async validateBillingMode(boundary?: RuntimeTurnInput["codexAccountBoundary"]): Promise<() => void> {
+    if (!this.expectedBillingMode && !boundary) return () => {};
     const generation = this.accountGeneration;
-    await requireCodexBillingMode(this.rpc, this.expectedBillingMode);
-    if (generation !== this.accountGeneration) throw new Error("Native account changed during billing-mode admission; no new input was authorized");
+    const recheck = boundary?.current();
+    const current = await observeCodexAccount(this.rpc, this.expectedBillingMode);
+    const assertCurrent = () => {
+      if (generation !== this.accountGeneration || recheck !== boundary?.current())
+        throw new Error("Native account changed during admission; input retained");
+      const prior = this.openedAccount;
+      if ((prior?.mode && current.mode && prior.mode !== current.mode) ||
+          (prior?.fingerprint && prior.fingerprint !== current.fingerprint) ||
+          (boundary && recheck !== boundary.prepared && (!prior?.fingerprint || !prior.mode || !current.mode)))
+        throw new Error("Codex account continuity could not be verified; input retained");
+    };
+    assertCurrent();
+    return assertCurrent;
   }
 
   async startNativeGoal(input: RuntimeTurnInput): Promise<void> {
@@ -1161,6 +1203,7 @@ export class CodexAppServerSession implements RuntimeSession {
           (create && Object.hasOwn(create,"tokenBudget") && goal.tokenBudget !== create.tokenBudget))
         throw new Error("Native goal activation changed the requested objective or budget");
       input.assertCurrent?.();
+      this.streamAdmission = undefined;
     } catch (error) {
       try { await this.close(); } catch { /* host cleanup retains the registered process */ }
       throw new Error("Native goal activation outcome is unknown; do not repeat it", {cause:error});
@@ -1180,7 +1223,7 @@ export class CodexAppServerSession implements RuntimeSession {
   async startTurn(input: RuntimeTurnInput): Promise<{ turnId: string }> {
     input.assertCurrent?.();
     if (this.nativeTaskHold) throw new Error("Native terminal work still owns the source Run");
-    await this.validateBillingMode();
+    let assertAccountCurrent = await this.validateBillingMode(input.codexAccountBoundary);
     input.assertCurrent?.();
     if (this.nativeTaskHold) throw new Error("Native terminal work still owns the source Run");
     this.nativeTaskReceiptSeen = false;
@@ -1191,8 +1234,11 @@ export class CodexAppServerSession implements RuntimeSession {
     if (input.nativeAction?.kind === "review") {
       if (input.inputFiles?.length) throw new Error("Native review does not accept typed attachments; submit them in a separate turn");
       if (this.activeTurnId) throw new Error("Native review requires an idle session");
+      assertAccountCurrent();
+      input.beforeSubmit?.();
       const turnId = await startCodexReview(this.rpc, this.engineAgentId, input.nativeAction);
       this.activeTurnId = this.lastCompletedTurnId === turnId ? undefined : turnId;
+      this.streamAdmission = { turnId };
       return { turnId };
     }
     const prompt = this.seedHistory.length > 0
@@ -1204,13 +1250,17 @@ export class CodexAppServerSession implements RuntimeSession {
       const model = input.model || this.activeModel;
       if (!model) throw new Error("Native plan mode requires the selected provider model");
       await setCodexPlanMode(this.rpc, this.engineAgentId, input.nativeAction, model, input.effort);
+      assertAccountCurrent = await this.validateBillingMode(input.codexAccountBoundary);
       input.assertCurrent?.();
       content = codexTurnContent(input, prompt);
     }
     input.assertCurrent?.();
+    assertAccountCurrent();
     this.seedHistory.splice(0);
     const providerModelGeneration = this.providerModelGeneration;
     input.beforeSubmit?.();
+    const submittingTurns = new Map<string, { observedAt: number; completed: boolean }>();
+    this.submittingTurns = submittingTurns;
     const response = await this.rpc.request<TurnResponse>("turn/start", {
       threadId: this.engineAgentId,
       input: content,
@@ -1219,10 +1269,14 @@ export class CodexAppServerSession implements RuntimeSession {
       serviceTier: serviceTierForSpeed(input.speed),
       ...(input.effort ? { effort: input.effort } : {}),
       ...(input.nativeAction?.kind === "structured" ? { outputSchema: input.nativeAction.outputSchema } : {}),
-    }, null);
+    }, null).finally(() => { this.submittingTurns = undefined; });
     if(typeof response?.turn?.id!=="string"||!response.turn.id.trim()||response.turn.id.length>1024)
       throw new Error("Native turn acceptance has no valid turn identity");
-    this.activeTurnId = this.lastCompletedTurnId === response.turn.id ? undefined : response.turn.id;
+    const accepted = submittingTurns.get(response.turn.id);
+    // Only lifecycle evidence for the accepted ID can supersede the RPC receipt.
+    if (!accepted || this.observedTurnStarts === accepted.observedAt) {
+      this.activeTurnId = (accepted?.completed ?? this.lastCompletedTurnId === response.turn.id) ? undefined : response.turn.id;
+    }
     const acceptedModel = input.model?.trim() || this.activeModel;
     // A matching-thread model notification is more authoritative than RPC
     // success, including when it arrives before this continuation resumes.
@@ -1231,37 +1285,67 @@ export class CodexAppServerSession implements RuntimeSession {
       this.invalidateCapabilities();
     }
     input.assertCurrent?.();
+    this.streamAdmission = { turnId: response.turn.id };
     input.onVerifiedInput?.();
     return { turnId: response.turn.id };
   }
 
+  activeSteeringTurn(): string | undefined {
+    return this.isAlive() && !this.submittingTurns && this.streamAdmission?.turnId === this.activeTurnId
+      ? this.activeTurnId : undefined;
+  }
+
   async steer(input: RuntimeTurnInput): Promise<RuntimeSteerResult> {
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
-    await this.validateBillingMode();
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
-    if (input.nativeAction) return { status: "not_steerable", reason: "Native actions require a new scheduler-owned turn" };
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
+    let assertAccountCurrent: () => void;
+    try {
+      assertAccountCurrent = await this.validateBillingMode(input.codexAccountBoundary ?? this.openedAccountBoundary);
+    } catch {
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "Codex account continuity is unconfirmed" };
+    }
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
+    if (input.nativeAction) return { status: "not_steerable", deliveryEvidence: "not_written", reason: "Native actions require a new scheduler-owned turn" };
     const turnId = this.activeTurnId;
-    if (!turnId) return { status: this.lastCompletedTurnId ? "turn_ended" : "not_active" };
+    if (!turnId) return { status: this.lastCompletedTurnId ? "turn_ended" : "not_active", deliveryEvidence: "not_written" };
+    if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "The acknowledged opening is no longer active" };
     const content = codexTurnContent(input);
-    if (!steeringPreflight(input)) return { status: "not_active", reason: "Run authority changed before steering submission" };
+    if (!steeringPreflight(input)) return { status: "not_active", deliveryEvidence: "not_written", reason: "Run authority changed before steering submission" };
+    if (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId)
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "The acknowledged opening is no longer active" };
+    try {
+      assertAccountCurrent();
+    } catch {
+      return { status: "not_active", deliveryEvidence: "not_written", reason: "Codex account continuity is unconfirmed" };
+    }
+    input.beforeSubmit?.();
+    // The marker may be durable already. An interrupted check here must hold the attempt.
+    input.assertCurrent?.();
+    assertAccountCurrent();
+    if (this.activeTurnId !== turnId ||
+        (input.expectedOpeningTurnId && this.activeSteeringTurn() !== input.expectedOpeningTurnId))
+      throw new Error("The acknowledged opening ended before steering submission");
     try {
       const response = await this.rpc.request<SteerResponse>("turn/steer", {
         threadId: this.engineAgentId,
         expectedTurnId: turnId,
         input: content,
         ...(input.clientMessageId ? { clientUserMessageId: input.clientMessageId } : {}),
-      }, null);
+      });
       return { status: "accepted", turnId: response.turnId };
     } catch (error) {
       const rpcError = error && typeof error === "object" && "rpcError" in error
-        ? (error as { rpcError?: { data?: unknown; message?: string } }).rpcError : undefined;
-      const serialized = JSON.stringify(rpcError?.data ?? "");
-      if (/activeTurnNotSteerable|not steerable/i.test(`${rpcError?.message ?? ""} ${serialized}`)) {
-        return { status: "not_steerable", reason: rpcError?.message };
+        ? (error as { rpcError?: { code?: number; data?: unknown; message?: string } }).rpcError : undefined;
+      // Codex turn/steer maps typed NotSubmitted reasons to Invalid Request.
+      if (rpcError?.code !== -32600) throw error;
+      const refusal = object(object(object(rpcError.data)?.codexErrorInfo)?.activeTurnNotSteerable);
+      if ((refusal?.turnKind === "review" && rpcError.message === "cannot steer a review turn") ||
+          (refusal?.turnKind === "compact" && rpcError.message === "cannot steer a compact turn")) {
+        return { status: "not_steerable", deliveryEvidence: "rejected", reason: rpcError?.message };
       }
-      if (/no active turn|turn.*not found|expectedTurnId/i.test(`${rpcError?.message ?? ""} ${serialized}`)) {
+      if (rpcError.message === "no active turn to steer" && rpcError.data == null) {
         if (this.activeTurnId === turnId) this.activeTurnId = undefined;
-        return { status: "turn_ended", reason: rpcError?.message };
+        return { status: "turn_ended", deliveryEvidence: "rejected", reason: rpcError?.message };
       }
       throw error;
     }
@@ -1333,6 +1417,7 @@ export class CodexAppServerSession implements RuntimeSession {
   private async *eventStream(): AsyncIterable<AgentEvent> {
     // The transport may have observed completion before this queued reader advances.
     let eventTurnId = this.activeTurnId;
+    let streamAdmission: typeof this.streamAdmission;
     let consumedTurnStarts = 0;
     let heldCompletion: Extract<AgentEvent, {type:"turn_done"}> | undefined;
     let heldCompletionTurnId: string | undefined;
@@ -1376,6 +1461,11 @@ export class CodexAppServerSession implements RuntimeSession {
     const responseText = new CodexResponseText(this.engineAgentId);
     let finalSnapshot: Extract<AgentEvent, {type:"response_text"}> | undefined;
     for await (const notification of this.rpc.notifications) {
+      if (streamAdmission !== this.streamAdmission) {
+        streamAdmission = this.streamAdmission;
+        eventTurnId = streamAdmission?.turnId;
+        finalSnapshot = undefined;
+      }
       if (this.goalOwned && !this.goalMarkerEmitted) {
         this.goalMarkerEmitted = true;
         yield goalMarker("running");
@@ -1419,9 +1509,13 @@ export class CodexAppServerSession implements RuntimeSession {
         if (notification.method === "turn/started") {
           const turn = object(params.turn);
           if (typeof turn?.id !== "string" || !turn.id) throw new Error("Native turn start has no identity");
+          consumedTurnStarts++;
+          // A buffered start cannot replace the accepted turn. Native goal
+          // continuations may advance only after a held completion.
+          if (streamAdmission && turn.id !== eventTurnId &&
+              (eventTurnId || !this.goalOwned || !heldCompletion)) continue;
           eventTurnId = turn.id;
           finalSnapshot = undefined;
-          consumedTurnStarts++;
         } else if (notification.method === "turn/completed") {
           if (object(params.turn)?.id !== eventTurnId || !eventTurnId) continue;
         } else if (params.turnId !== eventTurnId || !eventTurnId) continue;
@@ -1855,10 +1949,21 @@ export function mapCodexAppServerNotification(
 
 /** Observe the executing harness, not the host status cache. No account fields
  * or credentials cross the adapter boundary. This RPC is not a turn transaction. */
-async function requireCodexBillingMode(rpc: JsonRpcProcess, expected: "subscription" | "api"): Promise<void> {
-  const response = object(await rpc.request("account/read", { refreshToken: false }));
-  const account = object(response?.account);
+type CodexAccountObservation = { mode?: "subscription" | "api"; fingerprint?: string };
+
+async function observeCodexAccount(
+  rpc: JsonRpcProcess, expected?: "subscription" | "api",
+): Promise<CodexAccountObservation> {
+  const response = expected
+    ? await rpc.request("account/read", { refreshToken: false })
+    : await optionalRequest(rpc, "account/read", { refreshToken: false });
+  const account = object(object(response)?.account);
   const mode = account?.type === "apiKey" ? "api"
     : account?.type === "chatgpt" || account?.type === "chatgptAuthTokens" ? "subscription" : undefined;
-  if (mode !== expected) throw new Error("Executing Codex harness billing mode is unavailable or differs from the human selection; input retained");
+  if (expected && mode !== expected)
+    throw new Error("Executing Codex harness billing mode is unavailable or differs from the human selection; input retained");
+  let fingerprint: string | undefined;
+  try { fingerprint = codexAccountIdentity(response).fingerprint; }
+  catch { /* No verified identity is available for continuity across a Recheck. */ }
+  return { mode, fingerprint };
 }

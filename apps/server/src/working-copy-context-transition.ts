@@ -11,7 +11,7 @@ import {evaluateContextRolloverPressure,contextRecoveryRequired} from './context
 import {workingCopyDiagnostic} from './working-copy-diagnostic.js';
 import {assertRetainedNativeAuthentication,communicationV3SessionPrompt,providerDynamicTools, computerUseToolEnabled,assistantToolsEnabled,providerRuntimeSessionContractHash,providerSessionContractHash,providerToolContractHash} from './runtime-selection.js';
 
-type Context={memory?:LocalMemoryService;store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;
+type Context={opts?:Pick<import("./app-contracts.js").CreateServerOptions,"managedBrowserPolicy">;memory?:LocalMemoryService;store:AgentStore;coordinationV3:CoordinationV3Store;workspace:WorkspaceStore;
  engines:ReadonlyMap<string,EngineRegistration>;engineAuthStatuses:Pick<EngineAuthStatusCache,"snapshot">;workingCopies:AgentWorkingCopyService;
  drainRuntime?(id:string,projectId:string):Promise<void>; clearAgentResumeSession?(id:string,reason:string):void};
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -65,8 +65,9 @@ export async function requestWorkingCopyChange(ctx:Context,agent:AgentDto,mode:A
   throw Error('The saved provider context cannot be verified; the working folder and history were retained.');
  assertRetainedNativeAuthentication(contract,ctx.engineAuthStatuses.snapshot(agent.activeEngine));
  const policy=new CapabilityPolicyStore(ctx.store.sqlite).resolveForAgent(agent.id),restrictions=runtimeRestrictions(policy,agent.activeEngine);
- const tools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(ctx.memory), computerUseToolEnabled(ctx.workspace.getPreferences(), agent.activeEngine), assistantToolsEnabled(ctx.workspace.getPreferences(), agent.id)),PONDEROSA_HISTORY_TOOL],policy);
- const ordinary=providerToolContractHash(tools,communicationV3SessionPrompt());
+ const managedBrowserOff=ctx.opts?.managedBrowserPolicy?.mode==="off";
+ const tools=filterRuntimeToolsForCapabilities([...providerDynamicTools(Boolean(ctx.memory), computerUseToolEnabled(ctx.workspace.getPreferences(), agent.activeEngine), assistantToolsEnabled(ctx.workspace.getPreferences(), agent.id), managedBrowserOff),PONDEROSA_HISTORY_TOOL],policy);
+ const ordinary=providerToolContractHash(tools,communicationV3SessionPrompt(managedBrowserOff));
  const toolHash=policy.restrictedCapabilityIds.length?hash({tools:ordinary,restrictions}):ordinary;
  const scopeKey=ctx.coordinationV3.runScopeKey(boundary.executionId,agent.id);
  if(!scopeKey||!(scopeKey===`agent:${agent.id}`||scopeKey===`conversation:${agent.conversationId}`))throw Error('The saved context scope is unavailable; the working folder was retained.');
@@ -187,10 +188,17 @@ export async function keepCurrentWorkingCopy(ctx:Context,agent:AgentDto,id:strin
  if(!ctx.coordinationV3.canKeepWorkingCopyTransition(id))throw Error('The exact original folder or transition is no longer available.');
  const packet=ctx.store.getProviderInput(current.rollover.sourceRunId,true),contract=packet?.sourceManifest.schemaVersion===3?packet.sourceManifest.normalRuntimeContract:undefined;
  if(!contract)throw Error('The saved context contract is unavailable; the working folder remains held.');
- assertRetainedNativeAuthentication(contract,ctx.engineAuthStatuses.snapshot(agent.activeEngine));
  const memory=ctx.memory,change=current.change;
+ const assertCurrent=()=>{
+  const owner=ctx.store.getAgent(agent.id);
+  if(!owner||settingsHash(ctx,owner)!==change.settingsHash||!ctx.coordinationV3.canKeepWorkingCopyTransition(id))
+   throw Error('Settings or access changed since the working-folder handoff. Context remains held.');
+  assertRetainedNativeAuthentication(contract,ctx.engineAuthStatuses.snapshot(owner.activeEngine));
+ };
+ assertCurrent();
  if(memory&&(!change.authorizationSignatureHash||!change.authorizationOriginRunId||!await memory.validateTransitionReads(agent.id,agent.conversationId,change.authorizationOriginRunId,current.rollover.sourceRunId,current.rollover.sourceRunId,change.authorizationSignatureHash)))
   throw Error('Earlier memory access changed or cannot be verified; context remains held.');
+ assertCurrent();
  ctx.coordinationV3.keepWorkingCopyTransition(id);
  return workingCopyChangeStatus(ctx,agent.id);
 }

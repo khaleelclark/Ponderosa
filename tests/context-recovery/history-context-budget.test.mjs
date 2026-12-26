@@ -281,11 +281,23 @@ test('continuation budgets charge proven completed-turn occupancy and reject for
   const independent=await f.send(agent.id,'Separate later task after an uncertain provider failure.');
   const queued=f.store.sqlite.prepare("SELECT id,payload_json FROM agent_activations WHERE agent_id=? AND kind='human_message' AND json_extract(payload_json,'$.communication.eventId')=?").get(agent.id,independent.communicationEventId);
   assert.ok(queued);
-  const held = await until(()=>f.store.sqlite.prepare(`SELECT 1 FROM activation_sources
-    WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'`).get(queued.id),'exact unsafe recovery hold');
-  assert.ok(held);
+  const successor = await until(()=>f.store.sqlite.prepare(`SELECT r.* FROM scheduler_runs r
+    JOIN scheduler_run_activations a ON a.run_id=r.id
+    WHERE a.activation_id=? AND r.status='running' AND r.prompt_injection_state='injected'`).get(queued.id),'exact independently accepted fresh input');
+  assert.notEqual(successor.provider_session_id,generation);
+  const packet=f.store.getProviderInput(successor.id,true);
+  value=budget(packet);
+  assert.equal(value.occupancyBasis,'fresh_session');
+  assert.equal(value.windowTokens,undefined);
+  assert.equal(value.basis,'context_policy');
+  assert.equal(value.inputCeilingTokens,90000);
+  assert.ok(/Separate later task after an uncertain provider failure/.test(packet.exactPrompt), 'Provider context contains the expected marker /Separate later task after an uncertain provider failure/');
   assert.equal(f.store.sqlite.prepare("SELECT count(*) n FROM provider_context_recovery_requests WHERE source_run_id=?").get(failed.id).n,0);
-  assert.equal(f.turns.length,turnsBefore+1,'the unqualified adapter does not compact or replay automatically');
+  assert.equal(f.turns.length,turnsBefore+2,'Only the newly authored input follows the uncertain attempt');
+  await finish(f,agent,f.sessions.get(agent.id));
+  assert.equal(f.store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(queued.id).n,1);
+  assert.deepEqual(f.store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(failed.id),failed);
+  assert.deepEqual(f.store.getProviderInput(failed.id,true),failedInput);
   const fresh=await f.createIdleAgent(chat,'Fresh-origin capacity control');
   f.usage.set(fresh.id,{usedTokens:140000,aggregateTokens:900000,windowTokens:200000,providerSessionGeneration:'foreign-generation'});
   session=await f.hold(fresh.id);value=budget(accepted(f.store,fresh.id));

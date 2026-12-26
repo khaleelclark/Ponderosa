@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import '../shared/web-typescript-loader.mjs';
 import { runQueuedMessageCommand } from '../../apps/web/src/components/queuedMessageCommandAttempts.ts';
 import * as chatState from '../../apps/web/src/chatState.ts';
+import { deliveryEvidence } from '../../apps/web/src/deliveryEligibility.ts';
 import { messageDeliveryPhase } from '../../apps/web/src/components/messageDeliveryPhase.ts';
 import { applyQueuedMessageCancellation, messageHiddenByQueue, projectMessageDeliveryReceipts } from '../../apps/web/src/components/messageDeliveryReceipts.ts';
 import { reconcileQueuedMessages, reconcileQueuedProjectMessages } from '../../apps/web/src/components/ConversationView.helpers.ts';
@@ -91,6 +92,7 @@ function load(relative, imports = {}, globals = {}) {
     if(name==='../../api/queryRetry')return {queryRetryDelay:()=>0};
     if(name==='@ponderosa/core')return {draftPendingSubmissionRetired};
     if (name === './WorkspaceReadOnlyContext') return { useWorkspaceReadOnly: () => false };
+    if (name === '../deliveryEligibility') return { deliveryEvidence };
     if (name === './messageDeliveryPhase') return { messageDeliveryPhase };
     if (name === './ReviewedContinuationDialog') return { ReviewedContinuationDialog: widget('ReviewedContinuationDialog') };
     if (name === '@mui/material') return mui;
@@ -131,6 +133,40 @@ for (const [extra, expected, compact] of [
   const nodes = status(extra)(), announcement = nodes.find(node => node.props.role === 'status');
   assert.equal(announcement.props['aria-live'], 'polite'); assert.match(text(announcement), expected);
   assert.ok(nodes.some(node => node.type === mui.Typography && text(node) === compact));
+});
+test('optional delivery evidence distinguishes ready, timed and held without changing action authority', () => {
+  const since = '2026-12-24T13:00:00.000Z';
+  const nextAt = '2026-12-24T13:30:00.000Z';
+  for (const [eligibility, label, detail] of [
+    [{ state: 'ready', since }, 'Queued delivery', /Queued delivery for Reader/],
+    [{ state: 'timed', since, nextAt }, 'Waiting for retry', /Next eligible at/],
+    [{ state: 'held', since, reason: 'scope_paused' }, 'Delivery held', /Chat paused/],
+    [{ state: 'held', since, reason: 'host_resource_pressure' }, 'Delivery held', /Waiting for host resources/],
+    [{ state: 'held', since, reason: 'scheduler_hold' }, 'Held for recovery', /Scheduler hold/],
+  ]) {
+    const nodes = status({ state: 'queued', eligibility })();
+    assert.ok(nodes.some(node => node.type === mui.Typography && text(node) === label));
+    assert.match(text(nodes.find(node => node.props.role === 'status')), detail);
+    assert.ok(!nodes.some(node => node.type === mui.Button && text(node) === 'Try Delivery Again'));
+  }
+
+  const eligibility = { state: 'held', since, reason: 'settings_transition' };
+  const retryAvailable = status({ state: 'unconfirmed', eligibility, settingsTransitionHold: 'retry_available', canRetry: true })();
+  assert.ok(retryAvailable.some(node => node.type === mui.Button && text(node) === 'Try Delivery Again'));
+  const reviewRequired = status({ state: 'unconfirmed', eligibility, settingsTransitionHold: 'review_required', canRetry: true })();
+  assert.ok(!reviewRequired.some(node => node.type === mui.Button && text(node) === 'Try Delivery Again'));
+});
+test('current Run admission does not replace the exact pending steer status', () => {
+  const eligibility = { state: 'held', reason: 'current_run', since: '2026-12-24T13:00:00.000Z' };
+  for (const [extra, compact, detail] of [
+    [{ steeringWaitReason: 'prior_steering' }, 'Waiting For Earlier Steer', /an earlier steer is awaiting provider acknowledgement/],
+    [{ queuedForNextRun: true, queueWaitReason: 'current_run' }, 'Delivery held', /current Run must finish/],
+    [{ steeringWaitReason: 'prior_steering', eligibility: { ...eligibility, reason: 'recovery_required' } }, 'Held for recovery', /Recovery review required/],
+  ]) {
+    const nodes = status({ state: 'queued', eligibility, ...extra })();
+    assert.ok(nodes.some(node => node.type === mui.Typography && text(node) === compact));
+    assert.match(text(nodes.find(node => node.props.role === 'status')), detail);
+  }
 });
 test('a Decision-accounting hold and context-refresh hold are both disclosed', () => {
  const nodes=status({state:'unconfirmed',taskDecisionRepairHold:true,contextRolloverHold:'retry_available',contextRolloverAttemptId:'held'})();
@@ -373,12 +409,14 @@ test('ordinary outgoing Chat identity works without Web Crypto and matches serve
   h.react.useCallback = fn => fn;
   const module = load('components/chat/OutgoingMessage.tsx', {
     './ChatAttachments': { ChatAttachments: widget('Attachments') },
+    '../MessageDeliveryStatus': { MessageDeliveryStatus: widget('Delivery status') },
     '../CopyMessageButton':{CopyMessageButton:widget('Copy')},
     './capturedDraftSubmissions':{reconcileAcceptedCapture:async()=>true},
     '@tanstack/react-query': { useQuery: () => ({}),useQueryClient:()=>({}) },
     '../../api': { api: {} },
     '../../queryKeys': { queryKeys },
     './submissionOutbox': { readCapturedSubmissions: () => [] },
+    '../MutationNotifications': { useOptionalMutationNotification: () => undefined },
     react: h.react,
     '../../clientId': { createClientId: () => 'sending-fixture' },
     '../idempotentAttempt': { sha256Bytes },
@@ -444,7 +482,7 @@ test('settings handoff receipt exposes retry only for a provably unstarted hold'
   const render=status({state:'unconfirmed',settingsTransitionHold:'retry_available',canRetry:true},
     {retryMessageDelivery:async (...args)=>calls.push(args)});
   const nodes=render(),announcement=nodes.find(node=>node.props.role==='status');
-  assert.match(text(announcement),/original message remains queued/u);
+  assert.match(text(announcement),/original message is retained/u);
   assert.ok(nodes.some(node=>node.type===mui.Typography&&text(node)==='Waiting For Context'));
   const retry=nodes.find(node=>node.type===mui.Button&&text(node)==='Try Delivery Again');
   assert.ok(retry);retry.props.onClick();
@@ -529,7 +567,7 @@ test('UI018 accepted housekeeping has one bounded cycle per eligible lifecycle, 
  const current={conversationId:'chat',ownerId:'owner',revision:1,clientId:'tab',text:'Unrelated editor',attachmentIds:[],pendingSubmissions:[pending]};
  const module=load('components/chat/capturedDraftSubmissions.ts',{'../../api':{api:{getConversationDraft:async()=>current,putConversationDraft:async(_scope,body)=>{writes++;if(status)throw new ApiRequestError(status,'Controlled retirement error');return {...current,...body,revision:2,pendingSubmissions:[],retiredPendingSubmissionIds:[{idempotencyKey:pending.idempotencyKey}]};}}},'./submissionOutbox':{removeCapturedSubmission:()=>{},readCapturedSubmissions:()=>[item]}});
  try{await assert.rejects(module.reconcileAcceptedCapture(client,item));for(let i=0;i<5;i++)await assert.rejects(module.reconcileAcceptedCapture(client,item));await assert.rejects(module.reconcileAcceptedCapture(client,item,true));assert.equal(writes,1,'Permanent rejection cannot hot loop on render/focus');
- client.removeQueries();status=503;await assert.rejects(module.reconcileAcceptedCapture(client,item));assert.equal(writes,5,'Transient failures use bounded native retry');for(let i=0;i<5;i++)await assert.rejects(module.reconcileAcceptedCapture(client,item));assert.equal(writes,5);status=0;await module.reconcileAcceptedCapture(client,item,true);assert.equal(writes,6,'Meaningful reconnect can resume an eligible failed cycle');await module.reconcileAcceptedCapture(client,item);assert.equal(writes,6,'Verified success stays deduplicated');
+ client.removeQueries();status=503;await assert.rejects(module.reconcileAcceptedCapture(client,item));assert.equal(writes,5,'Transient failures use bounded native retry');for(let i=0;i<5;i++)await assert.rejects(module.reconcileAcceptedCapture(client,item));assert.equal(writes,5);status=0;await module.reconcileAcceptedCapture(client,item,true);assert.equal(writes,6,'An explicit recovery can resume an eligible failed cycle');await module.reconcileAcceptedCapture(client,item);assert.equal(writes,6,'Verified success stays deduplicated');
  }finally{client.clear();}
 });
 
@@ -540,9 +578,47 @@ test('UI018 a new capture registers independently of an accepted sibling retirem
  const result=await module.persistCapturedDraftSubmission('chat','owner','tab',pending);assert.equal(writes,1);assert.deepEqual(Array.from(result.draft.pendingSubmissions,item=>item.idempotencyKey),['accepted-a','new-b']);
 });
 
-test('UI018 deferred accepted retirement resumes on original-scope focus and restored storage without replay',async()=>{
+test('UI018 deferred accepted retirement requires the original scope and restored storage without replay',async()=>{
  const {QueryClient}=require('@tanstack/react-query'),client=new QueryClient({defaultOptions:{queries:{gcTime:Infinity}}});let namespace='/api/branches/engine/conversations',writes=0,storageFails=false,retired=false;
  const pending={idempotencyKey:'deferred-retirement',fingerprint:'a'.repeat(64),captureRevision:0},item={scope:'chat',ownerId:'owner',clientId:'tab',apiNamespace:'/api/conversations',status:'accepted',pending};
  const module=load('components/chat/capturedDraftSubmissions.ts',{'../../api/productScope':{productApiPath:()=>namespace},'../../api':{api:{getConversationDraft:async()=>({conversationId:'chat',ownerId:'owner',revision:1,text:'Newer editable',attachmentIds:[],pendingSubmissions:retired?[]:[pending],retiredPendingSubmissionIds:retired?[{idempotencyKey:pending.idempotencyKey}]:[]}),putConversationDraft:async(_scope,body)=>{writes++;retired=true;return {...body,pendingSubmissions:[],revision:2,retiredPendingSubmissionIds:[{idempotencyKey:pending.idempotencyKey}]};}}},'./submissionOutbox':{readCapturedSubmissions:()=>[item],removeCapturedSubmission:()=>{if(storageFails)throw new CapturedRetirementStorageError('Controlled storage refusal');}}});
- try{await assert.rejects(module.reconcileAcceptedCapture(client,item));await assert.rejects(module.reconcileAcceptedCapture(client,item,true));assert.equal(writes,0,'Foreign focus never performs a write');namespace='/api/conversations';storageFails=true;await assert.rejects(module.reconcileAcceptedCapture(client,item,true),/storage refusal/);assert.equal(writes,1);storageFails=false;await module.reconcileAcceptedCapture(client,item,true);assert.equal(writes,1,'Restored storage settles from canonical retirement without replay or a second PUT');}finally{client.clear();}
+ try{await assert.rejects(module.reconcileAcceptedCapture(client,item));await assert.rejects(module.reconcileAcceptedCapture(client,item,true));assert.equal(writes,0,'A foreign scope never performs a write');namespace='/api/conversations';storageFails=true;await assert.rejects(module.reconcileAcceptedCapture(client,item,true),/storage refusal/);assert.equal(writes,1);storageFails=false;await module.reconcileAcceptedCapture(client,item,true);assert.equal(writes,1,'Restored storage settles from canonical retirement without replay or a second PUT');}finally{client.clear();}
+});
+
+
+test('explicit captured Retry reads the exact receipt before reusing the operation', async () => {
+  const namespace = '/api/conversations';
+  let currentNamespace = namespace, response = [], reads = 0, changeProduct = false;
+  const capture = {
+    scope: 'original-chat', apiNamespace: namespace, action: 'send', status: 'unknown',
+    communicationId: 'exact-message', dispatchStarted: true, newAgentRequested: false,
+    pending: { idempotencyKey: 'original-key', draftAttachmentIds: ['original-file'],
+      request: { conversationId: 'original-chat', recipientAgentIds: ['destination'], runtime: { activeRunDelivery: 'steer' } } },
+  };
+  const { readCapturedSendReceipt } = load('components/chat/capturedDraftSubmissions.ts', {
+    '../../api/productScope': { productApiPath: () => currentNamespace },
+    './submissionOutbox': {},
+    '../../api': { api: { activeMessageDeliveryReceipts: async (scope, request) => {
+      assert.equal(scope, 'original-chat');
+      assert.equal(request.communicationEventIds.join(), 'exact-message');
+      assert.equal(request.activationIds.length, 0);
+      reads++;
+      if (changeProduct) currentNamespace = '/api/branches/engine/conversations';
+      return { items: response };
+    } } },
+  }, { AbortSignal });
+  assert.equal(await readCapturedSendReceipt(capture), undefined, 'missing receipt cannot invent acceptance');
+  response = [{ communicationEventId: 'other-message', deliveryReceipts: [] }];
+  assert.equal(await readCapturedSendReceipt(capture), undefined, 'same Chat with another message cannot settle this operation');
+  response = [{ communicationEventId: 'exact-message', deliveryReceipts: [] }];
+  const accepted = await readCapturedSendReceipt(capture);
+  assert.equal(accepted.status, 'accepted');
+  assert.equal(accepted.pending, capture.pending, 'the operation and attachment IDs stay intact');
+  assert.equal(capture.status, 'unknown', 'the receipt read cannot mutate the captured record');
+  const queued = { ...capture, action: 'queue' };
+  await assert.rejects(readCapturedSendReceipt(queued), /every recipient/);
+  assert.equal(await readCapturedSendReceipt({ ...capture, status: 'failed' }), undefined);
+  assert.equal(reads, 4, 'a proven rejection does not need a receipt probe');
+  changeProduct = true;
+  await assert.rejects(readCapturedSendReceipt(capture), /destination is no longer active/);
 });

@@ -16,9 +16,9 @@ test('Assistant and Output retain Ponderosa green tokens while presentation is s
    assert.deepEqual(assistant.palette[name],standard.palette[name],`${mode}/${name}: one palette across roots and portals`);
   assert.equal(standard.components.MuiDialog,undefined,'iOS-style dialogs are outside ordinary Ponderosa');
   assert.ok(assistant.components.MuiDialog);
-  assert.equal(standard.components.MuiButton.styleOverrides.root.borderRadius,10);
+  assert.equal(standard.components.MuiButton.styleOverrides.root.borderRadius,8);
   assert.equal(standard.typography.body1.fontSize,'0.9375rem');
-  assert.equal(assistant.components.MuiButton.styleOverrides.root.borderRadius,10);
+  assert.equal(assistant.components.MuiButton.styleOverrides.root.borderRadius,8);
   const variables=ponderosaSurfaceVariables(mode);
   assert.equal(variables['--ponderosa-message-bubble'],mode==='light'?'#EFF0EB':'#27332F');
   assert.equal(variables['--ponderosa-message-bubble-text'],standard.palette.text.primary);

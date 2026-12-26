@@ -29,7 +29,7 @@ export function useChatScroll(
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
-  const pendingInput = useRef<{ direction: number; event: Event }>();
+  const pendingInput = useRef<{ direction: number; event: Event; end?: number }>();
   const touching = useRef(false);
   const touchSettling = useRef(false);
   const pendingScroll = useRef<number>();
@@ -38,7 +38,7 @@ export function useChatScroll(
   const restoredStorageKey = useRef<string>();
   const readingAnchor = useRef<{ node: HTMLElement; id: string; key?: string; offset: number; contentTop: number; orderKey?: string }[]>([]);
   const indexedRows = useRef<HTMLElement[]>();
-  const previousMotion = useRef(-Infinity);
+  const previousMotion = useRef({ at: -Infinity, direction: 0 });
   const navigationTarget = useRef<number>();
   const earlierFrame = useRef<number>();
   const readEarlier = useRef(onReadEarlier);
@@ -62,7 +62,7 @@ export function useChatScroll(
 
   const clearInput = useCallback(() => {
     pendingInput.current = undefined;
-    previousMotion.current = -Infinity;
+    previousMotion.current = { at: -Infinity, direction: 0 };
     touching.current = false;
     touchSettling.current = false;
   }, []);
@@ -76,10 +76,30 @@ export function useChatScroll(
     }
     const direction = Math.sign(top - previousTop);
     if (!direction || (input.direction && input.direction !== direction)) return false;
-    // A render can run before the compositor delivers the first movement.
+    // End has a destination. A delayed compositor frame can still be part
+    // of the same key press after the ordinary gesture window has elapsed.
+    if (input.end !== undefined) return true;
     pendingInput.current = undefined;
-    previousMotion.current = performance.now();
+    previousMotion.current = { at: performance.now(), direction };
     return true;
+  }, []);
+
+  const hasReadingMotion = useCallback((top: number, previousTop: number) => {
+    if (acknowledgeInput(top, previousTop)) return true;
+    const motion = previousMotion.current;
+    // The first upward sample can still be inside the bottom tolerance.
+    // Keep its authority while the gesture advances out of that range.
+    return !pendingInput.current && (!followLatest.current || motion.direction < 0) &&
+      Math.sign(top - previousTop) === motion.direction && performance.now() - motion.at < 180;
+  }, [acknowledgeInput]);
+
+  const followFromInput = useCallback((region: HTMLElement, reachedOldEnd = false) => {
+    const end = pendingInput.current?.end;
+    followLatest.current = reachedOldEnd || atBottom(region) || (end !== undefined && region.scrollTop >= end - 1);
+    if (followLatest.current && end !== undefined) {
+      pendingInput.current = undefined;
+      if (!atBottom(region)) scrollChatToBottom(region);
+    }
   }, []);
 
   const recordPosition = (region: HTMLElement) => {
@@ -169,15 +189,14 @@ export function useChatScroll(
     if (Math.abs(raw - top) > 1) return;
     const moved = Math.abs(top - previous.top) > .5;
     const clamped = previous.top > scrollEnd(region) && atBottom(region);
-    const inputActive = moved && !clamped && (acknowledgeInput(top, previous.top) ||
+    const inputActive = moved && !clamped && (hasReadingMotion(top, previous.top) ||
       !protectReadingIntent || touching.current || touchSettling.current || navigationTarget.current !== undefined);
     // A keyboard/compositor scroll can reach the old end before the browser
     // delivers the scroll event that follows an accompanying layout change.
-    const reachedOldEnd = resized && top > previous.top && Math.abs(previous.height - previous.viewport - top) <= 1;
-    if (reachedOldEnd) followLatest.current = true;
-    else if (inputActive) {
-      followLatest.current = atBottom(region);
-      considerEarlier(top, previous.top);
+    const reachedOldEnd = inputActive && resized && top > previous.top && Math.abs(previous.height - previous.viewport - top) <= 1;
+    if (inputActive) {
+      followFromInput(region, reachedOldEnd);
+      if (!reachedOldEnd) considerEarlier(top, previous.top);
     }
     if (followLatest.current) {
       if (!atBottom(region)) scrollChatToBottom(region);
@@ -189,9 +208,10 @@ export function useChatScroll(
           ? `[data-chat-scroll-row="${CSS.escape(anchor.key)}"]` : `#${CSS.escape(anchor.id)}`);
         if (!node) continue;
         const offset = anchorElement(node).getBoundingClientRect().top - bounds.top;
-        // Compare positions inside the scrollable content. The reader may
-        // have moved before the resize/commit, so keep their live scrollTop.
-        const delta = restoreIdleDrift ? offset - anchor.offset : offset + raw - anchor.contentTop;
+        // A geometry notification can arrive before an unintended scroll.
+        // Keep live movement only when the reader owns it, just as on scroll.
+        const keepLiveMotion = !restoreIdleDrift && (!protectReadingIntent || inputActive);
+        const delta = keepLiveMotion ? offset + raw - anchor.contentTop : offset - anchor.offset;
         if (Math.abs(delta) > .5) region.scrollTop = raw + delta;
         break;
       }
@@ -199,25 +219,32 @@ export function useChatScroll(
     recordPosition(region);
     if (layoutChanged || resized) indexedRows.current = undefined;
     updateReadingState(region);
-  }, [acknowledgeInput, considerEarlier, protectReadingIntent, updateReadingState]);
+  }, [considerEarlier, followFromInput, hasReadingMotion, protectReadingIntent, updateReadingState]);
 
   const beforeLayout = useCallback(() => {
     const region = scrollRef.current;
     if (!region?.clientHeight || follow.readingPosition?.loading) return;
-    if (position.current.height !== region.scrollHeight || position.current.viewport !== region.clientHeight) return;
+    const previous = position.current;
+    const resized = previous.height !== region.scrollHeight || previous.viewport !== region.clientHeight;
     const top = scrollPosition(region);
     if (Math.abs(region.scrollTop - top) > 1) return;
-    if (top !== position.current.top) {
-      const inputActive = acknowledgeInput(top, position.current.top) ||
-        !protectReadingIntent || touching.current || touchSettling.current || navigationTarget.current !== undefined;
+    if (top !== previous.top) {
+      const clamped = resized && previous.top > scrollEnd(region) && atBottom(region);
+      const inputActive = !clamped && (hasReadingMotion(top, previous.top) ||
+        !resized && !protectReadingIntent || touching.current || touchSettling.current || navigationTarget.current !== undefined);
       if (inputActive) {
-        followLatest.current = atBottom(region);
-        considerEarlier(top, position.current.top);
+        const reachedOldEnd = resized && pendingInput.current?.end !== undefined && top > previous.top &&
+          Math.abs(previous.height - previous.viewport - top) <= 1;
+        followFromInput(region, reachedOldEnd);
+        if (!reachedOldEnd) considerEarlier(top, previous.top);
         recordPosition(region);
+        if (resized) indexedRows.current = undefined;
+        captureAnchor();
+        return;
       }
     }
-    if (top === position.current.top) captureAnchor();
-  }, [acknowledgeInput, captureAnchor, considerEarlier, follow.readingPosition?.loading, protectReadingIntent]);
+    if (!resized && top === previous.top) captureAnchor();
+  }, [captureAnchor, considerEarlier, follow.readingPosition?.loading, followFromInput, hasReadingMotion, protectReadingIntent]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -309,14 +336,17 @@ export function useChatScroll(
       touchSettling.current = true;
       settleTouch();
     };
-    const markInput = (direction: number, event: Event) => {
+    const markInput = (direction: number, event: Event, toEnd = false) => {
       navigationTarget.current = undefined;
       const {top, height, viewport} = position.current;
-      if ((direction < 0 && top <= 0) || (direction > 0 && top >= height - viewport - 1)) {
+      const end = toEnd ? scrollEnd(element) : undefined;
+      const atRequestedEdge = end === undefined ? top >= height - viewport - 1 : atBottom(element);
+      if ((direction < 0 && top <= 0) || (direction > 0 && atRequestedEdge)) {
         pendingInput.current = undefined;
         return;
       }
-      pendingInput.current = { direction, event };
+      if (toEnd) previousMotion.current = { at: -Infinity, direction: 0 };
+      pendingInput.current = { direction, event, end };
     };
     const wheel = (event: WheelEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.shiftKey || !event.deltaY) return;
@@ -336,6 +366,16 @@ export function useChatScroll(
     const keydown = (event: KeyboardEvent) => {
       const target = event.target instanceof HTMLElement ? event.target : null;
       if (event.defaultPrevented || target?.closest("input, textarea, select, [contenteditable=true]")) return;
+      if (protectReadingIntent && event.key === "End" && event.isTrusted) {
+        for (const ancestor of event.composedPath()) {
+          if (ancestor === element) {
+            markInput(1, event, true);
+            return;
+          }
+          if (ancestor instanceof HTMLElement && ancestor.scrollHeight > ancestor.clientHeight &&
+            /^(auto|scroll)$/.test(getComputedStyle(ancestor).overflowY)) break;
+        }
+      }
       if (["ArrowUp", "PageUp", "Home", "ArrowDown", "PageDown", "End"].includes(event.key)) {
         markInput(["ArrowUp", "PageUp", "Home"].includes(event.key) ? -1 : 1, event);
       } else if (event.key === " " && target === element) markInput(event.shiftKey ? -1 : 1, event);
@@ -414,7 +454,7 @@ export function useChatScroll(
       pendingScroll.current = undefined;
       earlierFrame.current = undefined;
     };
-  }, [clearInput]);
+  }, [clearInput, protectReadingIntent]);
 
   const onScroll = useCallback(() => {
     const reconcileScroll = (afterInput: boolean) => {
@@ -429,10 +469,9 @@ export function useChatScroll(
       const top = scrollPosition(element);
       if (top === previous.top || Math.abs(element.scrollTop - top) > 1) return;
       const following = followLatest.current;
-      const now = performance.now();
       const requested = navigationTarget.current;
-      const hasIntent = acknowledgeInput(top, previous.top) || requested !== undefined ||
-        touching.current || touchSettling.current || (!following && now - previousMotion.current < 180);
+      const hasIntent = hasReadingMotion(top, previous.top) || requested !== undefined ||
+        touching.current || touchSettling.current;
       if (protectReadingIntent && (following ? !atBottom(element) : readingAnchor.current.length > 0) && !hasIntent) {
         // A compositor scroll can precede its first input event. Only repair
         // an isolated idle move, never movement within an ongoing gesture.
@@ -446,8 +485,10 @@ export function useChatScroll(
         preservePosition(false, true);
         return;
       }
-      previousMotion.current = now;
-      followLatest.current = atBottom(element);
+      if (pendingInput.current?.end === undefined) {
+        previousMotion.current = { at: performance.now(), direction: Math.sign(top - previous.top) };
+      }
+      followFromInput(element);
       if (followLatest.current) readingAnchor.current = [];
       recordPosition(element);
       updateReadingState(element);
@@ -456,7 +497,7 @@ export function useChatScroll(
       } else considerEarlier(top, previous.top);
     };
     reconcileScroll(false);
-  }, [acknowledgeInput, considerEarlier, follow.readingPosition?.loading, preservePosition, protectReadingIntent, updateReadingState]);
+  }, [considerEarlier, follow.readingPosition?.loading, followFromInput, hasReadingMotion, preservePosition, protectReadingIntent, updateReadingState]);
 
   return {
     scrollRef,

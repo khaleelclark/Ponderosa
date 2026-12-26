@@ -16,8 +16,11 @@ function screen(initial) {
     'react/jsx-runtime': { jsx, jsxs: jsx },
     'react': { useContext: () => ({}), useState: () => [value, next => { value = next; }] },
     '@mui/material': Object.fromEntries(['Alert','Button','Dialog','DialogActions','DialogContent','DialogTitle','Stack','TextField'].map(name => [name, name])),
-    '@tanstack/react-query': { useQueryClient: () => ({}), useMutation: options => { mutation = options; return { isPending: false, mutate: () => options.mutationFn() }; } },
+    '@tanstack/react-query': { useQuery: () => ({}), useQueryClient: () => ({}), useMutation: options => { mutation = options; return { isPending: false, mutate: () => options.mutationFn() }; } },
     '../api': { api: { updateConversation: (id, payload) => { sent = { id, payload }; } } },
+    '../api/real': { requestJson: () => { throw Error('Unexpected memory request'); } },
+    '../api/types': { ApiRequestError: class extends Error {} },
+    './ForgottenMemory': { ForgottenMemory: 'ForgottenMemory' }, './AttachmentStorage': { AttachmentStorage: 'AttachmentStorage' },
     '../queryKeys': {}, './ResourceSettingsContext': {}, './ResourceNotificationSettings': { ResourceNotificationSettings: 'Notifications' },
   };
   const exports = {};

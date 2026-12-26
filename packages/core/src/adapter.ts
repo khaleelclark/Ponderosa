@@ -177,7 +177,14 @@ export interface SeedOptions extends RunOptionsBase {
 
 export type RuntimeDeliveryKind = "user_message" | "collaboration" | "system";
 
+/** Process-local fence. This carries no provider account data. */
+export interface CodexAccountBoundary {
+  prepared: number;
+  current(): number;
+}
+
 export interface RuntimeTurnInput {
+  codexAccountBoundary?: CodexAccountBoundary;
   /** Authorized current-delivery files; adapters preserve their native modality. */
   inputFiles?: RuntimeInputFile[];
   prompt: string;
@@ -187,6 +194,8 @@ export interface RuntimeTurnInput {
   /** "standard" clears any provider tier override; other values are provider IDs. */
   speed?: string;
   clientMessageId?: string;
+  /** Exact acknowledged opening that must still be active at the steering write. */
+  expectedOpeningTurnId?: string;
   /** Require the adapter to confirm the native session and this exact input before accepting a managed handoff. */
   requireVerifiedInput?: boolean;
   /** Host opens the exact Run capability after native input verification. */
@@ -263,6 +272,8 @@ export type RuntimeElicitationRequest =
       mode: "form" | "openai/form";
       serverName: string;
       message: string;
+      /** Routine Codex Playwright confirmation, classified from structured metadata only. */
+      playwrightBrowsing?: true;
       requestedSchema: Record<string, unknown>;
     };
 
@@ -278,11 +289,9 @@ export type RuntimeElicitationHandler = (
 
 export type RuntimeSteerResult =
   | { status: "accepted"; turnId?: string }
-  | { status: "not_active" | "not_steerable" | "turn_ended"; reason?: string }
-  /** The adapter confirms that no steering input was submitted and no effects
-   * from it can have started. If submission or effects are uncertain, throw
-   * instead so the host preserves the unknown outcome rather than retrying. */
-  | { status: "unsupported"; reason?: string };
+  | { status: "not_active" | "not_steerable" | "turn_ended" | "unsupported"; reason?: string;
+      /** Proven at the native write boundary or by an exact provider refusal. */
+      deliveryEvidence?: "not_written" | "rejected" };
 
 export interface RuntimeContextUsage {
   usedTokens: number;
@@ -360,6 +369,8 @@ export interface RuntimeSession extends RuntimeProcessHandle {
   startNativeGoal?(input: RuntimeTurnInput): Promise<void>;
   /** Pause the current native goal once; uncertain acknowledgement must not be retried automatically. */
   pauseNativeGoal?(): Promise<void>;
+  /** Returns the active opening only when this adapter has exact acceptance evidence. */
+  activeSteeringTurn?(): string | undefined;
   steer(input: RuntimeTurnInput): Promise<RuntimeSteerResult>;
   interrupt(): Promise<void>;
 }
@@ -380,6 +391,7 @@ export interface ProviderRootExitDetail {
 }
 
 export interface OpenRuntimeSessionOptions {
+  codexAccountBoundary?: CodexAccountBoundary;
   /** Host-side authority must still match before native thread setup. */
   assertRuntimeCurrent?: () => void;
   /** Host-only exact scheduler ownership of the process start. */

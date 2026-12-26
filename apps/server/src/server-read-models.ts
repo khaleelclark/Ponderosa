@@ -9,6 +9,8 @@ import {
   type TeamDirectoryCaller,
   type AgentDetailDto,
   type AgentDto,
+  type AgentHealthDto,
+  type DeliveryEligibilityDto,
   type AgentHealthProjectionDto,
   type CollaborationViewDto,
   type ConversationDetailDto,
@@ -51,6 +53,8 @@ interface ReadModelContext {
    * runtime authority itself, not by this observation. */
   runtimeCleanupFailed?(agentId: string): boolean;
   admissionBlocker?(agent: AgentDto): import("@ponderosa/core").QueuedAdmissionBlockerDto | undefined;
+  foregroundReservationOwner?(): string | undefined;
+  assetMaintenanceInProgress?(agentId: string): boolean;
   schedulerWait?(): "deployment_drain" | "scheduler_capacity" | undefined;
   store: AgentStore;
   coordinationV3: CoordinationV3Store;
@@ -122,6 +126,25 @@ export function createServerReadModels(context: ReadModelContext) {
   // eviction or restart permits one extra mirror; SQLite remains authority.
   const coordinationFingerprints = new Map<string, string>();
 
+  function deliveryAdmission() {
+    const current = new Map<string, ReturnType<NonNullable<ReadModelContext["admissionBlocker"]>>>();
+    const schedulerWait = context.schedulerWait?.();
+    const reservedOwner = schedulerWait ? undefined : context.foregroundReservationOwner?.();
+    return (agent: AgentDto, engine = agent.activeEngine) => {
+      const key = agent.id + "\0" + engine;
+      if (!current.has(key)) current.set(key, context.admissionBlocker?.({ ...agent, activeEngine: engine }));
+      return { provider: current.get(key), schedulerWait: (context.assetMaintenanceInProgress?.(agent.id) ? "asset_maintenance" as const : undefined) ?? schedulerWait ??
+        (reservedOwner && reservedOwner !== agent.id ? "scheduler_capacity" as const : undefined) };
+    };
+  }
+
+  function observeDeliveryAdmission(
+    eligibility: DeliveryEligibilityDto,
+    reason: DeliveryEligibilityDto["reason"],
+  ): DeliveryEligibilityDto {
+    return eligibility.state === "ready" && reason ? { ...eligibility, state: "held", reason } : eligibility;
+  }
+
   function deliveryReceiptsForCommunications(projectId: string, communicationEventIds: string[]) {
     const receipts = coordinationV3.deliveryReceiptsForCommunications(projectId, communicationEventIds);
     const recoveryBoundaries=new Map<string,ReturnType<AgentStore["uncertainProviderContextRecoveryBoundary"]>>();
@@ -146,35 +169,35 @@ export function createServerReadModels(context: ReadModelContext) {
         receipt.canRetry=true;
         continue;
       }
-      if(!recovery && independentProviderSwitchInput(store,agent,receipt.activationId) &&
-         interruptedProviderSwitch({store,coordinationV3,workspace},agent,boundary.scopeKey)) continue;
+      const independent=!recovery && interruptedProviderSwitch({store,coordinationV3,workspace},agent,boundary.scopeKey);
+      if(independent && independentProviderSwitchInput(store,agent,receipt.activationId,independent.resumesNative)) continue;
       receipt.contextRecoveryRequired={sourceRunId:boundary.sourceRunId,...(recovery?{recoveryId:recovery.id}:{})};
+      if (receipt.eligibility) receipt.eligibility = { ...receipt.eligibility, state: "held", reason: "recovery_required" };
       delete receipt.canRetry;
     }
     const waiting = (receipt: import("@ponderosa/core").MessageDeliveryReceiptDto) =>
       (receipt.state === "queued" || receipt.state === "retrying") && !receipt.steeringWaitReason;
-    const ids = new Set([...receipts.values()].flatMap(rows => rows.filter(waiting).map(row => row.targetAgentId)));
+    const ids = new Set([...receipts.values()].flatMap(rows => rows.filter(row => waiting(row) || row.eligibility?.state === "ready").map(row => row.targetAgentId)));
     if (!ids.size) return receipts;
     const current = new Map([...ids].flatMap(id => {
       const agent = store.getAgent(id);
       return agent?.projectId === projectId ? [[id, { agent, run: coordinationV3.activeAgentRun(id), blocked: coordinationV3.providerBlockedState(id) }] as const] : [];
     }));
-    const admission = new Map<string, ReturnType<NonNullable<ReadModelContext["admissionBlocker"]>>>();
-    const schedulerWait = context.schedulerWait?.();
+    const readAdmission = deliveryAdmission();
     for (const [id, rows] of receipts) receipts.set(id, rows.map(receipt => {
-      if (!waiting(receipt)) return receipt;
       const target = current.get(receipt.targetAgentId);
-      if (!target) return receipt;
-      const engine = receipt.runtime?.engine ?? target.agent.activeEngine, key = receipt.targetAgentId + "\0" + engine;
-      if (!admission.has(key)) admission.set(key, context.admissionBlocker?.({ ...target.agent, activeEngine: engine }));
-      // Reuse exact Run/hold and selected-runtime admission authority. A
-      // different pending question/dependency is not this message's blocker.
+      if (!target || (!waiting(receipt) && receipt.eligibility?.state !== "ready")) return receipt;
+      const { provider, schedulerWait } = readAdmission(target.agent, receipt.runtime?.engine);
+      const eligibility = receipt.eligibility && observeDeliveryAdmission(receipt.eligibility, provider?.kind ?? schedulerWait);
       const hasContextHold = receipt.contextRecoveryRequired || receipt.settingsTransitionHold ||
         receipt.taskDecisionRepairHold || receipt.contextRolloverHold;
-      const queueWaitReason = target.run ? "current_run"
-        : target.blocked?.activationIds.includes(receipt.activationId) ? "provider_retry"
-        : admission.get(key)?.kind ?? (hasContextHold ? undefined : schedulerWait);
-      return queueWaitReason ? { ...receipt, queueWaitReason } : receipt;
+      const queueWaitReason = waiting(receipt) && !hasContextHold
+        ? target.run ? "current_run"
+          : target.blocked?.activationIds.includes(receipt.activationId) ? "provider_retry"
+          : receipt.eligibility?.reason === "asset_maintenance" ? "asset_maintenance"
+          : provider?.kind ?? schedulerWait
+        : undefined;
+      return { ...receipt, ...(eligibility ? { eligibility } : {}), ...(queueWaitReason ? { queueWaitReason } : {}) };
     }));
     return receipts;
   }
@@ -865,19 +888,76 @@ export function createServerReadModels(context: ReadModelContext) {
       } else compactingAgents.set(rollover.agentId, rollover.updatedAt);
     }
     const agentsById = new Map(agents.map((agent) => [agent.id, agent]));
+    const generatedAt = new Date().toISOString();
+    const projects = new Map<string, string[]>();
+    for (const agent of agents) {
+      const ids = projects.get(agent.projectId) ?? [];
+      ids.push(agent.id);
+      projects.set(agent.projectId, ids);
+    }
+    const readAdmission = deliveryAdmission();
+    const recoveryByAgent = new Map(agents.map(agent => {
+      const recovery = coordinationV3.contextRecovery.active(agent.id);
+      const boundary = recovery ?? store.uncertainProviderContextRecoveryBoundary(agent.id);
+      const independentlyAdmissible = !recovery && boundary &&
+        interruptedProviderSwitch({ store, coordinationV3, workspace }, agent, boundary.scopeKey);
+      return [agent.id, { recovery, boundary, independentlyAdmissible }] as const;
+    }));
+    const candidates = new Set<string>();
+    const deliveries = new Map<string, Map<string, DeliveryEligibilityDto>>();
+    for (const [projectId, agentIds] of projects) {
+      const rows = coordinationV3.activationDeliveryEligibility({
+        projectId, agentIds, now: generatedAt,
+        ...(scope.type === "conversation" ? { scopeKey: "conversation:" + scope.id } : {}),
+      });
+      for (const { activationId, agentId, scopeKey, engine, deliveryKey, eligibility } of rows) {
+        const agent = agentsById.get(agentId)!;
+        const recovery = recoveryByAgent.get(agentId)!;
+        const recoveryHeld = eligibility.state === "ready" && recovery.boundary?.scopeKey === scopeKey &&
+          !(recovery.independentlyAdmissible && independentProviderSwitchInput(
+            store, agent, activationId, recovery.independentlyAdmissible.resumesNative,
+          ));
+        if (eligibility.state === "ready" && !recoveryHeld) candidates.add(agentId);
+        if (!deliveryKey) continue;
+        const { provider, schedulerWait } = readAdmission(agent, engine);
+        const byMessage = deliveries.get(agentId) ?? new Map<string, DeliveryEligibilityDto>();
+        const reason = recoveryHeld ? "recovery_required" : provider?.kind ?? schedulerWait;
+        byMessage.set(deliveryKey, observeDeliveryAdmission(eligibility, reason));
+        deliveries.set(agentId, byMessage);
+      }
+    }
+    const deliveryQueue = new Map<string, NonNullable<AgentHealthDto["deliveryQueue"]>>();
+    for (const [agentId, entries] of deliveries) {
+      const summary = { ready: 0, timed: 0, held: 0, attached: 0 } as NonNullable<AgentHealthDto["deliveryQueue"]>;
+      const holds = new Map<NonNullable<DeliveryEligibilityDto["reason"]>, { count: number; since: string }>();
+      for (const row of entries.values()) {
+        if (row.state === "finished" || row.state === "acknowledged") continue;
+        summary[row.state]++;
+        if (row.nextAt && (!summary.nextAt || row.nextAt < summary.nextAt)) summary.nextAt = row.nextAt;
+        if (row.state === "held" && row.reason) {
+          const previous = holds.get(row.reason);
+          holds.set(row.reason, { count: (previous?.count ?? 0) + 1,
+            since: previous && previous.since < row.since ? previous.since : row.since });
+        }
+      }
+      if (holds.size) summary.holds = [...holds].map(([reason, hold]) => ({ reason, ...hold }));
+      deliveryQueue.set(agentId, summary);
+    }
     const projection = projectAgentHealth({
       scope,
       agents,
       activeRuns: ownership,
       preparingRuns,
       compactingAgents,
-      availability: agentId => retirementWaits.has(agentId) ? "waiting" : coordinationV3.getAgentAvailability(agentId),
+      now: generatedAt,
+      deliveryQueue,
+      availability: agentId => retirementWaits.has(agentId) ? "waiting" : coordinationV3.getAgentAvailability(agentId, candidates.has(agentId)),
       contextRecovery:agentId=>{
-        const recovery=coordinationV3.contextRecovery.active(agentId),boundary=recovery??store.uncertainProviderContextRecoveryBoundary(agentId);
+        const retained = recoveryByAgent.get(agentId);
+        const { recovery, boundary } = retained ?? {};
         if(!boundary)return undefined;
         const agent=agentsById.get(agentId);
-        if(!recovery && agent && independentProviderSwitchInput(store,agent) &&
-           interruptedProviderSwitch({store,coordinationV3,workspace},agent,boundary.scopeKey)) return undefined;
+        if (retained?.independentlyAdmissible && agent && independentProviderSwitchInput(store, agent)) return undefined;
         if(!recovery&&!store.sqlite.prepare("SELECT 1 FROM agent_activations WHERE agent_id=? AND project_id=? AND scope_key=? AND state IN ('pending','retry_pending') AND kind IN ('human_message','coordination_request') LIMIT 1").get(agentId,boundary.projectId,boundary.scopeKey))return undefined;
         const source=store.sqlite.prepare('SELECT terminal_at FROM scheduler_runs WHERE id=? AND agent_id=?').get(boundary.sourceRunId,agentId) as {terminal_at:string|null}|undefined;
         const observedAt=recovery?.progress?.updatedAt??recovery?.createdAt??source?.terminal_at??agentsById.get(agentId)?.updatedAt;

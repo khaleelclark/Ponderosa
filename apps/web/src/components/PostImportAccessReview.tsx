@@ -6,6 +6,8 @@ import {chatBrowserOwnerId,type ImportAgentPackageResponse} from '@ponderosa/cor
 import {api} from '../api';
 import {requestJson} from '../api/real';
 import {useUnsavedForm} from '../reloadSafety';
+import {useWorkspacePreferences} from '../hooks/queries';
+import {useManagedBrowserOff} from './ProjectBrowserContext';
 export type ImportSettingsResult=Pick<ImportAgentPackageResponse,'workingFilesDestination'|'workingRoots'|'accessSettingsToReview'|'liveWorkingRoots'|'reviewedMetadataApplications'|'reviewedUserDataApplications'>;
 type StateChange=(key:string,dirty:boolean,busy:boolean)=>void;
 type Suggestion=NonNullable<ImportAgentPackageResponse['accessSettingsToReview']>[number];
@@ -25,28 +27,31 @@ function MemoryChoice({chatId,suggestions,onStateChange,chatTitle,agentTitle}:{c
   <Stack direction="row" spacing={1}><Button disabled={!choice||save.isPending||!current.data||current.isFetching} onClick={()=>save.mutate()}>Apply Memory Choice</Button><Button disabled={save.isPending} onClick={()=>void current.refetch()}>Reload</Button></Stack>
  </Stack></Paper>;
 }
-function BrowserChoice({suggestion,onStateChange,title}:{suggestion:Suggestion;onStateChange:StateChange;title:string}):JSX.Element {
+function BrowserChoice({suggestion,onStateChange,title,writable}:{suggestion:Suggestion;onStateChange:StateChange;title:string;writable:boolean}):JSX.Element {
  const {agentId,conversationId,source}=suggestion,owner=chatBrowserOwnerId(conversationId);
  const [saved,setSaved]=useState(''),[profile,setProfile]=useState('');
  const current=useQuery({queryKey:['import-browser-access',owner,agentId],queryFn:async()=>({saved:await api.getSavedBrowserAccess(owner),preference:await api.getBrowserAgentPreference(owner,agentId)}),retry:false});
- const profiles=useQuery({queryKey:['browser-profiles',owner],queryFn:()=>api.listBrowserProfiles(owner),retry:false});
+ const profiles=useQuery({queryKey:['browser-profiles',owner],queryFn:()=>api.listBrowserProfiles(owner),enabled:writable,retry:false});
  const saveAccess=useMutation({mutationFn:()=>api.setSavedBrowserAccess(owner,agentId,saved==='allow'),onSuccess:()=>{setSaved('');void current.refetch();}});
  const saveProfile=useMutation({mutationFn:()=>api.updateBrowserAgentPreference(owner,agentId,profile==='disposable'?{mode:'disposable'}:{mode:'trusted',profileId:profile}),onSuccess:()=>{setProfile('');void current.refetch();}});
- useEffect(()=>{onStateChange(`browser:${agentId}`,Boolean(saved||profile),saveAccess.isPending||saveProfile.isPending);return()=>onStateChange(`browser:${agentId}`,false,false);},[agentId,saved,profile,saveAccess.isPending,saveProfile.isPending,onStateChange]);
- useUnsavedForm(`import-browser:${agentId}`,Boolean(saved||profile));
+ useEffect(()=>{onStateChange(`browser:${agentId}`,writable&&Boolean(saved||profile),saveAccess.isPending||saveProfile.isPending);return()=>onStateChange(`browser:${agentId}`,false,false);},[agentId,writable,saved,profile,saveAccess.isPending,saveProfile.isPending,onStateChange]);
+ useUnsavedForm(`import-browser:${agentId}`,writable&&Boolean(saved||profile));
  return <Paper variant="outlined" sx={{p:2}}><Stack spacing={1}>
   <Typography variant="subtitle1">Browser · {title}</Typography>
   <Typography variant="body2">Source: saved access {source.savedBrowserAllowed===undefined?'unspecified':source.savedBrowserAllowed?'allowed':'denied'} · {source.browserMode??'unspecified'}{source.sourceProfileName?` · ${source.sourceProfileName} (source label)`:''}</Typography>
   <Typography variant="body2">Destination: saved access {current.data?(current.data.saved.agentIds.includes(agentId)?'allowed':'denied'):'unavailable'} · {current.data?.preference.profileName??current.data?.preference.mode??'unavailable'}</Typography>
   {(current.error||profiles.error||saveAccess.error||saveProfile.error)&&<Alert severity="error">{current.error?.message||profiles.error?.message||saveAccess.error?.message||saveProfile.error?.message}</Alert>}
-  <TextField select fullWidth SelectProps={{SelectDisplayProps:{style:{whiteSpace:"normal",overflowWrap:"anywhere"}}}} label="Destination Saved-Browser Access" value={saved} disabled={!current.data||saveAccess.isPending} onChange={event=>setSaved(event.target.value)}><MenuItem value="">Keep Current Access</MenuItem><MenuItem value="allow">Allow</MenuItem><MenuItem value="deny">Deny</MenuItem></TextField>
+  {writable&&<><TextField select fullWidth SelectProps={{SelectDisplayProps:{style:{whiteSpace:"normal",overflowWrap:"anywhere"}}}} label="Destination Saved-Browser Access" value={saved} disabled={!current.data||saveAccess.isPending} onChange={event=>setSaved(event.target.value)}><MenuItem value="">Keep Current Access</MenuItem><MenuItem value="allow">Allow</MenuItem><MenuItem value="deny">Deny</MenuItem></TextField>
   <Button disabled={!saved||!current.data||saveAccess.isPending} onClick={()=>saveAccess.mutate()}>Apply Saved-Browser Choice</Button>
   <TextField select fullWidth SelectProps={{SelectDisplayProps:{style:{whiteSpace:"normal",overflowWrap:"anywhere"}}}} label="Destination Browser Profile" value={profile} disabled={!current.data||!profiles.data||saveProfile.isPending} onChange={event=>setProfile(event.target.value)}><MenuItem value="">Keep Current Profile</MenuItem><MenuItem value="disposable">Disposable Browser</MenuItem>{profiles.data?.map(item=><MenuItem key={item.id} value={item.id}>{item.name}</MenuItem>)}</TextField>
   <Button disabled={!profile||!current.data||saveProfile.isPending} onClick={()=>saveProfile.mutate()}>Apply Profile Choice</Button>
-  <Button onClick={()=>{void current.refetch();void profiles.refetch();}}>Reload Browser Settings</Button>
+  </>}
+  <Button onClick={()=>{void current.refetch();if(writable)void profiles.refetch();}}>Reload Browser Settings</Button>
  </Stack></Paper>;
 }
 export function PostImportAccessReview({result,onDone,projectId}:{result:ImportSettingsResult;onDone():void;projectId?:string}):JSX.Element {
+ const preferences=useWorkspacePreferences();
+ const browserOff=useManagedBrowserOff(preferences.data?.managedBrowserEnabled);
  const [states,setStates]=useState<Record<string,{dirty:boolean;busy:boolean}>>({});
  const [discard,setDiscard]=useState(false);
  const onStateChange=useCallback<StateChange>((key,dirty,busy)=>setStates(previous=>({...previous,[key]:{dirty,busy}})),[]);
@@ -67,7 +72,7 @@ export function PostImportAccessReview({result,onDone,projectId}:{result:ImportS
   {result.workingRoots?.map(root=><Typography key={JSON.stringify([root.ref,root.destination])}>Restored folder: {root.destination} · {root.agentIds.length} Agents</Typography>)}
   {result.liveWorkingRoots?.map(root=><Typography key={JSON.stringify([root.ref,root.path])}>Live working folder: {root.path} · {root.agentIds.map(agentTitle).join(', ')}</Typography>)}
   {[...memory].map(([chatId,items])=><MemoryChoice key={chatId} chatId={chatId} suggestions={items} chatTitle={(chats.data??mappedChats.data)?.find(item=>item.id===chatId)?.title??'Destination Chat'} agentTitle={agentTitle} onStateChange={onStateChange}/>)}
-  {suggestions.filter(item=>item.source.savedBrowserAllowed!==undefined||item.source.browserMode!==undefined).map(item=><BrowserChoice key={item.agentId} suggestion={item} title={agentTitle(item.agentId)} onStateChange={onStateChange}/>)}
+  {suggestions.filter(item=>item.source.savedBrowserAllowed!==undefined||item.source.browserMode!==undefined).map(item=><BrowserChoice key={item.agentId} suggestion={item} title={agentTitle(item.agentId)} writable={Boolean(preferences.data)&&!browserOff} onStateChange={onStateChange}/>)}
   <ConfirmDialog open={discard} title="Unapplied Settings" confirmLabel="Discard Choices" cancelLabel="Keep Editing" onCancel={()=>setDiscard(false)} onConfirm={onDone}>Discard unapplied choices?</ConfirmDialog>
  </Stack>;
 }

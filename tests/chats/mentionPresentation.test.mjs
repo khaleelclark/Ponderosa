@@ -186,6 +186,12 @@ test('native browser: rendered href, Open-link actions and whole-message/code co
   const payload = 'Payload: {"agent":"#Original-Builder"}';
   const text = `#Original-Builder review &amp; use \\*literal\\* [Build](${url})\n\n${url}&second=2\n\n\`\`\`text\n${url}\n\`\`\`\n\n\`{"\`\n\n${payload}`;
   const mentions = [binding('Original-Builder'), binding(fragment.split('+')[0])];
+  const memoText = '#Original-Builder **retained prose** [working file](./report.txt) [app](http://127.0.0.1:3000/)';
+  const memoBindings = communicationMentionBindings(memoText, {
+    eventId: 'memo-communication', projectId, conversationId: 'fixture-chat', intent: 'broadcast',
+    identity: { recipientHandles: { [agentId]: 'Original-Builder' }, recipientLabels: { [agentId]: 'Original Builder' } },
+  }, id => id === agentId ? agent : undefined);
+  assert.deepEqual(memoBindings, [binding('Original-Builder')]);
   await writeFile(path.join(root, 'entry.tsx'), `
     import React from 'react';
     import ${JSON.stringify(path.join(webRoot, 'src/global.css'))};
@@ -216,13 +222,16 @@ test('native browser: rendered href, Open-link actions and whole-message/code co
     window.rerender();
 
     const memoClient = new QueryClient({defaultOptions:{queries:{enabled:false,staleTime:Infinity}}});memoClient.setQueryData(['workspace-preferences'],{});
-    const memoAgent = mentions[0].agentId, memoTitle = () => 'Fixture Agent', memoHandle = () => memoAgent, memoNoop = () => {};
-    const memoText = '#Original-Builder **retained prose** [working file](./report.txt) [app](http://127.0.0.1:3000/)';
+    const memoAgent = mentions[0].agentId, memoTitle = () => 'Fixture Agent', memoHandle = () => undefined, memoNoop = () => {};
+    const memoText = ${JSON.stringify(memoText)};
+    const memoBindings = ${JSON.stringify(memoBindings)};
+    // Mirror useConversationHistory: projected rows are admitted by canonical timeline IDs.
+    const timelineMessage = message => ({kind:'message',id:'message:'+message.id,at:message.createdAt,message});
     function MarkdownMemoProbe(){
-      const [state,setState] = React.useState({receipt:0,health:0,bindings:[{...mentions[0],available:true}],ownerAgent:memoAgent,ownerChat:'fixture-chat',activeRun:'fixture-run',navigation:0,step:0});
+      const [state,setState] = React.useState({receipt:0,health:0,bindings:[{...memoBindings[0],available:true}],ownerAgent:memoAgent,ownerChat:'fixture-chat',activeRun:'fixture-run',navigation:0,step:0});
       window.patchMarkdownMemo = patch => flushSync(()=>setState(before=>({...before,...patch,step:before.step+1})));
-      const message = React.useMemo(()=>({id:'memo-message',conversationId:state.ownerChat,role:'assistant',authorAgentId:state.ownerAgent,executionId:'fixture-run',communicationIntent:'broadcast',text:memoText,createdAt:'2026-10-20T12:00:00Z',agentMentions:state.bindings,...(state.receipt?{deliveryReceipts:[]}: {})}),[state.receipt,state.bindings,state.ownerAgent,state.ownerChat]);
-      const timeline = React.useMemo(()=>[{kind:'message',id:'memo-message',at:message.createdAt,message}],[message]);
+      const message = React.useMemo(()=>({id:'memo-message',conversationId:state.ownerChat,role:'assistant',authorAgentId:state.ownerAgent,executionId:'fixture-run',communicationEventId:'memo-communication',communicationIntent:'broadcast',text:memoText,createdAt:'2026-10-20T12:00:00Z',agentMentions:state.bindings,...(state.receipt?{deliveryReceipts:[]}: {})}),[state.receipt,state.bindings,state.ownerAgent,state.ownerChat]);
+      const timeline = React.useMemo(()=>[timelineMessage(message)],[message]);
       const health = React.useMemo(()=>new Map([[memoAgent,{runtimeActivity:{executionId:state.activeRun}}]]),[state.activeRun,state.health]);
       const navigate = React.useCallback(id=>{window.memoOpened={id,revision:state.navigation};},[state.navigation]);
       const recipients = React.useMemo(()=>[{id:memoAgent,handle:'Original-Builder',title:'Builder',currentTitle:state.bindings[0].currentTitle,available:state.bindings[0].available}],[state.bindings]);
@@ -236,9 +245,8 @@ test('native browser: rendered href, Open-link actions and whole-message/code co
       root.render(<MutationNotificationProvider><ProjectBrowserContext.Provider value={{projectId:'test',open(){}}}><MarkdownMemoProbe/></ProjectBrowserContext.Provider></MutationNotificationProvider>);
     };
 
-    const transcriptRows = Array.from({length:100},(_,i)=>({kind:'message',id:'row-'+i,at:'2026-10-20T12:00:00Z',
-      message:{id:'row-'+i,conversationId:'loading-chat',role:'user',text:'Row '+String(i).padStart(3,'0')+' **retained text** '+(i===99?longText:'short content.'),
-      createdAt:'2026-10-20T12:00:00Z'}}));
+    const transcriptRows = Array.from({length:100},(_,i)=>timelineMessage({id:'row-'+i,conversationId:'loading-chat',role:'user',text:'Row '+String(i).padStart(3,'0')+' **retained text** '+(i===99?longText:'short content.'),
+      createdAt:new Date(Date.UTC(2026,9,20,12,0,i)).toISOString()}));
     let loadingProbe = 0;
     window.holdTranscriptTasks = false;window.transcriptTasks=[];
     const nativePostTask=window.scheduler.postTask.bind(window.scheduler);
@@ -254,7 +262,7 @@ test('native browser: rendered href, Open-link actions and whole-message/code co
       const [items,setItems]=React.useState([]),[showAll,setShowAll]=React.useState(reveal);
       const key='initial-transcript-'+probe;
       window.installTranscript=()=>flushSync(()=>setItems(transcriptRows));
-      window.mutateTranscript=()=>flushSync(()=>setItems(before=>[{...transcriptRows[0],id:'added',message:{...transcriptRows[0].message,id:'added',text:'Added first row'}},...before]));
+      window.mutateTranscript=()=>flushSync(()=>setItems(before=>[timelineMessage({...transcriptRows[0].message,id:'added',text:'Added first row',createdAt:'2026-10-20T11:59:59Z'}),...before]));
       window.focusTranscript=()=>flushSync(()=>setShowAll(true));
       window.transcriptData=items;
       const {focusedMessage,focusedMessageHighlightDisposer}=useConversationMessageFocusRefs();
@@ -387,6 +395,12 @@ test('native browser: rendered href, Open-link actions and whole-message/code co
   await error.waitFor({ state: 'hidden' });
 
   // Count the real unified parser in the existing mounted browser harness.
+  const memoApiRequests = [];
+  const recordMemoApi = request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith('/api/')) memoApiRequests.push(request.method() + ' ' + path);
+  };
+  page.on('request',recordMemoApi);
   await page.evaluate(()=>window.mountMarkdownMemo());
   const memo = page.getByRole('region',{name:'Memo timeline',exact:true}), collaboration = page.getByRole('region',{name:'Memo collaboration',exact:true});
   await memo.getByRole('button',{name:/^Open Agent Build-Coordinator/u}).waitFor();
@@ -401,24 +415,29 @@ test('native browser: rendered href, Open-link actions and whole-message/code co
   t.diagnostic('Mounted parser calls: initial='+initialParses+', after receipt/health='+await parses());
   await memo.getByRole('button',{name:/^Open Agent Build-Coordinator/u}).click();assert.equal((await page.evaluate(()=>window.memoOpened)).id,agentId);
   const previous=await parses();
-  await patchMemo({bindings:[{...mentions[0],currentHandle:'Renamed-Builder',currentTitle:'Renamed Builder',available:true}]});
+  await patchMemo({bindings:[{...memoBindings[0],currentHandle:'Renamed-Builder',currentTitle:'Renamed Builder',available:true}]});
   assert((await parses())>previous,'A meaningful mention rename must re-render Markdown');
-  await memo.getByRole('button',{name:/^Open agent Renamed-Builder/u}).waitFor();
-  await patchMemo({navigation:1});await memo.getByRole('button',{name:/^Open agent Renamed-Builder/u}).click();
+  await memo.getByRole('button',{name:/^Open Agent Renamed-Builder/u}).waitFor();
+  await patchMemo({navigation:1});await memo.getByRole('button',{name:/^Open Agent Renamed-Builder/u}).click();
   assert.deepEqual(await page.evaluate(()=>window.memoOpened),{id:agentId,revision:1},'Navigation uses the current callback');
-  await patchMemo({bindings:[{...mentions[0],currentHandle:'Renamed-Builder',currentTitle:'Renamed Builder',available:false}]});
-  assert.equal(await collaboration.getByRole('button',{name:/^Open agent/u}).count(),0,'Unavailable collaboration bindings must not retain an old clickable target');
+  assert.equal(await collaboration.getByRole('button',{name:/^Open Agent Original-Builder/u}).count(),1,'The available collaboration mention opens its Agent');
+  await patchMemo({bindings:[{...memoBindings[0],currentHandle:'Renamed-Builder',currentTitle:'Renamed Builder',available:false}]});
+  assert.equal(await collaboration.getByRole('button',{name:/^Open Agent/u}).count(),0,'Unavailable collaboration bindings must not retain an old clickable target');
   const file = memo.getByRole('link',{name:'working file',exact:true});
   const beforeOwner=await file.getAttribute('href');assert(beforeOwner.includes(agentId));
   await patchMemo({ownerAgent:undefined,ownerChat:'next-chat'});
   const afterOwner=await file.getAttribute('href');assert.notEqual(afterOwner,beforeOwner);assert(afterOwner.includes('next-chat'));
   await patchMemo({ownerAgent:agentId,ownerChat:'fixture-chat',activeRun:'fixture-run'});
-  const appLink=memo.getByRole('link',{name:'Open link to 127.0.0.1:3000',exact:true});
+  const appLink=memo.getByRole('link',{name:'Open Link To 127.0.0.1:3000',exact:true});
   await appLink.click();const appDialog=page.getByRole('dialog',{name:'Open Link',exact:true});await appDialog.waitFor();
   assert.equal(await appDialog.getByRole('button',{name:'Open Live App Preview',exact:true}).count(),1);await appDialog.getByRole('button',{name:'Cancel',exact:true}).click();await appDialog.waitFor({state:'hidden'});
   await patchMemo({activeRun:undefined});await appLink.click();await appDialog.waitFor();
   assert.equal(await appDialog.getByRole('button',{name:'Open Live App Preview',exact:true}).count(),0,'A stopped or replaced Run must not retain its old preview grant');
   await appDialog.getByRole('button',{name:'Cancel',exact:true}).click();assert.deepEqual(pageErrors,[]);
+
+  page.off('request',recordMemoApi);
+  assert.deepEqual(memoApiRequests, [],'Memo navigation uses the existing binding and callback without fetching an Agent');
+  t.diagnostic('Memo routed original and renamed handles to the exact canonical Agent; no API requests');
 
   // Start the cold transcript phase without earlier dialog, focus, selection or clipboard state.
   await page.context().close();
@@ -641,7 +660,7 @@ test('Agent package copy retains deferred clipboard transfer and downloads have 
   await actions.downloadAgentPackage('full', true);
   assert.deepEqual(links, [{ download: 'Original-true-full.json' }]);
   assert.equal(notices[2].message, 'Download started'); assert.equal(notices[2].persistent, undefined);
-  assert.deepEqual(requests.map(args => args.map(value => Array.isArray(value) ? Array.from(value) : value)), [['agent-a', 'full', true, [], false, false, undefined, undefined], ['agent-a', 'template', false, [], false, false, undefined, undefined], ['agent-a', 'Original-true-full.json', 'full', true, [], false, false, undefined, undefined]]);
+  assert.deepEqual(requests.map(args => args.map(value => Array.isArray(value) ? Array.from(value) : typeof value === 'function' ? typeof value : value)), [['agent-a', 'full', true, [], false, false, undefined, undefined, false, 'function'], ['agent-a', 'template', false, [], false, false, undefined, undefined, false, 'function'], ['agent-a', 'Original-true-full.json', 'full', true, [], false, false, undefined, undefined, false]]);
 });
 
 test('Agent provider commands keep meaningful output and errors in their existing owner', async () => {

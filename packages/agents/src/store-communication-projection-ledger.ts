@@ -1,4 +1,5 @@
 import type { ProjectionProgress } from "./projection-checkpoint.js";
+import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { communicationRecipientQuery } from "./communication-recipient-query.js";
@@ -493,42 +494,57 @@ export class AgentCommunicationProjectionLedger {
 
   /** Verify that canonical events and their projections agree. */
   reconcileCommunicationEvents(projectId: string): CommunicationReconciliationReport {
-    // One synchronous pass shares current room metadata; nothing survives the pass.
+    const steps = this.communicationReconciliationSteps(projectId);
+    for (;;) {
+      const next = steps.next();
+      if (next.done) return next.value;
+    }
+  }
+
+  *communicationReconciliationSteps(projectId: string): Generator<void, CommunicationReconciliationReport> {
     const conversations = new Map<string, ConversationDto | undefined>();
     const getConversation = (id: string): ConversationDto | undefined => {
       if (!conversations.has(id)) conversations.set(id, this.getConversation(id));
       return conversations.get(id);
     };
-    const allCanonical = this.readCommunicationEvents(projectId);
-    const canonical = allCanonical.filter((event) =>
-      !event.conversationId || Boolean(getConversation(event.conversationId)));
-    const canonicalIds = new Set(canonical.map((event) => event.eventId));
-    const projections = this.readCommunicationProjections(projectId, getConversation);
-    const counts = new Map<string, number>();
-    for (const projection of projections) counts.set(projection.eventId, (counts.get(projection.eventId) ?? 0) + 1);
-    const tupleCounts = new Map<string, number>();
-    for (const projection of projections) {
-      const key = `${projection.eventId}\u0000${projection.surface}\u0000${projection.projectionKey}`;
-      tupleCounts.set(key, (tupleCounts.get(key) ?? 0) + 1);
+    const canonicalById = new Map<string, CommunicationEvent>();
+    const canonicalIds = new Set<string>();
+    const canonicalOrder: string[] = [];
+    for (const event of this.readCommunicationEvents(projectId)) {
+      canonicalById.set(event.eventId, event);
+      if (!event.conversationId || getConversation(event.conversationId)) {
+        canonicalIds.add(event.eventId);
+        canonicalOrder.push(event.eventId);
+      }
+      yield;
     }
-    const missingProjectionEventIds = canonical
-      .filter((event) => !counts.has(event.eventId)).map((event) => event.eventId);
-    const duplicateProjectionEventIds = [...new Set(projections
-      .filter((projection) => (tupleCounts.get(`${projection.eventId}\u0000${projection.surface}\u0000${projection.projectionKey}`) ?? 0) > 1)
-      .map((projection) => projection.eventId))];
-    const orphanProjectionEventIds = [...counts.keys()].filter((id) => !canonicalIds.has(id));
-    const missingProjectionMetadataEventIds = [...new Set(projections
-      .filter((projection) => (projection.surface === "conversation" || projection.surface === "collaboration_view" || projection.surface === "direct_agent_audit") && !projection.message)
-      .map((projection) => projection.eventId))];
-    // Deleted rooms are intentionally absent from active projections, but their
-    // append-only communication and runtime records remain valid historical
-    // evidence rather than becoming orphans.
-    const canonicalById = new Map(allCanonical.map((event) => [event.eventId, event]));
-    const runtimeRows = this.client.prepare(`
-      SELECT payload_json FROM runtime_communications WHERE project_id = ? ORDER BY id
-    `).all(projectId) as Array<{ payload_json: string }>;
+    let linkedProjections = 0;
+    const projectedIds = new Set<string>();
+    const tuples = new Set<string>();
+    const duplicateProjectionEventIds = new Set<string>();
+    const orphanProjectionEventIds = new Set<string>();
+    const missingProjectionMetadataEventIds = new Set<string>();
+    for (const projection of this.projectionIndex(projectId).projections) {
+      yield;
+      if (!this.communicationProjectionAllowed(projectId, projection, getConversation)) continue;
+      linkedProjections++;
+      projectedIds.add(projection.eventId);
+      if (!canonicalIds.has(projection.eventId)) orphanProjectionEventIds.add(projection.eventId);
+      const tuple = `${projection.eventId}\u0000${projection.surface}\u0000${projection.projectionKey}`;
+      if (tuples.has(tuple)) duplicateProjectionEventIds.add(projection.eventId);
+      tuples.add(tuple);
+      if ((projection.surface === "conversation" || projection.surface === "collaboration_view" ||
+           projection.surface === "direct_agent_audit") && !projection.message) {
+        missingProjectionMetadataEventIds.add(projection.eventId);
+      }
+    }
+    const missingProjectionEventIds: string[] = [];
+    for (const id of canonicalOrder) {
+      if (!projectedIds.has(id)) missingProjectionEventIds.push(id);
+      yield;
+    }
     const orphanRuntimeCommunicationEventIds: string[] = [];
-    const runtimePayloadConflicts: CommunicationReconciliationReport["runtimePayloadConflicts"] = [];
+    const conflicts: Array<CommunicationReconciliationReport["runtimePayloadConflicts"][number] & { rowIdBytes: Buffer }> = [];
     const stable = (value: unknown): unknown => Array.isArray(value)
       ? value.map(stable)
       : value && typeof value === "object"
@@ -559,7 +575,8 @@ export class AgentCommunicationProjectionLedger {
     const digest = (value: Record<string, unknown>) => createHash("sha256")
       .update(JSON.stringify(stable(comparableRuntimePayload(value))))
       .digest("hex");
-    for (const row of runtimeRows) {
+    for (const row of this.reconciliationRuntimeRows(projectId)) {
+      yield;
       const payload = JSON.parse(row.payload_json) as unknown;
       if (!payload || typeof payload !== "object") continue;
       const root = payload as Record<string, unknown>;
@@ -574,35 +591,71 @@ export class AgentCommunicationProjectionLedger {
       }
       const canonicalHash = digest(expected as unknown as Record<string, unknown>);
       const runtimeHash = digest(candidate);
-      if (canonicalHash !== runtimeHash) runtimePayloadConflicts.push({
+      if (canonicalHash !== runtimeHash) conflicts.push({
+        rowIdBytes: Buffer.from(row.id, "utf8"),
         eventId: candidate.eventId,
         canonicalHash,
         runtimeHash,
       });
     }
-    const orphanRequestCommunicationEventIds = (this.client.prepare(`
-      SELECT DISTINCT communication_event_id
-      FROM coordination_requests
-      WHERE project_id = ? AND communication_event_id IS NOT NULL
-      ORDER BY communication_event_id
-    `).all(projectId) as Array<{ communication_event_id: string }>)
-      .map((row) => row.communication_event_id)
-      .filter((eventId) => !canonicalById.has(eventId));
+    // Match SQLite BINARY ordering by runtime ID, regardless of page order.
+    const runtimePayloadConflicts = conflicts.sort((a, b) => Buffer.compare(a.rowIdBytes, b.rowIdBytes))
+      .map(({ rowIdBytes: _, ...conflict }) => conflict);
+    const orphanRequestCommunicationEventIds: string[] = [];
+    for (const id of this.reconciliationRequestCommunicationIds(projectId)) {
+      if (!canonicalById.has(id)) orphanRequestCommunicationEventIds.push(id);
+      yield;
+    }
     return {
       projectId,
-      canonicalEvents: canonical.length,
-      linkedProjections: projections.length,
+      canonicalEvents: canonicalOrder.length,
+      linkedProjections,
       missingProjectionEventIds,
-      duplicateProjectionEventIds,
-      orphanProjectionEventIds,
-      missingProjectionMetadataEventIds,
+      duplicateProjectionEventIds: [...duplicateProjectionEventIds],
+      orphanProjectionEventIds: [...orphanProjectionEventIds],
+      missingProjectionMetadataEventIds: [...missingProjectionMetadataEventIds],
       orphanRuntimeCommunicationEventIds: [...new Set(orphanRuntimeCommunicationEventIds)].sort(),
       orphanRequestCommunicationEventIds,
       runtimePayloadConflicts,
-      ok: missingProjectionEventIds.length === 0 && duplicateProjectionEventIds.length === 0 &&
-        orphanProjectionEventIds.length === 0 &&
-        missingProjectionMetadataEventIds.length === 0 && orphanRuntimeCommunicationEventIds.length === 0 &&
+      ok: missingProjectionEventIds.length === 0 && duplicateProjectionEventIds.size === 0 &&
+        orphanProjectionEventIds.size === 0 &&
+        missingProjectionMetadataEventIds.size === 0 && orphanRuntimeCommunicationEventIds.length === 0 &&
         orphanRequestCommunicationEventIds.length === 0 && runtimePayloadConflicts.length === 0,
     };
+  }
+  // Materialize only one indexed page at a time. A SQLite iterator must
+  // not stay open across a yield because normal writes share this connection.
+  private *reconciliationRuntimeRows(projectId: string) {
+    type RuntimeRow = { id: string; created_at: string; payload_json: string };
+    const first = this.client.prepare(`
+      SELECT id, created_at, payload_json FROM runtime_communications
+      WHERE project_id = ? ORDER BY created_at, id LIMIT 64
+    `);
+    const next = this.client.prepare(`
+      SELECT id, created_at, payload_json FROM runtime_communications
+      WHERE project_id = ? AND (created_at, id) > (?, ?) ORDER BY created_at, id LIMIT 64
+    `);
+    for (let rows = first.all(projectId) as RuntimeRow[]; rows.length; ) {
+      yield* rows;
+      if (rows.length < 64) return;
+      const last = rows[rows.length - 1]!;
+      rows = next.all(projectId, last.created_at, last.id) as RuntimeRow[];
+    }
+  }
+
+  private *reconciliationRequestCommunicationIds(projectId: string) {
+    const statement = this.client.prepare(`
+      SELECT DISTINCT communication_event_id FROM coordination_requests
+      WHERE project_id = ? AND communication_event_id >= ? ORDER BY communication_event_id LIMIT 64
+    `).pluck();
+    const next = this.client.prepare(`
+      SELECT DISTINCT communication_event_id FROM coordination_requests
+      WHERE project_id = ? AND communication_event_id > ? ORDER BY communication_event_id LIMIT 64
+    `).pluck();
+    for (let ids = statement.all(projectId, "") as string[]; ids.length; ) {
+      yield* ids;
+      if (ids.length < 64) return;
+      ids = next.all(projectId, ids[ids.length - 1]) as string[];
+    }
   }
 }

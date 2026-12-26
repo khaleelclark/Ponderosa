@@ -8,6 +8,9 @@ const {BranchInstallationUpdateStatus,BranchDeletionStatus}=await import('../../
 const {MutationNotificationProvider}=await import('../../apps/web/src/components/MutationNotifications.tsx');
 const {PublishingEffects}=await import('../../apps/web/src/components/branches/deployment-effects.tsx');
 const renderBranchHeader=props=>renderToStaticMarkup(React.createElement(MutationNotificationProvider,null,React.createElement(BranchWorkspaceHeader,props)));
+const {WorkspaceTabBar}=await import('../../apps/web/src/components/WorkspaceFrame.tsx');
+const renderBranchTabs=(props,density='icon')=>renderToStaticMarkup(React.createElement(WorkspaceTabBar,{...BranchWorkspaceHeader(props).props.children.props.tabs,density}));
+
 
 test('Branch deletion status exposes the saved cleanup cause without implying completion',()=>{
  const pending=renderToStaticMarkup(React.createElement(BranchDeletionStatus,{}));
@@ -35,21 +38,24 @@ test('Branch package status distinguishes an actual retry, a held error, and sto
 });
 
 test('Branch header reuses ordered shared icon tabs and unpublished status without a duplicate Save',()=>{
- const html=renderBranchHeader({name:'A long workflow name',tab:'workflow',published:false,dirty:true,onTab(){},onExport(){},onUpdate(){}});
+ const props={name:'A long workflow name',tab:'workflow',published:false,dirty:true,onTab(){},onExport(){},onUpdate(){}};
+ const html=renderBranchHeader(props),tabs=renderBranchTabs(props);
+ assert.match(html,/aria-label="Workflow Views: Workflow"/);
  assert.ok(html.includes('A long workflow name'),'Selected workflow name is present');assert.ok(html.includes('aria-label="Editing"'),'Dirty indication is accessible');
  assert.ok(!/aria-label="Review &amp; publish"|SaveOutlined/.test(html),'Publication has one canvas entry point');assert.ok(html.includes('Unpublished Changes'),'Editing tooltip explains unpublished changes');
- const names=[...html.matchAll(/role="tab"[^>]*aria-label="([^"]+)"/g)].map(match=>match[1]);
+ const names=[...tabs.matchAll(/role="tab"[^>]*aria-label="([^"]+)"/g)].map(match=>match[1]);
  assert.deepEqual(names,['Workflow','Executions','Chats','Settings']);
- for(const tab of ['workflow','chats','executions','settings'])assert.ok(new RegExp(`id="branch-${tab}-tab"[^>]*aria-controls="branch-${tab}-panel"`).test(html),`Tab/panel association for ${tab}`);
- for(const tab of ['executions'])assert.ok(new RegExp(`disabled=""[^>]*id="branch-${tab}-tab"|id="branch-${tab}-tab"[^>]*disabled=""`).test(html),`Unpublished ${tab} remains disabled`);
+ for(const tab of ['workflow','chats','executions','settings'])assert.ok(new RegExp(`id="branch-${tab}-tab"[^>]*aria-controls="branch-${tab}-panel"`).test(tabs),`Tab/panel association for ${tab}`);
+ for(const tab of ['executions'])assert.ok(new RegExp(`disabled=""[^>]*id="branch-${tab}-tab"|id="branch-${tab}-tab"[^>]*disabled=""`).test(tabs),`Unpublished ${tab} remains disabled`);
  assert.ok(!/Ponderosa Branches|Build and operate|No changes to publish/.test(html),'No displaced product banner or duplicate actions');
 });
 
 test('selected nested Chat retains the owning Branch identity and guarded actions',()=>{
- const html=renderBranchHeader({name:'Owning workflow',tab:'chats',published:true,dirty:false,onTab(){},onExport(){},onUpdate(){}});
- assert.ok(html.includes('aria-label="Workflow Views"'),'Branch navigation remains reachable');assert.ok(/aria-selected="true"[^>]*>.*ChatBubbleOutline/.test(html),'Chats is the selected shared icon tab');
+ const props={name:'Owning workflow',tab:'chats',published:true,dirty:false,onTab(){},onExport(){},onUpdate(){}};
+ const html=renderBranchHeader(props),tabs=renderBranchTabs(props);
+ assert.match(html,/aria-label="Workflow Views: Chats"/,'Unmeasured navigation retains the selected view');assert.ok(/aria-selected="true"[^>]*>.*ChatBubbleOutline/.test(tabs),'Chats is the selected shared icon tab');
  for(const label of ['Owning workflow','Workflow Actions'])assert.ok(html.includes(label),'Branch owner remains visible beside its nested Chat');
- assert.equal((html.match(/role="tablist"/g)??[]).length,1,'One Branch navigation owner');
+ assert.equal((html.match(/id="branch-view-picker"/g)??[]).length,1,'One Branch navigation owner');
 });
 const {WorkspacePreferencesWriter}=await import('../../apps/web/src/workspacePreferencesWriter.ts');
 const {branchRoutePath,parseBranchRoute,branchWorkspaceRoute}=await import('../../apps/web/src/branchesRouting.ts');
@@ -654,7 +660,7 @@ function creationStorage(){removeBrowserStorage('sessionStorage',creationJournal
 async function creationActionFixture(){
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/NewChatComposer.tsx',import.meta.url),'utf8');
  const code=source.slice(source.indexOf('  const retire ='),source.indexOf('  useEffect(() => {\n    if (!creationKey')),errors=[],opened=[],invalidated=[],requests=[];
- const scope={...creationJournal,ApiRequestError,definitiveSubmissionStatus,resolveConversationEngine,owner:{product:'branches',branchId:'owner'},creationKey:'same-intent',locked:{current:false},mounted:{current:true},engines:[{id:'codex',installed:true,enabled:true,authentication:'authenticated',intakeReady:true}],setBusy(){},setRejectedOpening(){},setRetryNeeded(){},importOnCreate:{current:false},draftKey:undefined,folder:undefined,setError:value=>errors.push(value),queryKeys:{projects:{all:['projects']},workspaceDirectory:{all:['directory']}},queryClient:{invalidateQueries:async value=>invalidated.push(value.queryKey)},onCreated:(projectId,id)=>opened.push({projectId,id}),submitCreationAttempt:async attempt=>{requests.push(attempt);return {id:'created',projectId:'project'}}};
+ const scope={...creationJournal,ApiRequestError,definitiveSubmissionStatus,resolveConversationEngine,owner:{product:'branches',branchId:'owner'},creationKey:'same-intent',browserAllowed:true,browserOff:false,setBrowserRecovery(){},locked:{current:false},mounted:{current:true},engines:[{id:'codex',installed:true,enabled:true,authentication:'authenticated',intakeReady:true}],setBusy(){},setRejectedOpening(){},setRetryNeeded(){},importOnCreate:{current:false},draftKey:undefined,folder:undefined,setError:value=>errors.push(value),queryKeys:{projects:{all:['projects']},workspaceDirectory:{all:['directory']}},queryClient:{invalidateQueries:async value=>invalidated.push(value.queryKey)},onCreated:(projectId,id)=>opened.push({projectId,id}),submitCreationAttempt:async attempt=>{requests.push(attempt);return {id:'created',projectId:'project'}}};
  vm.runInNewContext(ts.transpileModule(code+'\nglobalThis.create=create;',{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,scope);return {scope,errors,opened,invalidated,requests};
 }
 
@@ -669,6 +675,20 @@ test('creation journal scopes Branch identities, retains ordinary legacy attempt
 test('creation transport sends exact payload/key through its persisted Branch or ordinary owner',async()=>{
  const original=globalThis.window,fetch=globalThis.fetch,calls=[];globalThis.window={location:{pathname:'/branches'}};globalThis.fetch=async(url,init)=>{calls.push({url,...init});return new Response(JSON.stringify({id:'created',projectId:'project'}),{headers:{'content-type':'application/json'}})};
  try{const input={label:'New Chat',defaultEngine:'codex'};await creationJournal.submitCreationAttempt({key:'branch-intent',input,owner:{product:'branches',branchId:'owner/encoded'}});assert.equal(calls[0].url,'/api/branches/owner%2Fencoded/chats');assert.equal(new Headers(calls[0].headers).get('idempotency-key'),'branch-intent');assert.equal(calls[0].body,JSON.stringify(input));window.location.pathname='/home';await creationJournal.submitCreationAttempt({key:'ordinary-intent',input});assert.equal(calls[1].url,'/api/chats');assert.equal(new Headers(calls[1].headers).get('idempotency-key'),'ordinary-intent');}finally{globalThis.window=original;globalThis.fetch=fetch;}
+});
+
+test('installation-disabled browser requests cannot create a Chat or retry a browser continuation',async()=>{
+ const original=globalThis.window,storage=creationStorage();globalThis.window={sessionStorage:storage};
+ try{
+  const f=await creationActionFixture();f.scope.browserAllowed=false;f.scope.browserOff=true;
+  await f.scope.create(undefined,{initialAction:'browser'});
+  assert.equal(f.requests.length,0);assert.equal(creationJournal.readCreationAttempts().length,0);
+  f.scope.owner=undefined;
+  const attempt={key:'same-intent',input:{label:'New Chat',defaultEngine:'codex'},continuation:{initialAction:'browser'}};
+  storage.value=JSON.stringify([attempt]);
+  await f.scope.create();
+  assert.equal(f.requests.length,0);assert.deepEqual(creationJournal.readCreationAttempts(),[attempt]);
+ }finally{globalThis.window=original;}
 });
 
 test('single-flight creation preserves exact retries through response loss, reload and changed engine defaults',async()=>{
@@ -723,7 +743,7 @@ test('a stale Branch panel cannot start creation for a new selection or read-onl
 });
 
 // Exercise the real BranchChats props/closures while controlling only hook scheduling and transport.
-async function chatDropdownFixture({viewportWidth=1365}={}){
+async function chatDropdownFixture({viewportWidth=1365,managedBrowserEnabled}={}){
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/branches/BranchChats.tsx',import.meta.url),'utf8');
  const cells=[],queries=[],requests=[],navigations=[];let cursor=0;
  const state=initial=>{const i=cursor++;cells[i]??={value:typeof initial==='function'?initial():initial};return[cells[i].value,next=>{cells[i].value=typeof next==='function'?next(cells[i].value):next}];};
@@ -732,15 +752,17 @@ async function chatDropdownFixture({viewportWidth=1365}={}){
  }},{get:(target,key)=>target[key]??String(key)});
  const selected={id:'selected-outside-page',title:'Selected Chat',branchId:'owner',projectId:'p'},rows=[{...selected,id:'one',title:'Duplicate'},{...selected,id:'two',title:'Duplicate'},{...selected,id:'three',title:'Unique'}];
  const page={data:{pages:[{items:rows}]},isSuccess:true,hasNextPage:true,fetchNextPage:()=>requests.push('next'),refetch:()=>requests.push('retry')},search={...page,data:{pages:[{items:[]}]}};
+ const ownerRead={data:selected},agentRead={},projectRead={data:{id:'p',name:'Fixture project',hostPath:'/synthetic/project'}};
+ const browserContext=await import('../../apps/web/src/components/ProjectBrowserContext.tsx');
  const queryClient={invalidateQueries:async()=>{}},exports={},imports={
   react,'react/jsx-runtime':await import('react/jsx-runtime'),'@mui/material':mui,
   '../../workspaceAvailability':await import('../../apps/web/src/workspaceAvailability.ts'),
   '@tanstack/react-query':{useQueryClient:()=>queryClient,useQuery:options=>options.queryKey[0]==='branch-chat-owner'?{data:selected}:options.queryKey[0]==='project'?{data:{id:'p',name:'Fixture project',hostPath:'/synthetic/project'}}:{},useInfiniteQuery:options=>{queries.push(options);return options.queryKey.includes('search')?search:page}},
   '../ResourceSettingsContext':await import('../../apps/web/src/components/ResourceSettingsContext.tsx'),
   '../WorkspaceReadOnlyContext':await import('../../apps/web/src/components/WorkspaceReadOnlyContext.tsx'),
-  '../ProjectBrowserContext':await import('../../apps/web/src/components/ProjectBrowserContext.tsx'),
+  '../ProjectBrowserContext':{...browserContext,useManagedBrowserOff:value=>value===false},
   '../PrimaryHeaderActions':await import('../../apps/web/src/components/PrimaryHeaderActions.tsx'),'../ProjectShell':{ProjectShell:'ProjectShell'},
-  '../../hooks/queries':{useWorkspacePreferences:()=>({data:{}}),useWorkspacePreferencesWriter:()=>({}),useNotificationProjection:()=>({data:{conversations:{}}}),useRoutedAgent:()=>({}),useBranchChatOwner:()=>({data:selected}),useRoutedProject:()=>({data:{id:"p",name:"Fixture project",hostPath:"/synthetic/project"}})},'./BranchNavigation':{useBranchNavigationGuard:()=>()=>true,useBranchDraftGuard(){}},
+  '../../hooks/queries':{useWorkspacePreferences:()=>({data:{managedBrowserEnabled}}),useWorkspacePreferencesWriter:()=>({}),useNotificationProjection:()=>({data:{conversations:{}}}),useRoutedAgent:()=>agentRead,useBranchChatOwner:()=>ownerRead,useRoutedProject:()=>projectRead},'./BranchNavigation':{useBranchNavigationGuard:()=>()=>true,useBranchDraftGuard(){}},
   '../chatCreationAttempts':{readCreationAttempts:()=>[],sameCreationOwner:()=>false},'../../clientId':{createClientId:()=> 'intent'},'../../collections':await import('../../apps/web/src/collections.ts'),
   '../../api/types':{ApiRequestError},'../../api/real':{requestCollectionPage:path=>requests.push(path)},'../../workspaceRecency':{markWorkspaceResourceUsed:async()=>{}}
  };
@@ -748,8 +770,38 @@ async function chatDropdownFixture({viewportWidth=1365}={}){
  const props={branchId:'owner',branchRoute:{branchId:'owner',tab:'chats',chatId:selected.id},engines:[],onNavigate:next=>{navigations.push(next);return true}},walk=node=>Array.isArray(node)?node.flatMap(walk):React.isValidElement(node)?[node,...walk(node.props.children),...walk(node.props.action),...walk(node.props.conversationTitleControl),...walk(node.props.slotProps?.paper?.footer)]:[];
  let nodes;const render=()=>{cursor=0;queries.length=0;nodes=walk(exports.BranchChats(props));};render();
  const control=()=>nodes.find(n=>n.type==='Autocomplete').props;
- return{page,search,selected,rows,props,queries,requests,navigations,render,control,readError:resource=>nodes.find(n=>n.type==='WorkspaceQueryError'&&n.props.read.resource===resource)?.props.read,workspace:()=>nodes.find(n=>n.type==='ProjectShell').props,button:label=>nodes.find(n=>n.type==='Button'&&n.props.children===label).props};
+ return{page,search,selected,rows,props,ownerRead,agentRead,projectRead,queries,requests,navigations,render,control,browser:()=>nodes.find(n=>n.type===browserContext.ProjectBrowserContext.Provider)?.props.value,readError:resource=>nodes.find(n=>n.type==='WorkspaceQueryError'&&n.props.read.resource===resource)?.props.read,workspace:()=>nodes.find(n=>n.type==='ProjectShell')?.props,button:label=>nodes.find(n=>n.type==='Button'&&n.props.children===label).props};
 }
+
+test('linked Chat keeps exact cached ownership for transient reads and still fences definitive failures',async()=>{
+ const f=await chatDropdownFixture({managedBrowserEnabled:false});
+ f.props.standalone=true;
+ f.props.branchRoute.workspace={kind:'agent',agentId:'agent',projectId:'p'};
+ f.agentRead.data={agent:{id:'agent',projectId:'p',conversationId:f.selected.id}};
+ const transient=new ApiRequestError(502,'Proxy unavailable');
+ for(const query of [f.ownerRead,f.agentRead,f.projectRead])Object.assign(query,{isError:true,error:transient});
+ f.render();
+ assert.equal(f.workspace()?.route.agentId,'agent');
+ const browser=f.browser();
+ assert.equal(browser.managedBrowserOff,true);
+ browser.open('https://example.invalid/');
+ browser.openAgent('agent','run');
+ assert.deepEqual(f.navigations,[],'Neither Browser callback may navigate while installation policy is off');
+ for(const query of [f.ownerRead,f.agentRead,f.projectRead]){
+  query.error=new ApiRequestError(403,'Access denied');
+  f.render();
+  assert.equal(f.workspace(),undefined,'Definitive authority failure cannot reuse the cached owner');
+  query.error=transient;
+ }
+ const agent=f.agentRead.data.agent;
+ for(const [owner,key,value] of [[f.ownerRead.data,'id','foreign-chat'],[f.ownerRead.data,'branchId','foreign-branch'],[f.ownerRead.data,'executionId','foreign-execution'],[f.ownerRead.data,'projectId','foreign-project'],[agent,'projectId','foreign-project'],[agent,'conversationId','foreign-chat']]){
+  const original=owner[key];
+  owner[key]=value;
+  f.render();
+  assert.equal(f.workspace(),undefined,`Transient failure cannot admit a different ${key}`);
+  owner[key]=original;
+ }
+});
 
 test('Chat dropdown retains an unloaded selected owner, uses server search and disambiguates only duplicate names',async()=>{
  const f=await chatDropdownFixture(),a=f.control();assert.equal(a.value.id,f.selected.id);assert.equal(a.inputValue,'Selected Chat');assert.equal(a.options.some(c=>c.id===f.selected.id),false);
@@ -917,12 +969,12 @@ test('an external publication cannot unmount and erase an open workflow Rename d
 
 test('Branch execution status distinguishes confirmed zero, active, unresolved and failed cached counts',()=>{
  const props={name:'Workflow status owner',tab:'workflow',published:true,dirty:true,onTab(){},onExport(){},onUpdate(){},onRename(){}};
- const render=extra=>renderBranchHeader({...props,...extra});
+ const render=extra=>renderBranchHeader({...props,...extra})+renderBranchTabs({...props,...extra});
  for(const [extra,label] of [[{runCounts:{running:0,waiting:0,queued:0,retrying:0,stopping:0,needsAttention:0}},'0 Running'],[{runCounts:{running:4,waiting:1,queued:2,retrying:0,stopping:0,needsAttention:0}},'4 Running · 2 Queued · 1 Waiting'],[{},'Run status loading…'],[{executionsUnavailable:true},'Run status unavailable']]){
   const html=render(extra);assert.ok(html.includes(`aria-description="${label}"`));assert.ok(html.includes('aria-label="Editing"'),'Execution state and unpublished draft remain independently visible');
   if(extra.executionsUnavailable)assert.ok(!html.includes('0 Running'),'An unavailable count is not confirmed idle');
  }
- const nested=renderBranchHeader({...props,tab:'chats',runCounts:{running:4,waiting:1,queued:2,retrying:0,stopping:0,needsAttention:0}});
+ const nested=renderBranchTabs({...props,tab:'chats',runCounts:{running:4,waiting:1,queued:2,retrying:0,stopping:0,needsAttention:0}});
  assert.ok(nested.includes('4 Running · 2 Queued · 1 Waiting'),'The retained outer Branch header keeps its own execution status in Chats');
 });
 
@@ -1041,7 +1093,7 @@ test('scoped header usage stays with the nested owner across outer remounts and 
  removeLater();assert.equal(active(),outer);removeOuter();assert.equal(active(),undefined,'The existing fallback can take over');
  const compactTrigger=()=>null,removeCompact=scopedRegister(nested,0,compactTrigger);active();assert.equal(scope.activeRegistration.renderTrigger,compactTrigger,'The same scoped registration carries the existing usage renderer');removeCompact();
  assert.ok(!source.includes('createPortal(notifications,'),'The shared usage owner no longer has a duplicate notification slot');
- let feedback;function findFeedback(node){if(ts.isJsxExpression(node)&&node.expression?.getText(ast).includes('createPortal(workspaceStatus,'))feedback=node.expression.getText(ast);ts.forEachChild(node,findFeedback)}findFeedback(provider);scope.workspaceStatus='Connection/recovery notice';scope.fallbackOutlet=outer;scope.createPortal=(child,target)=>({child,target});active();assert.ok(execute(feedback),'Compact presentation retains connection and uncertain-creation recovery notices');
+ let feedback;function findFeedback(node){if(ts.isJsxExpression(node)&&node.expression?.getText(ast).includes('createPortal(creationRecovery,'))feedback=node.expression.getText(ast);ts.forEachChild(node,findFeedback)}findFeedback(provider);scope.creationRecovery='Recover Earlier Chat';scope.fallbackOutlet=outer;scope.createPortal=(child,target)=>({child,target});active();assert.ok(execute(feedback),'Compact presentation retains uncertain-creation recovery');
 
 
 });
@@ -1200,7 +1252,7 @@ test('pending actual advanced Apply survives publication retry without a new edi
 test('Editing label has the Unpublished Changes tooltip and disappears at every clean baseline',()=>{
  const props={name:'Workflow',tab:'workflow',published:true,dirty:true,runCounts:{running:2,waiting:0,queued:0,retrying:0,stopping:0,needsAttention:0},onTab(){},onExport(){},onUpdate(){}};
  const dirty=renderBranchHeader(props);
- assert.ok(/tabindex="0"[^>]*aria-label="Editing"/.test(dirty));assert.ok(dirty.includes('Unpublished Changes'));assert.ok(dirty.includes('>Editing</span>'));assert.ok(dirty.includes('aria-description="2 Running"'));assert.ok(!dirty.includes('aria-label="Review &amp; publish"'));
+ assert.ok(/tabindex="0"[^>]*aria-label="Editing"/.test(dirty));assert.ok(dirty.includes('Unpublished Changes'));assert.ok(dirty.includes('>Editing</span>'));assert.ok(renderBranchTabs(props).includes('aria-description="2 Running"'));assert.ok(!dirty.includes('aria-label="Review &amp; publish"'));
  const clean=renderBranchHeader({...props,dirty:false});assert.ok(!clean.includes('aria-label="Editing"'));assert.ok(!clean.includes('Unpublished Changes'));
  const initial=renderBranchHeader({...props,dirty:false,published:false});assert.ok(!initial.includes('aria-label="Editing"'));assert.ok(!initial.includes('Unpublished Changes'));assert.ok(!initial.includes('>Editing</span>'));
 });
@@ -1222,7 +1274,7 @@ test('compact execution count preserves full meaning and uses Ponderosa’s shar
  const reference=svg(renderToStaticMarkup(React.createElement(SidebarActivityBadge)));assert.ok(reference);
  const base={name:'Workflow',tab:'workflow',published:true,dirty:false,onTab(){},onExport(){},onUpdate(){},onRename(){}};
  for(const [props,label,visible] of [[{runCounts:{running:0,waiting:0,queued:0,retrying:0,stopping:0,needsAttention:0}},'0 Running','0'],[{runCounts:{running:12,waiting:3,queued:4,retrying:0,stopping:0,needsAttention:0}},'12 Running · 4 Queued · 3 Waiting','12 / 7'],[{},'Run status loading…','…'],[{executionsUnavailable:true},'Run status unavailable','!']]){
-  const html=renderBranchHeader({...base,...props});
+  const html=renderBranchTabs({...base,...props});
   assert.ok(html.includes(`aria-description="${label}"`));
   const tab=BranchWorkspaceHeader({...base,...props}).props.children.props.tabs.items.find(item=>item.value==='executions');
   const executionCircle=tab.icon.props.children.props.children[1];
@@ -1247,12 +1299,14 @@ test('Chat menu actions receive the persistent menu button and ignore closed or 
 
 test('collapsed Chat reuses its actions and usage callback while audit-only menus remain read-only',async()=>{
  const fs=await import('node:fs/promises'),vm=await import('node:vm'),ts=await import('typescript'),source=await fs.readFile(new URL('../../apps/web/src/components/ConversationView.parts.tsx',import.meta.url),'utf8'),ast=ts.createSourceFile('chat.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
- let renderer;function find(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='renderCollapsedMenu')renderer=node.initializer.getText(ast);ts.forEachChild(node,find)}find(ast);assert.ok(renderer);
- const calls=[],scope={React,Stack:()=>null,useCallback:fn=>fn,ChatOverflowMenu:()=>null,DataUsageOutlinedIcon:()=>null,LanguageIcon:()=>null,menuLabel:'Chat Settings And Actions',transcriptMarkdown:'kept transcript',transcriptTitle:'Chat',transcriptFileName:value=>value+'.md',auditOnly:false,actionsDisabled:false,chatActions:[{label:'Chat Settings',onSelect(){}}],onAction:action=>calls.push(action)};
- scope.browserAction=React.createElement('button',{onClick:()=>scope.onAction('browser')},'Browser');
- const read=()=>vm.runInNewContext(ts.transpile(renderer,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope),open=anchor=>calls.push(anchor),button={isConnected:true};let menu=read()(open).props.children[2];assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Chat Settings','Provider Usage','Browser']);menu.props.actions[1].onSelect(button);menu.props.actions[2].onSelect(button);assert.deepEqual(calls,[button,'browser']);assert.equal(menu.props.showExports,true);
- const full=React.createElement('button',null,'Full usage'),wide=read()(open,full);assert.equal(wide.props.children[0],full);assert.equal(wide.props.children[1],scope.browserAction,'Wide collapsed and expanded Chat reuse the same Browser action');assert.deepEqual(Array.from(wide.props.children[2].props.actions,action=>action.label),['Chat Settings'],'Roomy inline actions are not duplicated in the menu');
- scope.auditOnly=true;menu=read()(open).props.children[2];assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Provider Usage']);assert.equal(menu.props.showExports,false,'Execution inspection exposes neither Browser, mutation nor export actions');const readOnlyWide=read()(open,full);assert.equal(readOnlyWide.props.children[0],full);assert.equal(readOnlyWide.props.children[1],null);assert.equal(readOnlyWide.props.children[2],null,'Roomy read-only views do not expose an empty or mutating menu');
+ let renderer;function find(node){if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='renderCompactMenu')renderer=node.initializer.getText(ast);ts.forEachChild(node,find)}find(ast);assert.ok(renderer);
+ const calls=[],scope={React,ChatOverflowMenu:()=>null,DataUsageOutlinedIcon:()=>null,LanguageIcon:()=>null,menuLabel:'Chat Settings And Actions',transcriptMarkdown:'kept transcript',transcriptTitle:'Chat',title:'Chat',transcriptFileName:value=>value+'.md',auditOnly:false,actionsDisabled:false,showBrowserAction:true,chatActions:[{label:'Chat Settings',onSelect:()=>calls.push('settings')}],onAction:action=>calls.push(action)};
+ const read=()=>vm.runInNewContext(ts.transpile(renderer,{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}),scope),open=anchor=>calls.push(anchor),button={isConnected:true};let menu=read()(open);
+ assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Open Browser','Chat Settings','Provider Usage']);for(const action of menu.props.actions)action.onSelect(button);
+ assert.deepEqual(calls,['browser','settings',button]);assert.equal(menu.props.showExports,true);
+ scope.actionsDisabled=true;assert.equal(read()(open).props.actions[0].disabled,true,'Browser stays disabled when Chat actions are guarded');
+ scope.showBrowserAction=false;menu=read()(open);assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Chat Settings','Provider Usage']);assert.equal(menu.props.showExports,true);
+ scope.auditOnly=true;menu=read()(open);assert.deepEqual(Array.from(menu.props.actions,action=>action.label),['Provider Usage']);assert.equal(menu.props.showExports,false,'Execution inspection exposes neither Browser, mutation nor export actions');
 });
 
 
@@ -1838,9 +1892,10 @@ test('shared confirmation fences async submissions until settlement without trap
 
 
 test('shared Browser voice settings use a section heading without skipping levels',async()=>{
- const {BrowserVoiceSettings}=await import('../../apps/web/src/components/speech/BrowserVoiceSettings.tsx');
- const html=renderToStaticMarkup(React.createElement(BrowserVoiceSettings,{preferences:{speech:{speed:1}},onPreferences(){}}));
- assert.match(html,/<h2[^>]*>Browser Voice<\/h2>/);
+ const {readFile}=await import('node:fs/promises');
+ const source=await readFile(new URL('../../apps/web/src/components/WorkspaceSettingsView.tsx',import.meta.url),'utf8');
+ assert.match(source,/<SettingsGroup title="Voice & Audio"[^>]*>\s*<BrowserVoiceSettings\b/);
+ assert.match(source,/<Typography[^>]*component="h2"[^>]*>\s*\{title\}/);
 });
 
 test('shared permission Settings expose durable before/after audit records for both products',async()=>{

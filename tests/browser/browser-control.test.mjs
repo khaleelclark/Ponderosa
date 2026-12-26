@@ -11,6 +11,16 @@ import {BrowserObservationBuffer} from '../../apps/server/dist/browser-observati
 import {chatBrowserOwnerId} from '../../packages/core/dist/index.js';
 import {createProviderDynamicToolHandler} from '../../apps/server/dist/routes/provider-dynamic-tool-handler.js';
 
+test('managed browser off refuses stale native tool names before route dispatch', async () => {
+  const handler = createProviderDynamicToolHandler({ inject() { assert.fail('disabled tool dispatched'); } },
+    [], 'fixture-run', undefined, true);
+  const result = await handler({ name: 'ponderosa_browser_open', id: 'stale-call', arguments: {} });
+  assert.equal(result.success, false);
+  assert.deepEqual(JSON.parse(result.text), {
+    statusCode: 503, code: 'managed_browser_disabled', error: 'Managed browsing is disabled on this installation.',
+  });
+});
+
 test('browser screenshot forwards the PNG as an image and keeps the artifact receipt in text', async () => {
   const name='ponderosa_browser_screenshot';
   const png=Buffer.from('89504e470d0a1a0a','hex');
@@ -635,4 +645,109 @@ test('operator exact close cleans only the matching disposable Chat browser with
   assert.equal(drivers[2].closed, false);
   assert.equal(grants.has(target.agentId), false);
   assert.equal(drivers.length, 3);
+});
+
+test('retained Agent browser bearer is fenced before a Decision, grant or transport call when managed browsing is off', { timeout: 30_000 }, async t => {
+  const { default: Fastify } = await import('../../apps/server/node_modules/fastify/fastify.js');
+  const { AgentStore, WorkspaceStore } = await import('../../packages/agents/dist/index.js');
+  const { createBrowserAuthority } = await import('../../apps/server/dist/browser-authority.js');
+  const { readInstallationManagedBrowserPolicy } = await import('../../apps/server/dist/managed-browser-policy.js');
+  const { registerAgentRuntimeToolRoutes } = await import('../../apps/server/dist/routes/agent-runtime-tools.js');
+  const root = await mkdtemp(path.join(tmpdir(), 'pbr-agent-bearer-'));
+  const store = new AgentStore(root);
+  const workspace = new WorkspaceStore(root);
+  const apps = [], authorities = [];
+  t.after(async () => {
+    try {
+      for (const app of apps) await app.close();
+      for (const authority of authorities) authority.browserProfiles.close();
+      workspace.close();
+      store.close();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  const project = store.createProject({ label: 'Inert bearer fixture', hostPath: root, defaultEngine: 'codex' });
+  const chat = store.createConversation(project.id, { title: 'Inert Chat' });
+  const agent = store.createAgent(project.id, { title: 'Fixture Agent', engine: 'codex', conversationId: chat.id });
+  const chatKey = chatBrowserOwnerId(chat.id);
+  const token = 'retained-fixture-bearer';
+  const run = { runId: randomUUID(), conversationId: chat.id, messageCapability: token };
+  const capability = { agentId: agent.id, conversationId: chat.id, runId: run.runId,
+    availableToolNames: ['ponderosa_browser_open', 'ponderosa_browser_inspect', 'ponderosa_browser_close'] };
+  const chrome = { id: randomUUID(), location: 'local', status: 'ready', nextRunAgentId: agent.id, localActionUncertain: false };
+  const grants = new Map([['unrelated-chat', { agentId: 'unrelated-agent', runId: 'unrelated-run' }]]);
+  const calls = [];
+  function mount(mode) {
+    const managedBrowserPolicy = readInstallationManagedBrowserPolicy(mode);
+    const app = Fastify();
+    const authority = createBrowserAuthority({ dataDir: root, store, assets: {}, activeRuns: new Map(),
+      publish() {}, logWarn() {}, managedBrowserPolicy, assertRecoveredBeforeOpen() {}, async verifyManagedBrowserBroker() {},
+      driverFactory: async () => { calls.push('launch'); throw new Error('Inert launch refused'); } });
+    apps.push(app);
+    authorities.push(authority);
+    const { browserProfiles } = authority;
+    registerAgentRuntimeToolRoutes(app, {
+      assets: { pendingGeneratedArtifactImports: () => [] },
+      ...authority, store, workspace, publishWorkspaceSince: () => calls.push('publish Decision'),
+      agentMessageCapabilities: new Map([[token, capability]]), activeRuns: new Map([[agent.id, run]]),
+      capabilityOwnsAuthoritativeRun: (provided, active) => provided === capability && active === run,
+      projectBrowserGrants: grants, deletingProjectIds: new Set(), deletingAgentIds: new Set(), deletingConversationIds: new Set(),
+      projectBrowserScope: owner => {
+        calls.push('browser scope');
+        return { agentId: owner, projectId: project.id };
+      },
+      projectBrowserSessions: {
+        get: id => { calls.push('browser read'); return id === chatKey ? chrome : undefined; },
+        nextRunBrowser: () => undefined,
+        claimNextRun: async () => { calls.push('Chrome claim'); return true; },
+        open: async () => { calls.push('broker open'); throw new Error('Inert broker refused'); },
+      },
+    });
+    const invoke = (payload, bearer = token) => app.inject({
+      method: 'POST', url: '/api/agent-browser', headers: { authorization: `Bearer ${bearer}` }, payload,
+    });
+    return { invoke, browserProfiles };
+  }
+
+  const off = mount('off');
+  const profile = off.browserProfiles.createProfile(chatKey, 'Synthetic saved profile', project.id);
+  off.browserProfiles.promoteSavedBrowser(chatKey, profile.id);
+  const snapshot = () => ({
+    cursor: workspace.cursor(),
+    decisions: workspace.listDecisions(),
+    grants: [...grants],
+    savedAccess: off.browserProfiles.savedBrowserAccess(project.id),
+    approvalIntents: store.sqlite.prepare('SELECT * FROM saved_browser_approval_intents').all(),
+    chrome,
+  });
+  const before = structuredClone(snapshot());
+  assert.equal((await off.invoke({ operation: 'open', browser: 'saved' }, 'invalid')).statusCode, 401);
+  assert.equal((await off.invoke({ operation: 'screenshot' })).statusCode, 403);
+  capability.conversationId = 'different-chat';
+  assert.equal((await off.invoke({ operation: 'open', browser: 'saved' })).statusCode, 403);
+  capability.conversationId = chat.id;
+
+  for (const payload of [
+    { operation: 'open', browser: 'saved' }, { operation: 'open', browser: 'temporary' },
+    { operation: 'open', browser: 'chrome' }, { operation: 'open', browser: 'chrome_with_pine_fallback' },
+    { operation: 'open', browser: 'pine' }, { operation: 'inspect' }, { operation: 'close' },
+  ]) {
+    const response = await off.invoke(payload);
+    assert.equal(response.statusCode, 503, response.body);
+    assert.equal(response.json().code, 'managed_browser_disabled');
+  }
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(calls, []);
+
+  const enabled = mount('on');
+  const response = await enabled.invoke({ operation: 'open', browser: 'saved' });
+  assert.equal(response.statusCode, 202, response.body);
+  assert.equal(response.json().code, 'saved_browser_permission_pending');
+  const [decision] = workspace.listDecisions();
+  assert.equal(decision.id, response.json().decisionId);
+  assert.equal(decision.approvalScope.profileId, profile.id);
+  assert.deepEqual([...grants], before.grants);
+  assert.deepEqual(off.browserProfiles.savedBrowserAccess(project.id), []);
+  assert.ok(calls.includes('publish Decision'));
+  assert.ok(!calls.includes('Chrome claim') && !calls.includes('broker open') && !calls.includes('launch'));
 });

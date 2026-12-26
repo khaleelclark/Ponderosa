@@ -283,6 +283,7 @@ function ConversationHeader({
   onOpenProject,
   onAction,
   actionsDisabled,
+  showBrowserAction = true,
   setActiveView,
 }: {
   titleControl?: ReactNode;
@@ -295,6 +296,7 @@ function ConversationHeader({
   onOpenProject?(): void;
   onAction(action: ConversationHeaderAction): void;
   actionsDisabled?: boolean;
+  showBrowserAction?: boolean;
   setActiveView(view: ConversationDetailView): void;
 }): JSX.Element {
   const title = conversation?.title ?? "New Chat";
@@ -315,7 +317,8 @@ function ConversationHeader({
     label={menuLabel} transcriptMarkdown={transcriptMarkdown}
     transcriptFileName={transcriptFileName(transcriptTitle ?? title)} showExports={!auditOnly}
     actions={[
-      ...(!auditOnly ? [{label:"Open Browser",icon:<LanguageIcon fontSize="small"/>,disabled:actionsDisabled,onSelect:()=>onAction("browser")}, ...chatActions] : []),
+      ...(!auditOnly && showBrowserAction ? [{label:"Open Browser",icon:<LanguageIcon fontSize="small"/>,disabled:actionsDisabled,onSelect:()=>onAction("browser")}] : []),
+      ...(!auditOnly ? chatActions : []),
       ...(openUsage ? [{label:"Provider Usage",icon:<DataUsageOutlinedIcon fontSize="small"/>,onSelect:openUsage}] : []),
     ]}
   />;
@@ -333,7 +336,7 @@ function ConversationHeader({
       }
       actions={auditOnly?null:
         <>
-          {browserAction}
+          {showBrowserAction && browserAction}
           <ChatOverflowMenu
             label={`${activeView === "collaboration" ? "Team Chat" : "Chat"} Settings And Actions`}
             transcriptMarkdown={transcriptMarkdown}

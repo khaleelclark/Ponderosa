@@ -390,3 +390,151 @@ test('startup surfaces a quarantined Project and resolves the notice after verif
     assert.equal((await inbox()).some(item => item.id === notice.id && item.status === 'open'),false);
   } finally { await app?.close(); }
 });
+
+test('cold startup preserves failed delivery beside a quarantined Project across reopen', { timeout: 30_000 }, async t => {
+  const f = fixture(t);
+  const healthy = f.store.createProject({ label: 'Healthy neighbor', hostPath: f.root, defaultEngine: 'codex' });
+  const chatId = healthy.lastConversationId;
+  const agent = f.store.createAgent(healthy.id, { title: 'Healthy owner', engine: 'codex', conversationId: chatId });
+  const runtime = new CoordinationV3Store(f.store.sqlite);
+  function failDelivery(project, target, time) {
+    const event = {
+      schemaVersion: 2, eventId: randomUUID(), projectId: project.id, conversationId: project.lastConversationId,
+      sender: { kind: 'user', userId: 'local' }, intent: 'broadcast',
+      audience: { kind: 'organization', organizationId: project.id }, text: 'Synthetic retained message', createdAt: time,
+    };
+    f.store.appendCommunicationEvent(event);
+    f.store.appendConversationMessage(event.conversationId, { role: 'user', text: event.text },
+      undefined, 'main', undefined, undefined, event.eventId);
+    runtime.recordRuntimeCommunication({
+      id: event.eventId, projectId: project.id, sender: event.sender, intent: event.intent, audience: event.audience,
+      payload: { communication: event }, now: time,
+    });
+    const id = runtime.createActivation({
+      projectId: project.id, agentId: target.id, kind: 'human_message', promptClass: 'human', priority: 1,
+      scopeKey: 'conversation:' + event.conversationId, dedupeKey: event.eventId, payload: { text: event.text },
+      sourceKind: 'communication', sourceId: event.eventId, now: time,
+    });
+    f.store.appendEvent(target.id, {
+      type: 'communication_projection', communicationEventId: event.eventId, role: 'user', text: event.text,
+    });
+    f.store.sqlite.prepare("UPDATE agent_activations SET state='failed', delivery_failures=1 WHERE id=?").run(id);
+    return id;
+  }
+  const retained = [
+    failDelivery(f.project, f.agent, '2026-10-24T00:00:04.000Z'),
+    failDelivery(f.project, f.agent, '2026-10-24T00:00:03.000Z'),
+  ];
+  const healthyFailure = failDelivery(healthy, agent, '2026-10-24T00:00:05.000Z');
+  function retainRuntimePlacement(project, text, time) {
+    const event = { ...communication(f, text), projectId: project.id, conversationId: project.lastConversationId,
+      audience: { kind: 'organization', organizationId: project.id }, createdAt: time };
+    runtime.recordRuntimeCommunication({
+      id: event.eventId, projectId: project.id, sender: event.sender, intent: event.intent, audience: event.audience,
+      payload: { communication: event }, now: time,
+    });
+    return event;
+  }
+  // Runtime records are read by creation time. The healthy unfinished placement
+  // must run after the unavailable Project, not merely before the failing row.
+  const heldPlacement = retainRuntimePlacement(f.project, 'Retained unfinished placement', '2026-10-24T00:00:02.000Z');
+  const healthyPlacement = retainRuntimePlacement(healthy, 'Healthy unfinished placement', '2026-10-24T00:00:06.000Z');
+  // These are already terminal deliveries. Settle their ready-outbox hints as
+  // the scheduler normally would before the outage.
+  for (const item of runtime.claimOutbox('synthetic-settlement')) {
+    runtime.completeOutbox(item.id, 'synthetic-settlement');
+  }
+  const workspace = new WorkspaceStore(f.dataDir);
+  const decision = workspace.createDecision({
+    projectId: healthy.id, conversationId: chatId, agentId: agent.id, runId: 'synthetic-saved-run',
+    mode: 'text', question: 'Which safe action should be taken?', options: [], allowOther: true,
+    blocking: true, idempotencyKey: randomUUID(),
+  });
+  workspace.close();
+  f.store.appendEvent(f.agent.id, { type: 'text', delta: 'Retained project bytes' });
+  f.store.appendEvent(agent.id, { type: 'text', delta: 'Healthy recovered bytes' });
+  const filename = path.join(f.dataDir, 'projects', f.project.id, 'agents', f.agent.id, 'events.jsonl');
+  const healthyFile = path.join(f.dataDir, 'projects', healthy.id, 'agents', agent.id, 'events.jsonl');
+  const journal = project => path.join(f.dataDir, 'projects', project.id, 'communication-events.jsonl');
+  const heldJournalBefore = readFileSync(journal(f.project));
+  const healthyBytes = readFileSync(healthyFile);
+  const before = authorityRows(f.store);
+  // Force actual replay for the healthy Chat too.
+  f.store.sqlite.prepare('DELETE FROM events WHERE agent_id=?').run(agent.id);
+  f.close();
+  const original = readFileSync(filename);
+  appendFileSync(filename, 'interior corruption\n');
+  const quarantined = readFileSync(filename);
+  async function boot(expected, damaged) {
+    const store = f.open();
+    let app;
+    try {
+      assert.equal(Boolean(store.getProject(f.project.id)), !damaged);
+      assert.equal(store.startupProfile().recoveryIssues.some(issue => issue.projectId === f.project.id), damaged);
+      app = createServer({ dataDir: f.dataDir, store, engines: [], logger: false, startDrained: true, allowedBrowseRoots: [f.root] });
+      const recovery = Promise.withResolvers();
+      app.log = {
+        ...app.log,
+        info(details, message) {
+          if (message === 'runtime communication projection startup recovery completed') recovery.resolve(details);
+        },
+        error(details, message) {
+          if (message === 'runtime communication projection startup recovery failed') recovery.resolve({ error: details.err });
+        },
+      };
+      const address = await app.listen({ host: '127.0.0.1', port: 0 });
+      const deadline = setTimeout(() => recovery.resolve({ error: new Error('startup verification did not finish') }), 8_000);
+      const completed = await recovery.promise.finally(() => clearTimeout(deadline));
+      assert.ifError(completed.error);
+      assert.equal(completed.verifiedProjects, damaged ? 1 : 2);
+      assert.equal(completed.pendingVerificationProjects, 0);
+      assert.equal(completed.scanned, 5);
+      const placement = event => store.getProjectedConversationMessageById(event.conversationId, 'main', event.eventId);
+      assert.ok(placement(healthyPlacement), 'healthy row after the quarantined row was projected');
+      assert.equal(Boolean(placement(heldPlacement)), !damaged);
+      if (damaged) assert.deepEqual(readFileSync(journal(f.project)), heldJournalBefore);
+      async function read(route) {
+        const response = await fetch(address + route);
+        assert.equal(response.status, 200);
+        return response.json();
+      }
+      const chat = await read('/api/conversations/' + chatId);
+      assert.equal(chat.conversation.id, chatId);
+      assert.equal(chat.messages.filter(message => message.text === 'Synthetic retained message').length, 1);
+      const [savedDecision] = await read('/api/decisions?id=' + decision.id);
+      assert.equal(savedDecision?.id, decision.id);
+      assert.equal(savedDecision.status, 'pending');
+      assert.equal(savedDecision.question, decision.question);
+      const inbox = (await read('/api/notifications')).items;
+      const notices = inbox.filter(item => item.dedupeKey?.startsWith('communication-delivery:'));
+      assert.deepEqual(notices.map(item => item.dedupeKey).sort(), expected.map(id => 'communication-delivery:' + id).sort());
+      assert.equal(inbox.some(item => item.dedupeKey === 'project:' + f.project.id + ':projection-recovery' && item.status === 'open'), damaged);
+      assert.deepEqual(authorityRows(store), before);
+      assert.deepEqual(readFileSync(healthyFile), healthyBytes);
+      assert.deepEqual(readFileSync(filename), damaged ? quarantined : original);
+      t.diagnostic(JSON.stringify({ damaged, verifiedProjects: completed.verifiedProjects, scanned: completed.scanned,
+        repaired: completed.repaired, healthyPlacement: true, heldPlacement: !damaged, noticeCount: notices.length }));
+      return {
+        notices: new Map(notices.map(item => [item.dedupeKey, item.id])),
+        journals: [readFileSync(journal(f.project)), readFileSync(journal(healthy))],
+        placements: [placement(heldPlacement)?.id, placement(healthyPlacement)?.id],
+      };
+    } finally {
+      if (app) {
+        app.prepareForShutdown();
+        await app.close();
+      } else store.close();
+    }
+  }
+  const first = await boot([healthyFailure], true);
+  assert.deepEqual(await boot([healthyFailure], true), first);
+  writeFileSync(filename, original);
+  const recovered = await boot([healthyFailure, ...retained], false);
+  const healthyKey = 'communication-delivery:' + healthyFailure;
+  assert.equal(recovered.notices.get(healthyKey), first.notices.get(healthyKey));
+  assert.deepEqual(recovered.journals[1], first.journals[1]);
+  assert.equal(recovered.placements[1], first.placements[1]);
+  const durableHeldEvents = recovered.journals[0].toString().trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(durableHeldEvents.filter(event => event.eventId === heldPlacement.eventId).length, 1);
+  assert.deepEqual(await boot([healthyFailure, ...retained], false), recovered);
+});

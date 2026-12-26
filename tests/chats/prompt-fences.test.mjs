@@ -21,14 +21,15 @@ function fixture(t) {
   const scopeKey = 'conversation:' + conversationId;
   const addRun = (id = randomUUID(), agent = agentId, token = 1) => {
     sqlite.prepare("INSERT INTO scheduler_runs(id,project_id,agent_id,status,lease_owner,lease_expires_at,fencing_token,prompt_injection_state,provider_session_id,heartbeat_at,created_at,updated_at,scope_key) VALUES(?,?,?,'running','fixture',?,?,'injected',?,?,?,?,?)")
-      .run(id,projectId,agent,new Date(Date.now()+60000).toISOString(),token,'session:'+id,now,now,now,scopeKey);
+      .run(id,projectId,agent,new Date(Date.now()+600000).toISOString(),token,'session:'+id,now,now,now,scopeKey);
     return { runId:id,agentId:agent,fencingToken:token };
   };
   const authorization = addRun(), store = new CoordinationV3Store(sqlite);
   const injection = (kind = 'turn', state = 'acknowledged', sequence = 0, auth = authorization) => {
     const id = randomUUID();
-    sqlite.prepare('INSERT INTO scheduler_prompt_injections(id,run_id,kind,sequence,state,prompt_hash,activation_ids_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
-      .run(id,auth.runId,kind,sequence,state,'fixture-hash','[]',now,now);
+    sqlite.prepare('INSERT INTO scheduler_prompt_injections(id,run_id,kind,sequence,state,prompt_hash,activation_ids_json,created_at,updated_at,submitted_at,acknowledged_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+      .run(id,auth.runId,kind,sequence,state,'fixture-hash','[]',now,now,
+        ['submitted','acknowledged'].includes(state)?now:null,state==='acknowledged'?now:null);
     return id;
   };
   const publish = (id, overrides = {}) => store.recordRuntimeCommunication({
@@ -105,6 +106,41 @@ test('passive next-Run communication uses the same acknowledged prompt authority
   assert.equal(f.store.publishAgentNextRunDelivery({...args,idempotencyKey:randomUUID(),steeringInjectionId:steer}).replayed,false);
 });
 
+
+test('opening and live-turn evidence filter steering before the candidate bound', t => {
+  const f = fixture(t);
+  const eligible = f.addRun(undefined, f.otherAgentId);
+  const expected = f.injection('turn', 'acknowledged', 0, eligible);
+  f.sqlite.prepare("UPDATE scheduler_prompt_injections SET provider_turn_id='current-turn' WHERE id=?").run(expected);
+
+  for (let i=0; i<65; i++) {
+    const agentId = randomUUID();
+    const now = new Date().toISOString();
+    f.sqlite.prepare(`INSERT INTO agents(id,project_id,conversation_id,title,handle,active_engine,created_at,updated_at,working_copy_json)
+      VALUES(?,?,?,?,?,'codex',?,?,'{}')`).run(agentId,f.projectId,f.conversationId,agentId,agentId,now,now);
+    f.sqlite.prepare("INSERT INTO agent_conversation_memberships(agent_id,conversation_id,position) VALUES(?,?,0)").run(agentId,f.conversationId);
+    const starting = f.addRun(undefined, agentId);
+    f.injection('turn', i % 2 ? 'pending' : 'submitted', 0, starting);
+    f.store.enqueueMessageActivation({ projectId:f.projectId, agentId, scopeKey:f.scopeKey,
+      messageId:randomUUID(), kind:'human', dispatchPolicy:'steer_or_run', payload:{text:'Startup correction'} });
+  }
+  const available = f.store.enqueueMessageActivation({ projectId:f.projectId, agentId:f.otherAgentId, scopeKey:f.scopeKey,
+    messageId:randomUUID(), kind:'human', dispatchPolicy:'steer_or_run', payload:{text:'Ready correction'} });
+  const openings = [{...eligible, providerSessionId:'session:'+eligible.runId, providerTurnId:'previous-turn'}];
+  assert.equal(f.store.leaseNextSteering({workerId:'fixture',openings}), undefined);
+  openings[0].providerTurnId = 'current-turn';
+  const claim = f.store.leaseNextSteering({workerId:'fixture',openings});
+  assert.deepEqual(claim?.activationIds,[available]);
+  assert.equal(f.store.ownsSteeringOpening(claim,'fixture'),true);
+  assert.equal(f.store.ownsSteeringOpening(claim,'other-worker'),false);
+  f.store.preparePromptInjection({...claim,prompt:'Waiting correction'});
+  f.store.markSteeringSubmitted(claim,'fixture');
+  assert.throws(() => f.store.acknowledgeSteering(claim,'fixture',{turnId:'previous-turn',kind:'opening_turn'}),/claimed turn/);
+  assert.equal(f.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(claim.injectionId).state,'submitted');
+  f.sqlite.prepare("UPDATE scheduler_runs SET side_effects_fenced_at=updated_at WHERE id=?").run(eligible.runId);
+  assert.equal(f.store.ownsSteeringOpening(claim,'fixture'),false);
+  assert.equal(f.sqlite.prepare("SELECT count(*) n FROM scheduler_prompt_injections WHERE kind='steer'").get().n,1);
+});
 
 for (const activeTurnRefusedSteering of [false, true]) test(
   activeTurnRefusedSteering
@@ -380,4 +416,134 @@ test('interrupted required-reply recovery yields to a separately authored turn',
     ON a.id=attached.activation_id WHERE json_extract(a.payload_json,'$.communication.eventId')=?`).get(next.communicationEventId).n,1);
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
    providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'}});
+});
+
+for (const accepted of [false,true]) test(`verified settlement respects a canonical Decision with ${accepted ? 'accepted' : 'queued'} recovery and a coalesced human input`, t => {
+  const f = fixture(t), root = taskRoot(f);
+  const origin = f.authorization;
+  const now = new Date().toISOString();
+  const turn = f.injection();
+  f.sqlite.prepare("UPDATE scheduler_prompt_injections SET activation_ids_json=? WHERE id=?")
+    .run(JSON.stringify([root.id]),turn);
+  f.sqlite.prepare("INSERT INTO activation_sources VALUES (?,'communication',?)").run(root.id,root.communication.eventId);
+  f.store.completeRun(origin.runId,origin.fencingToken,now);
+  const wake = f.store.requiredReplyObligationsForRun(origin.runId)[0].recoveryActivationId;
+  assert.ok(wake);
+  const current = f.addRun(randomUUID(),f.agentId,2);
+  const sibling = taskRoot({...f,authorization:current},'An unrelated question with its own reply');
+  const currentTurn = f.injection('turn','acknowledged',0,current);
+  f.sqlite.prepare("INSERT INTO activation_sources VALUES (?,'communication',?)").run(sibling.id,sibling.communication.eventId);
+  f.sqlite.prepare("UPDATE scheduler_prompt_injections SET activation_ids_json=? WHERE id=?")
+    .run(JSON.stringify(accepted ? [wake,sibling.id] : [sibling.id]),currentTurn);
+  if (accepted) {
+    // Retain the ordinary initial-recovery shape: the new owner carries the
+    // recovery activation as its source, alongside an independent human input.
+    f.sqlite.prepare("UPDATE required_reply_obligations SET state='superseded',delivery_phase='initial' WHERE run_id=?").run(origin.runId);
+    f.sqlite.prepare("UPDATE agent_activations SET state='attached' WHERE id=?").run(wake);
+    f.sqlite.prepare("INSERT INTO scheduler_run_activations(run_id,activation_id,attached_at) VALUES(?,?,?)")
+      .run(current.runId,wake,now);
+    f.sqlite.prepare(`INSERT INTO required_reply_obligations
+      (run_id,source_activation_id,project_id,agent_id,scope_key,reply_authority_json,state,attempt_count,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,'pending',1,?,?)`)
+      .run(current.runId,wake,f.projectId,f.agentId,f.scopeKey,'{"intent":"direct_to_user"}',now,now);
+  }
+  const decision = {id:randomUUID(),blocking:true,status:'pending',coordinationRunId:origin.runId,
+    agentId:f.agentId,projectId:f.projectId,conversationId:f.conversationId};
+  const store = new CoordinationV3Store(f.sqlite,{canonicalTaskDecisions:ids=>ids.has(origin.runId)?[decision]:[]});
+  const id = randomUUID();
+  const communication = {...root.communication,eventId:id,
+    sender:{kind:'agent',agentId:f.agentId,executionId:current.runId},text:'Verified result milestone'};
+  const settle = source => store.settleVerifiedAssistantReply({
+    runAuthorization:current,steeringInjectionId:null,projectId:f.projectId,conversationId:f.conversationId,
+    sourceEventId:source.communication.eventId,communicationId:id,
+  },now);
+  f.sqlite.transaction(() => {
+    store.recordRuntimeCommunication({id,projectId:f.projectId,scopeKey:f.scopeKey,runAuthorization:current,
+      sender:communication.sender,intent:communication.intent,audience:communication.audience,
+      payload:{communication},steeringInjectionId:null,now});
+    assert.equal(settle(root),false);
+    const owner = accepted ? current.runId : origin.runId;
+    const held = store.requiredReplyObligationsForRun(owner).find(o=>o.sourceActivationId===(accepted?wake:root.id));
+    assert.equal(held.state,'pending');
+    assert.equal(held.blockingDecisionId,decision.id);
+    assert.equal(f.sqlite.prepare("SELECT state FROM agent_activations WHERE id=?").get(wake).state,accepted?'attached':'cancelled');
+    const other = store.requiredReplyObligationsForRun(current.runId).find(o=>o.sourceActivationId===sibling.id);
+    assert.equal(other.state,'pending');
+    assert.equal(other.blockingDecisionId,undefined);
+    decision.status = 'resolved';
+    decision.response = {text:'Saved answer',respondedAt:now};
+    assert.equal(settle(root),false,'a saved response without provider acceptance cannot release the wait');
+    assert.equal(store.requiredReplyObligationsForRun(owner).find(o=>o.sourceActivationId===held.sourceActivationId).state,'pending');
+  }).immediate();
+});
+
+for (const write of [false, true]) test(
+  write ? 'restart holds a possible steering write without erasing opening acceptance'
+    : 'startup recovery returns only the exact steering input that never reached the write boundary',
+  t => {
+    const f = fixture(t);
+    const opening = f.injection();
+    const id = f.store.enqueueMessageActivation({projectId:f.projectId, agentId:f.agentId, scopeKey:f.scopeKey,
+      messageId:randomUUID(), kind:'human', dispatchPolicy:'steer_or_run', payload:{text:'Synthetic correction'}});
+    const claim = f.store.leaseNextSteering({workerId:'fixture'});
+    assert.deepEqual(claim?.activationIds,[id]);
+    f.store.preparePromptInjection({...claim,prompt:'Synthetic correction'});
+    if (write) f.store.markPromptSubmitted(claim);
+    assert.equal(f.sqlite.prepare('SELECT prompt_injection_state state FROM scheduler_runs WHERE id=?')
+      .get(claim.runId).state, 'injected');
+    const recover = () => f.store.recoverOrphanedRuns('successor');
+    assert.deepEqual(recover(),{retried:0,outcomeUnknown:1});
+    assert.deepEqual(recover(),{retried:0,outcomeUnknown:0});
+    const attempt = f.sqlite.prepare('SELECT state,submitted_at FROM scheduler_prompt_injections WHERE id=?').get(claim.injectionId);
+    assert.equal(attempt.state,write?'outcome_unknown':'cancelled');
+    assert.equal(Boolean(attempt.submitted_at),write);
+    assert.equal(f.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(opening).state,'acknowledged');
+    assert.deepEqual(f.sqlite.prepare('SELECT state,delivery_failures FROM agent_activations WHERE id=?').get(id),
+      {state:write?'outcome_unknown':'pending',delivery_failures:0});
+    assert.equal(Boolean(f.sqlite.prepare("SELECT 1 FROM activation_sources WHERE activation_id=? AND source_id=? AND source_kind='steering_not_written'")
+      .get(id,claim.injectionId)),!write);
+  },
+);
+
+test('a bare cancelled steer cannot unlock admission without its exact typed refusal receipt', t => {
+  const f = fixture(t);
+  f.injection();
+  const id = f.store.enqueueMessageActivation({projectId:f.projectId, agentId:f.agentId, scopeKey:f.scopeKey,
+    messageId:randomUUID(), kind:'human', dispatchPolicy:'steer_or_run', payload:{text:'Synthetic correction'}});
+  const claim = f.store.leaseNextSteering({workerId:'fixture'});
+  f.store.preparePromptInjection({...claim,prompt:'Synthetic correction'});
+  f.store.markPromptSubmitted(claim);
+  assert.throws(() => f.store.deferSteering({...claim,fencingToken:claim.fencingToken+1,deliveryEvidence:'rejected'}),/fenc|own/i);
+  f.store.deferSteering({...claim,deliveryEvidence:'rejected',preserveSteering:false});
+  assert.equal(f.sqlite.prepare("SELECT source_id FROM activation_sources WHERE activation_id=? AND source_kind='steering_definitively_refused'").get(id).source_id,
+    claim.injectionId);
+  f.store.completeRun(claim.runId,claim.fencingToken);
+  assert.equal(f.store.peekNextRunnable()?.activationId,id);
+  f.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='steering_definitively_refused'").run(id);
+  assert.equal(f.store.peekNextRunnable(),undefined);
+  assert.equal(f.store.activationDeliveryEligibility({projectId:f.projectId,activationIds:[id]})[0]?.eligibility.reason,'recovery_required');
+  assert.equal(f.sqlite.prepare('SELECT submitted_at IS NOT NULL written FROM scheduler_prompt_injections WHERE id=?').get(claim.injectionId).written,1);
+});
+
+test('exact continuation return permits a separate proved pre-write steer only', t => {
+  const f = fixture(t);
+  f.sqlite.prepare("UPDATE scheduler_runs SET prompt_injection_state='not_injected',context_disposition='continued_session' WHERE id=?")
+    .run(f.authorization.runId);
+  f.injection('turn','pending');
+  const stamp = new Date().toISOString();
+  f.sqlite.prepare(`INSERT INTO provider_inputs(execution_id,scheduler_run_id,agent_id,project_id,provider_prompt,prompt_hash,
+    source_manifest_json,created_at,updated_at) VALUES(?,?,?,?,'fixture','hash','{}',?,?)`)
+    .run(f.authorization.runId,f.authorization.runId,f.agentId,f.projectId,stamp,stamp);
+  const later = f.store.enqueueMessageActivation({projectId:f.projectId,agentId:f.agentId,scopeKey:f.scopeKey,
+    messageId:randomUUID(),kind:'human',dispatchPolicy:'steer_or_run',payload:{text:'Separate queued correction'}});
+  const steer = f.injection('steer','cancelled',1);
+  f.sqlite.prepare('UPDATE scheduler_prompt_injections SET activation_ids_json=?,terminal_at=? WHERE id=?')
+    .run(JSON.stringify([later]),stamp,steer);
+  const returnClaim = () => f.store.deferUnsubmittedContinuation(f.authorization.runId,f.authorization.fencingToken,'fixture');
+  assert.throws(returnClaim,/exact uninjected/);
+  f.sqlite.prepare("INSERT INTO activation_sources VALUES(?,'steering_not_written',?)").run(later,steer);
+  returnClaim();
+  assert.equal(f.sqlite.prepare('SELECT status FROM scheduler_runs WHERE id=?').get(f.authorization.runId).status,'cancelled');
+  assert.deepEqual(f.sqlite.prepare('SELECT state,delivery_failures FROM agent_activations WHERE id=?').get(later),
+    {state:'pending',delivery_failures:0});
 });

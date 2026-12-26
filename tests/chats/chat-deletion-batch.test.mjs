@@ -117,7 +117,17 @@ test("a batch can remove a reviewed Chat while preserving an active reviewed Age
   } finally { await f.dispose(); }
 });
 
-test("archiving a refused Chat updates ordinary inbox and badge counts with push disabled", fixtureTestOptions, async () => {
+test("archiving a refused Chat updates ordinary inbox and badge counts with push disabled", fixtureTestOptions, async t => {
+  // An incomplete operator override leaves no push sender in this disposable server.
+  const { PONDEROSA_VAPID_PUBLIC_KEY, PONDEROSA_VAPID_PRIVATE_KEY } = process.env;
+  process.env.PONDEROSA_VAPID_PUBLIC_KEY = "fixture-public-key-only";
+  delete process.env.PONDEROSA_VAPID_PRIVATE_KEY;
+  t.after(() => {
+    for (const [key, value] of Object.entries({ PONDEROSA_VAPID_PUBLIC_KEY, PONDEROSA_VAPID_PRIVATE_KEY })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
   let store;
   const f = await fixture({ storeFactory: dir => (store = new AgentStore(dir)) });
   try {

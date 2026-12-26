@@ -66,7 +66,7 @@ interface ProjectDeletionCoordinatorContext {
     string,
     { state: "pending" } | { state: "verified"; report: CommunicationReconciliationReport }
   >;
-  dirtyCommunicationProjects: Set<string>;
+  dirtyCommunicationProjects: { delete(projectId: string): boolean };
   clearRunLeaseTimer(run: ActiveRun): void;
   clearRunLivenessTimer(run: ActiveRun): void;
   closeLinkPreviewsForAgent(agentId: string, reason: string): void;

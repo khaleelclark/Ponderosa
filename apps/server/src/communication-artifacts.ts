@@ -77,8 +77,11 @@ export const readableArtifactReferencesHeader = "\n\nReferenced files (server-va
 export function appendReadableArtifactReferences(input: ReadableArtifactContext & {
   prompt: string;
   artifactIds?: readonly string[];
+  scanPrompt?: boolean;
 }): string {
-  const ids = [...collectReachableArtifactIds({ text: input.prompt, artifactIds: input.artifactIds })];
+  const ids = input.scanPrompt === false
+    ? [...new Set(input.artifactIds)]
+    : [...collectReachableArtifactIds({ text: input.prompt, artifactIds: input.artifactIds })];
   if (!ids.length) return input.prompt;
   const references = readableArtifactReferences({ ...input, artifactIds: ids });
   return input.prompt + readableArtifactReferencesHeader + references.map(reference => JSON.stringify(reference)).join("\n");
