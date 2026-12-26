@@ -25,6 +25,13 @@ export interface ProviderContextRecoveryProgress {
   contextUsageEventSequence?: number;
   /** Frozen canonical reconstruction custody; this is not native usage evidence. */
   reconstructionRolloverId?: string;
+  /** Canonical-only retirement authorized for one independently saved input. */
+  retiredBrowserReconstruction?: {
+    activationId: string;
+    packetId: string;
+    targetHash: string;
+    targetPromptHash: string;
+  };
   /** Historical failed transfer retained separately, never adopted as a handoff. */
   reconstructionPredecessorRolloverId?: string;
 }

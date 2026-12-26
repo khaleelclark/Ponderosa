@@ -1207,6 +1207,7 @@ export function registerAgentMessageRunRoute(
         runtimeSessionContractHash: effectiveRuntimeSessionContractHash,
         retainedVerifiedContext,
         assertOrdinaryResumeCurrent: preparedOrdinaryResumeCheck,
+        assertUncertainSteeringHistoryCurrent,
         codexAccountBoundary,
         assertRetainedContextPolicy,
         assertIndependentWorkflowRefresh,
@@ -1320,6 +1321,7 @@ export function registerAgentMessageRunRoute(
       const assertOrdinaryResumeCurrent = !nativeAction ? preparedOrdinaryResumeCheck : undefined;
       try {
         assertOrdinaryResumeCurrent?.();
+        assertUncertainSteeringHistoryCurrent?.();
         // Resource admission can yield after preparation and before durable input.
         if (resumeSessionId && resumeSessionId === preflightSession && readPreflightContract?.() !== preflightContract) {
           throw new PromptContractAdmissionChanged(

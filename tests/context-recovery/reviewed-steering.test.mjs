@@ -140,6 +140,15 @@ for(const missingSource of [false,true]) test(missingSource
    assert.equal(countRuns(),runs);
    assert.equal(f.turns.length,turns);
    assert.deepEqual(published(),[]);
+   const separate=await f.send(agent.id,'A source-verified task after the missing link');
+   const completed=await until(()=>store.sqlite.prepare(`SELECT r.provider_session_id
+    FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id
+    JOIN scheduler_runs r ON r.id=attached.run_id
+    WHERE json_extract(a.payload_json,'$.communication.eventId')=? AND r.status='completed'`).get(separate.communicationEventId),'only the verified input progresses');
+   assert.notEqual(completed.provider_session_id,before.provider_session_id);
+   assert.equal(attachments(),0);
+   assert.equal(f.turns.length,turns+1);
+   assert.ok(!f.turns.at(-1).input.prompt.includes(instruction),'The unlinked input stays out of the fresh packet');
   } else {
    assert.deepEqual(links,[{source_id:dispatchId}]);
    const fresh=await until(()=>store.sqlite.prepare(`SELECT r.id,r.provider_session_id FROM scheduler_runs r JOIN scheduler_run_activations a ON a.run_id=r.id

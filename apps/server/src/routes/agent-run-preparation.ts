@@ -5,7 +5,7 @@ import { freshAssistantSpecialistAssignment } from "../assistant-specialists.js"
 import { assistantAssignmentSource } from "../assistant-assignment-source.js";
 import { isGrantOnlyRestrictionsChange } from "@ponderosa/core";
 import {prepareWorkingCopyTransition} from "../working-copy-context-transition.js";
-import { hasKnownRetainedMemory, independentProviderSwitchInput, interruptedProviderSwitch, ownsPendingWorkflowRequest, settingsTransitionTarget } from "../context-transition-admission.js";
+import { cancelledRetiredBrowserInput, hasKnownRetainedMemory, independentProviderSwitchInput, interruptedProviderSwitch, ownsPendingWorkflowRequest, retiredBrowserHistoryIds, settingsTransitionTarget, uncertainSteeringHistoryIds } from "../context-transition-admission.js";
 import { activationInputAttachmentSource, currentArtifactInputFiles, runtimeInputAttachment, runtimeInputFilesContext } from "../runtime-input-files.js";
 import { verifyDirectMessageRecovery } from "../direct-message-recovery.js";
 import type { RuntimeAttachmentCopy } from "../runtime-attachments.js";
@@ -410,6 +410,17 @@ export async function prepareAgentRun(
   const manifestActivationIds = coordinationV3.activationIdsForInjection(v3InjectionId!, runId);
   const manifestActivationPayloads = coordinationV3.activationPayloads(agent.id, manifestActivationIds, runId);
   const switchScope = v3SchedulerRunId ? coordinationV3.runScopeKey(runId, agent.id) : undefined;
+  const earlyReconstruction = !store.resumeSessionState(agent.id) && switchScope
+    ? coordinationV3.contextRecovery.reconstructedBoundary(agent.id,project.id,switchScope) : undefined;
+  const retiredBrowserReconstruction = earlyReconstruction?.progress?.retiredBrowserReconstruction;
+  const retiredBrowserInput = manifestActivationIds.length === 1 ? manifestActivationIds[0] : undefined;
+  const cancelledBrowserCommunication = retiredBrowserReconstruction && retiredBrowserInput !== retiredBrowserReconstruction.activationId
+    ? cancelledRetiredBrowserInput(store,coordinationV3,agent,retiredBrowserReconstruction.activationId) : undefined;
+  if (retiredBrowserReconstruction && (!managedBrowserOff || folderTransition || !retiredBrowserInput ||
+      (retiredBrowserInput !== retiredBrowserReconstruction.activationId && !cancelledBrowserCommunication) ||
+      !independentProviderSwitchInput(store,agent,retiredBrowserInput))) {
+    throw new PromptContractAdmissionChanged("A retired browser reconstruction requires its exact independent input.");
+  }
   const providerSwitch = internalV3Dispatch && switchScope && !coordinationV3.isReviewedSteeringRun(runId)
     ? interruptedProviderSwitch({store,coordinationV3,workspace},agent,switchScope) : undefined;
   const admittedSwitch=internalV3Dispatch ? store.sqlite.prepare(`SELECT source.source_id
@@ -429,25 +440,37 @@ export async function prepareAgentRun(
       !independentProviderSwitchInput(store,agent,incompatibleHandoff.activation_id))) {
     throw new PromptContractAdmissionChanged("The saved reconciliation message no longer matches this Run.");
   }
-  // An unresolved correction remains reviewable in the transcript. Omit its exact
-  // Communication from the automatic seed when admitting independent new work.
-  const uncertainSteeringCommunications = new Set(providerSwitch?.unknownSteer
-    ? (store.sqlite.prepare(`SELECT json_extract(a.payload_json,'$.communication.eventId') AS id
-        FROM scheduler_prompt_injections injection
-        JOIN json_each(injection.activation_ids_json) member
-        JOIN agent_activations a ON a.id=member.value
-        WHERE injection.run_id=? AND injection.kind='steer' AND injection.state='outcome_unknown'
-          AND a.agent_id=? AND a.project_id=? AND a.scope_key=?
-          AND json_type(a.payload_json,'$.communication.eventId')='text'`)
-      .all(providerSwitch.sourceRunId,agent.id,project.id,providerSwitch.scopeKey) as Array<{ id: string }>)
-      .map(row => row.id)
-    : []);
-  const automaticHistoryAllowed = (message: { communicationEventId?: string }) =>
-    !message.communicationEventId || !uncertainSteeringCommunications.has(message.communicationEventId);
-  const historicalRunIds = [...new Set([
+  const readHistoricalRunIds = () => [...new Set([
     ...(providerSwitch ? [providerSwitch.sourceRunId] : []),
+    ...(retiredBrowserReconstruction && earlyReconstruction ? [earlyReconstruction.sourceRunId] : []),
     ...(switchScope ? coordinationV3.interruptedProviderSwitchSourceIds(agent.id,project.id,switchScope) : []),
   ])];
+  const historicalRunIds = readHistoricalRunIds();
+  const readExcludedCommunications = (runIds: string[]) => {
+    if (!switchScope) return new Set<string>();
+    const uncertainSteeringCommunications = uncertainSteeringHistoryIds(store, agent.id, project.id, switchScope, runIds);
+    if (!uncertainSteeringCommunications) return;
+    const retired = retiredBrowserHistoryIds(store, coordinationV3, agent.id, project.id, switchScope);
+    if (!retired) return;
+    for (const id of retired) uncertainSteeringCommunications.add(id);
+    return uncertainSteeringCommunications;
+  };
+  const uncertainSteeringCommunications = readExcludedCommunications(historicalRunIds);
+  const unclearSteeringHistory = () => new PromptContractAdmissionChanged(
+    "Earlier provider input has incomplete or changed source proof. The new instruction remains queued for context review.",
+  );
+  if (!uncertainSteeringCommunications) throw unclearSteeringHistory();
+  const assertUncertainSteeringHistoryCurrent = switchScope ? () => {
+    const currentRuns = readHistoricalRunIds();
+    const current = readExcludedCommunications(currentRuns);
+    if (!current || currentRuns.length !== historicalRunIds.length ||
+        currentRuns.some(id => !historicalRunIds.includes(id)) ||
+        current.size !== uncertainSteeringCommunications.size ||
+        [...current].some(id => !uncertainSteeringCommunications.has(id))) throw unclearSteeringHistory();
+  } : undefined;
+  const automaticHistoryAllowed = (message: { communicationEventId?: string }) =>
+    !message.communicationEventId || (message.communicationEventId !== cancelledBrowserCommunication &&
+      !uncertainSteeringCommunications.has(message.communicationEventId));
   const historicalTaskInputs = new Set(historicalRunIds.flatMap(id=>[
     ...coordinationV3.activationIdsAttachedToRun(id,agent.id),
     ...coordinationV3.requiredReplyObligationsForRun(id).map(obligation=>obligation.sourceActivationId),
@@ -497,8 +520,8 @@ export async function prepareAgentRun(
       preflightAttachedActivationIds.includes(preflightActiveRollover.continuationActivationId)
     ? preflightActiveRollover : undefined;
   const replacementCandidateRollover = preflightContinuationRollover ?? preflightRecoveryRollover;
-  const reconstruction= !preflightResumeSessionState && v3SchedulerRunId
-    ? coordinationV3.contextRecovery.reconstructedBoundary(agent.id,project.id,coordinationV3.runScopeKey(v3SchedulerRunId,agent.id)??'') : undefined;
+  const reconstruction= !preflightResumeSessionState && switchScope
+    ? coordinationV3.contextRecovery.reconstructedBoundary(agent.id,project.id,switchScope) : undefined;
   const historyRollover=replacementCandidateRollover??(reconstruction?.progress?.reconstructionRolloverId
     ?coordinationV3.contextRollover(reconstruction.progress.reconstructionRolloverId):undefined);
   const reconstructionNotice=independentWorkflowRefresh
@@ -1078,6 +1101,26 @@ export async function prepareAgentRun(
     const witness = exposure === "valid" && memory.transitionAuthorization(agent.id,agent.conversationId,marker.oldSessionId,origin,marker.sourceRunId);
     if (witness && !witness.attempted) settingsTransition = { ...marker, authorizationSignatureHash: witness.signature };
   }
+  const assertRetiredBrowserReconstruction = retiredBrowserReconstruction && reconstruction ? (openedSessionId?:string) => {
+    const old = store.getProviderInput(retiredBrowserReconstruction.packetId)?.sourceManifest;
+    const contract = old?.schemaVersion === 3 ? old.normalRuntimeContract : undefined;
+    if ((cancelledBrowserCommunication && cancelledBrowserCommunication !==
+        cancelledRetiredBrowserInput(store,coordinationV3,agent,retiredBrowserReconstruction.activationId)) ||
+        openedSessionId === reconstruction.providerSessionId || !contract || runtimeEngineId !== contract.engineId ||
+        workingCopy.id !== contract.workingCopyId || workingCopy.rootPath !== contract.cwd ||
+        effectiveModel !== contract.model || effectiveEffort !== contract.effort ||
+        (effectiveSpeed ?? 'standard') !== (contract.speed ?? 'standard') ||
+        providerToolHash !== retiredBrowserReconstruction.targetHash ||
+        runtimePromptCompatibilityHash(currentSystemPrompt) !== retiredBrowserReconstruction.targetPromptHash ||
+        !store.sqlite.prepare(`SELECT 1 FROM provider_context_recovery_requests
+          WHERE id=? AND state='dismissed' AND json_extract(progress_json,'$.phase')='canonical_reconstructed'
+          AND json_extract(progress_json,'$.retiredBrowserReconstruction.activationId')=?`)
+          .get(reconstruction.id,retiredBrowserReconstruction.activationId)) {
+      throw new PromptContractAdmissionChanged("The verified retired browser context or target changed before submission.");
+    }
+    assertRetainedContextPolicy(true);
+  } : undefined;
+  assertRetiredBrowserReconstruction?.();
   const assertSettingsTransitionPolicy = providerSwitch ? () => {
     assertRetainedContextPolicy();
     const rollover=coordinationV3.activeContextRollover(agent.id);
@@ -2250,6 +2293,7 @@ export async function prepareAgentRun(
     systemPromptHash: effectiveSystemPromptHash,
     runtimeSessionContractHash: submittedRuntimeContractHash,
     assertOrdinaryResumeCurrent,
+    assertUncertainSteeringHistoryCurrent,
     codexAccountBoundary,
     memoryRefreshSession: memoryRefresh ? acceptedState?.sessionId : undefined,
     retainedVerifiedContext,
@@ -2262,7 +2306,7 @@ export async function prepareAgentRun(
         throw new PromptContractAdmissionChanged("Managed browser contract refresh requires a distinct provider session.");
       assertBrowserRefreshCurrent();
       assertRetainedContextPolicy(true);
-    } : undefined,
+    } : assertRetiredBrowserReconstruction,
     assertRetainedContextPolicy:retainedVerifiedContext||voiceInput&&resumeSessionId?assertRetainedContextPolicy:undefined,
     assertSettingsTransitionPolicy,
     validateSettingsTransitionSources,

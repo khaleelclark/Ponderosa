@@ -91,7 +91,14 @@ export function interruptedProviderSwitchSourceIds(sqlite:Database.Database,agen
     WHERE reference.source_kind='interrupted_provider_switch'
       AND successor.agent_id=? AND successor.project_id=? AND successor.scope_key=?
       AND (successor.status IN ('leased','running') OR successor.prompt_injection_state<>'not_injected')
-  `).all(agentId,projectId,scopeKey) as {id:string}[]).map(row=>row.id);
+    UNION SELECT old.id FROM provider_context_recovery_requests recovery
+      JOIN scheduler_runs old ON old.id=recovery.source_run_id AND old.agent_id=recovery.agent_id
+        AND old.project_id=recovery.project_id AND old.scope_key=recovery.scope_key
+        AND old.fencing_token=recovery.source_fence AND old.provider_session_id=recovery.provider_session_id
+      WHERE recovery.agent_id=? AND recovery.project_id=? AND recovery.scope_key=? AND recovery.state='dismissed'
+        AND json_extract(recovery.progress_json,'$.phase')='canonical_reconstructed'
+        AND json_type(recovery.progress_json,'$.retiredBrowserReconstruction')='object'
+  `).all(agentId,projectId,scopeKey,agentId,projectId,scopeKey) as {id:string}[]).map(row=>row.id);
 }
 
 export function wakesInterruptedProviderWork(sqlite:Database.Database,activationId:string,sourceRunIds:ReadonlySet<string>):boolean {

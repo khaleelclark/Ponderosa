@@ -11,7 +11,8 @@ import { openCurrentMemoryDatabase } from '../../packages/agents/dist/state-admi
 import { CoordinationV3Store } from '../../packages/agents/dist/coordination-v3-store.js';
 import { CoordinationV3ActivationFactory } from '../../packages/agents/dist/coordination-v3-activation-factory.js';
 import { providerRecoveryAttempts } from '../../packages/agents/dist/coordination-v3-provider-recovery.js';
-import { runtimeSelectionError, chatCreationRuntimeSelection } from '../../apps/server/dist/runtime-selection.js';
+import { createServer } from '../../apps/server/dist/app.js';
+import { runtimeSelectionError, chatCreationRuntimeSelection, runtimeToolsRequireManagedBrowser } from '../../apps/server/dist/runtime-selection.js';
 
 const upgrade = JSON.stringify({ type: 'error', status: 400, error: { type: 'invalid_request_error',
   message: "The 'gpt-5.6-sol' model requires a newer version of Codex. Please upgrade to the latest app or CLI and try again." } });
@@ -620,8 +621,11 @@ test('explicit unsupported recovery holds exact unknown context durably without 
  },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true});
 });
 
-for (const reused of [false,true]) test(`completed Run with unknown steer admits independent input in a fresh session (reused=${reused})`,{timeout:30000},async t=>{
- let store;
+for (const {reused, oldSource} of [
+ {reused:false}, {reused:true},
+ ...['missing-payload','missing-link','mismatched-payload','mismatched-link','missing-opening'].map(oldSource=>({reused:false,oldSource})),
+]) test(`completed Run with unknown steer admits independent input in a fresh session (reused=${reused}${oldSource ? `, old source: ${oldSource}` : ''})`,{timeout:30000},async t=>{
+ let store, browserMode='on';
  await withFixture(t,async f=>{
   const chat=await f.createChat('Completed uncertain interruption');
   const agent=reused?await f.createAgent(chat,'Existing session'):await f.createIdleAgent(chat,'First session');
@@ -632,29 +636,86 @@ for (const reused of [false,true]) test(`completed Run with unknown steer admits
   const run=store.sqlite.prepare("SELECT * FROM scheduler_runs WHERE agent_id=? AND status='running' ORDER BY fencing_token DESC LIMIT 1").get(agent.id);
   const sessionState=store.resumeSessionState(agent.id);
   await f.send(agent.id,'Unconfirmed memory update',{activeRunDelivery:'steer'});
-  const injection=await until(()=>store.sqlite.prepare("SELECT * FROM scheduler_prompt_injections WHERE run_id=? AND kind='steer' AND state='outcome_unknown'").get(run.id),'uncertain steer');
+  const readSteers=()=>store.sqlite.prepare("SELECT * FROM scheduler_prompt_injections WHERE run_id=? AND kind='steer' AND state='outcome_unknown' ORDER BY sequence").all(run.id);
+  const injection=await until(()=>readSteers()[0],'uncertain steer');
+  await f.send(agent.id,'A second unconfirmed correction',{activeRunDelivery:'steer'});
+  const steers=await until(()=>{const rows=readSteers();return rows.length===2&&rows;},'second uncertain steer');
   session.finish();
-  const completed=await until(()=>store.sqlite.prepare("SELECT * FROM scheduler_runs WHERE id=? AND status='completed' AND prompt_injection_state='injecting'").get(run.id),'completed Run with uncertain steer');
-  const turnCount=f.turns.length, commandCount=f.commands.length;
+  const completed=await until(()=>store.sqlite.prepare("SELECT * FROM scheduler_runs WHERE id=? AND status='completed'").get(run.id),'completed Run with uncertain steer');
+  assert.equal(completed.prompt_injection_state,'injected','the aggregate preserves the acknowledged opening');
+  const agentTurns=()=>f.turns.filter(turn=>turn.agentId===agent.id);
+  const turnCount=agentTurns().length, commandCount=f.commands.length;
   const obligations=store.sqlite.prepare('SELECT * FROM required_reply_obligations WHERE run_id=? ORDER BY source_activation_id').all(run.id);
-  const originalInputs=store.sqlite.prepare('SELECT a.id,a.payload_json FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id WHERE attached.run_id=? ORDER BY a.id').all(run.id);
+  const readOriginalInputs=()=>store.sqlite.prepare('SELECT a.id,a.payload_json FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id WHERE attached.run_id=? ORDER BY a.id').all(run.id);
+  let originalInputs=readOriginalInputs();
   assert.ok(JSON.stringify(originalInputs).includes('Original objective must be preserved'));
   assert.ok(JSON.stringify(originalInputs).includes('Unconfirmed memory update'));
   const boundary=store.uncertainProviderContextRecoveryBoundary(agent.id);
   assert.ok(boundary,'The exact completed Run and unknown steer must expose explicit recovery');
   assert.equal(boundary.sourceRunId,run.id);assert.equal(boundary.providerSessionId,sessionState.sessionId);
   assert.equal(store.acceptedProviderSessionContextUsage(agent.id),undefined);
+  assert.equal(store.providerCommandContextBoundary(agent.id),undefined);
+  const oldPacket=store.getProviderInput(run.id,true);
+  assert.ok(runtimeToolsRequireManagedBrowser(oldPacket.sourceManifest.normalRuntimeContract.dynamicTools));
   for(const mutate of [
-   () => store.sqlite.prepare("UPDATE scheduler_prompt_injections SET state='submitted' WHERE id=?").run(injection.id),
+   () => store.sqlite.prepare("UPDATE scheduler_prompt_injections SET state='submitted' WHERE run_id=? AND kind='steer'").run(run.id),
+   () => store.sqlite.prepare("UPDATE scheduler_runs SET provider_session_id='foreign-session' WHERE id=?").run(run.id),
    () => store.sqlite.prepare("UPDATE scheduler_prompt_injections SET state='submitted' WHERE run_id=? AND kind='turn'").run(run.id),
   ]) assert.throws(()=>store.sqlite.transaction(()=>{
    mutate();assert.equal(store.uncertainProviderContextRecoveryBoundary(agent.id),undefined,'Recovery requires both exact unknown steer and acknowledged turn');
    throw Error('restore held evidence');
   })(),/restore held evidence/);
-  const sent=await f.send(agent.id,'Later independent request');
+  store.sqlite.transaction(()=>{
+    store.sqlite.prepare("UPDATE scheduler_runs SET prompt_injection_state='injecting' WHERE id=?").run(run.id);
+    assert.equal(store.uncertainProviderContextRecoveryBoundary(agent.id)?.sourceRunId,run.id,'legacy aggregate retains the same boundary');
+    store.sqlite.prepare("UPDATE scheduler_runs SET prompt_injection_state='injected' WHERE id=?").run(run.id);
+  })();
+  browserMode='off';
+  await f.reopen();
+  assert.deepEqual(store.uncertainProviderContextRecoveryBoundary(agent.id),boundary);
+  if (!oldSource) assert.throws(()=>store.sqlite.transaction(()=>{
+   store.sqlite.prepare("UPDATE scheduler_prompt_injections SET provider_turn_id=NULL WHERE run_id=? AND kind='turn'").run(run.id);
+   assert.equal(store.uncertainProviderContextRecoveryBoundary(agent.id),undefined);
+   assert.equal(store.providerCommandContextBoundary(agent.id),undefined,'Missing opening proof does not clear the native-command hold');
+   throw Error('restore opening evidence');
+  })(),/restore opening evidence/);
+  const [oldMember]=JSON.parse(injection.activation_ids_json);
+  if (oldSource==='missing-payload') store.sqlite.prepare("UPDATE agent_activations SET payload_json=json_remove(payload_json,'$.communication.eventId') WHERE id=?").run(oldMember);
+  if (oldSource==='missing-link') store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='communication'").run(oldMember);
+  if (oldSource==='mismatched-link') {
+   const [sibling]=JSON.parse(steers[1].activation_ids_json);
+   const siblingSource=store.sqlite.prepare("SELECT source_id FROM activation_sources WHERE activation_id=? AND source_kind='communication'").get(sibling);
+   store.sqlite.prepare("UPDATE activation_sources SET source_id=? WHERE activation_id=? AND source_kind='communication'").run(siblingSource.source_id,oldMember);
+   store.sqlite.prepare("UPDATE agent_activations SET payload_json=json_remove(payload_json,'$.communication.eventId') WHERE id=?").run(oldMember);
+  }
+  if (oldSource==='missing-opening') {
+   store.sqlite.prepare("UPDATE scheduler_prompt_injections SET provider_turn_id=NULL WHERE run_id=? AND kind='turn'").run(run.id);
+   assert.equal(store.uncertainProviderContextRecoveryBoundary(agent.id),undefined);
+   assert.equal(store.providerCommandContextBoundary(agent.id),undefined);
+  }
+  if (oldSource==='mismatched-payload') store.sqlite.prepare("UPDATE agent_activations SET payload_json=json_set(payload_json,'$.communication.eventId','wrong-event') WHERE id=?").run(oldMember);
+  originalInputs=readOriginalInputs();
+  const other=await f.createIdleAgent(reused?chat:await f.createChat('Independent Chat'),'Second Agent');
+  await f.send(other.id,'Independent other Agent task');
+  await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_runs WHERE agent_id=? AND status='completed'").get(other.id),'other Agent completes with source hold intact');
+  assert.equal(agentTurns().length,turnCount);
+  const sendOptions={idempotencyKey:randomUUID()};
+  const sent=await f.send(agent.id,'Later independent request',sendOptions);
+  const repeated=await f.send(agent.id,'Later independent request',sendOptions);
+  assert.equal(repeated.communicationEventId,sent.communicationEventId);
   const queued=store.sqlite.prepare(`SELECT id,payload_json FROM agent_activations
     WHERE agent_id=? AND json_extract(payload_json,'$.communication.eventId')=?`).get(agent.id,sent.communicationEventId);
   assert.ok(queued);
+  if (oldSource && oldSource!=='missing-payload') {
+   const outcome=await until(()=>store.sqlite.prepare(`SELECT 'held' AS status FROM activation_sources
+     WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'
+     UNION ALL SELECT 'leased' FROM scheduler_run_activations WHERE activation_id=?`).get(queued.id,queued.id),
+     'unverifiable historical source stays on the review path');
+   assert.equal(outcome.status,'held');
+   assert.equal(agentTurns().length,turnCount);
+   assert.deepEqual(readSteers(),steers);
+   return;
+  }
   const successor=await until(()=>store.sqlite.prepare(`SELECT r.id,r.provider_session_id
     FROM scheduler_run_activations a JOIN scheduler_runs r ON r.id=a.run_id
     WHERE a.activation_id=? AND r.status='completed' AND r.prompt_injection_state='injected'`).get(queued.id),'independent task completes in an accepted native generation');
@@ -662,6 +723,8 @@ for (const reused of [false,true]) test(`completed Run with unknown steer admits
   const packet=store.getProviderInput(successor.id,true);
   assert.ok(packet.exactPrompt.includes('Later independent request'),'Fresh packet contains the independent instruction marker');
   assert.ok(!packet.exactPrompt.includes('Unconfirmed memory update'),'Fresh provider packet excludes the unknown steer marker');
+  assert.ok(!packet.exactPrompt.includes('A second unconfirmed correction'),'No uncertain sibling becomes part of the independent input');
+  assert.equal(runtimeToolsRequireManagedBrowser(packet.sourceManifest.normalRuntimeContract.dynamicTools),false);
   assert.ok(/Earlier work may have had uncertain effects and must not be resumed or replayed/.test(packet.exactPrompt), 'Fresh packet includes the independent-work guidance');
   assert.equal(f.commands.length,commandCount,'The uncertain generation is not compacted automatically');
   assert.deepEqual(store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(run.id),completed);
@@ -674,9 +737,43 @@ for (const reused of [false,true]) test(`completed Run with unknown steer admits
   await until(()=>store.sqlite.prepare("SELECT 1 FROM scheduler_runs r JOIN scheduler_run_activations attached ON attached.run_id=r.id WHERE attached.activation_id=? AND r.status='completed'").get(queued.id),'queued task completed once after context repair');
   assert.equal(store.sqlite.prepare('SELECT count(*) n FROM scheduler_run_activations WHERE activation_id=?').get(queued.id).n,1);
   assert.equal(next.sessionId,successor.provider_session_id,'The exact fresh packet remains attributed after restart');
-  assert.equal(f.turns.length,turnCount+1,'Only the explicit separate task may start');
-  assert.equal(store.sqlite.prepare('SELECT state FROM scheduler_prompt_injections WHERE id=?').get(injection.id).state,'outcome_unknown');
- },{storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
+  assert.equal((await f.send(agent.id,'Later independent request',sendOptions)).communicationEventId,sent.communicationEventId);
+  assert.equal(agentTurns().length,turnCount+1,'Only the explicit separate task may start');
+  assert.deepEqual(readSteers(),steers);
+  const v3=new CoordinationV3Store(store.sqlite);
+  const lateLease={runId:run.id,fencingToken:run.fencing_token,projectId:run.project_id,agentId:run.agent_id,
+    scopeKey:run.scope_key,providerSessionId:sessionState.sessionId,injectionId:injection.id,
+    openingTurnId:store.sqlite.prepare("SELECT provider_turn_id FROM scheduler_prompt_injections WHERE run_id=? AND kind='turn'").get(run.id).provider_turn_id,
+    activationIds:JSON.parse(injection.activation_ids_json)};
+  assert.throws(()=>v3.acknowledgeSteering(lateLease,run.lease_owner,{kind:'opening_turn',turnId:lateLease.openingTurnId}),/lost the exact opening/);
+  assert.deepEqual(readSteers(),steers);
+  if (oldSource==='missing-payload') {
+   assert.ok(store.clearResumeSession(agent.id,'tool_contract_changed'));
+   const freshSeed=await f.send(agent.id,'Later independently seeded task');
+   const seeded=await until(()=>store.sqlite.prepare(`SELECT r.id,r.provider_session_id FROM scheduler_runs r
+     JOIN scheduler_run_activations attached ON attached.run_id=r.id
+     JOIN agent_activations a ON a.id=attached.activation_id
+     WHERE r.status='completed' AND json_extract(a.payload_json,'$.communication.eventId')=?`).get(freshSeed.communicationEventId),
+     'later fresh seed completes');
+   assert.notEqual(seeded.provider_session_id,successor.provider_session_id);
+   const freshPacket=store.getProviderInput(seeded.id,true);
+   for(const marker of ['Unconfirmed memory update','A second unconfirmed correction']){
+    assert.ok(!freshPacket.exactPrompt.includes(marker),'Later fresh seed keeps unknown input separated');
+   }
+   assert.deepEqual(readSteers(),steers);
+   assert.ok(store.clearResumeSession(agent.id,'tool_contract_changed'));
+   store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='communication'").run(oldMember);
+   const blockedSeed=await f.send(agent.id,'Fresh seed with now incomplete source proof');
+   const held=await until(()=>store.sqlite.prepare(`SELECT s.source_kind FROM agent_activations a
+     JOIN activation_sources s ON s.activation_id=a.id
+     WHERE json_extract(a.payload_json,'$.communication.eventId')=? AND s.source_kind='settings_transition_reservation_wait'`)
+     .get(blockedSeed.communicationEventId),'later seed held when prior source proof is lost');
+   assert.ok(held);
+   assert.equal(agentTurns().length,turnCount+2);
+   assert.deepEqual(readSteers(),steers);
+  }
+ },{serverFactory:options=>createServer({...options,managedBrowserPolicy:{mode:browserMode,source:'environment'}}),
+  storeFactory:root=>store=new AgentStore(root),providerValidatesResumeBeforeTurn:true,
   steeringResponse:async()=>{throw Error('Controlled unknown delivery');},
   providerContextRecoverySupport:{status:'managed_compaction',crashReconciliation:'hold_without_native_query'}});
 });
@@ -1163,8 +1260,8 @@ for(const persisted of [false,true])test(`maintenance waiting stays quiet and fa
   }
   const prepare=store.sqlite.prepare;let failures=0;
   store.sqlite.prepare=function(sql){const statement=prepare.call(this,sql);
-   if(sql.includes("a.kind='human_message'")&&sql.includes('SELECT 1 FROM agent_activations a')){
-    const get=statement.get.bind(statement);statement.get=(...args)=>{if(args[0]===agents[1].id&&new Error().stack.includes('context.contextRecoveryMaintenance.reconcile')){failures++;throw Error('Controlled maintenance read unavailable');}return get(...args);};
+   if(sql.includes("a.kind='human_message'")&&sql.includes('SELECT a.id FROM agent_activations a')){
+    const all=statement.all.bind(statement);statement.all=(...args)=>{if(args[0]===agents[1].id&&new Error().stack.includes('context.contextRecoveryMaintenance.reconcile')){failures++;throw Error('Controlled maintenance read unavailable');}return all(...args);};
    }return statement;
   };
   try{

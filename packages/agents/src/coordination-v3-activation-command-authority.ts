@@ -209,6 +209,11 @@ export class CoordinationV3ActivationCommandAuthority {
         || (held && heldTaskDecisionRepairRuns(this.sqlite,input.projectId,[held.candidate_run_id]).has(held.candidate_run_id))) return {
         accepted:false,replayed:false,state:"not_retryable",rejectionReason:"not_terminal",
       };
+      const queued = original.state === 'pending' || original.state === 'retry_pending';
+      if ((this.sqlite.prepare(`SELECT ${unresolvedSteeringForActivationSql("@activationId", queued)} held`)
+        .get({activationId:original.id}) as {held:number}).held) return {
+        accepted:false,replayed:false,state:"not_retryable",rejectionReason:"not_terminal",
+      };
       const settingsHold=settingsTransitionDeliveryHolds(this.sqlite,input.projectId,[original.id]).get(original.id);
       if (settingsHold) {
         if ((!settingsHold.retryable && !input.reserveContextRecovery) || held || input.expectedRolloverAttemptId) return {
@@ -278,10 +283,6 @@ export class CoordinationV3ActivationCommandAuthority {
       let retryMayDuplicate = false;
       let providerAcknowledged = false;
       let retryable = original.state === "failed";
-      if ((this.sqlite.prepare(`SELECT ${unresolvedSteeringForActivationSql("@activationId")} held`)
-        .get({activationId:original.id}) as {held:number}).held) return {
-        accepted:false,replayed:false,state:"not_retryable",rejectionReason:"not_terminal",
-      };
       if (original.state === "outcome_unknown") {
         retryMayDuplicate = true;
         const recovery = this.sqlite.prepare(`

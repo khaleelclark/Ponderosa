@@ -1,9 +1,9 @@
-import { pendingPromptUnsubmittedSql, refusedSteeringAttemptSql, returnPendingSteering, unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
+import { returnPendingSteering, unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
 import { heldHumanRollovers, heldHumanRolloverKey } from "./coordination-v3-rollover-held-task.js";
 import { heldTaskDecisionRepairs } from "./coordination-v3-task-decision-repair-hold.js";
 import { settledSteeringDeliveries } from "./coordination-v3-steering-recovery-read.js";
 import { branchAdmissionHoldActivationSql } from "./branch-admission-hold.js";
-import { assistantMemoryRefreshUnsubmittedSql } from "./coordination-v3-transition-unsubmitted.js";
+import { assistantMemoryRefreshUnsubmittedSql, runUnsubmittedSql } from "./coordination-v3-transition-unsubmitted.js";
 import { assertCanonicalRefreshDispatch, canonicalRefreshCandidateEligible, canonicalRefreshLeaseSql, hasCanonicalRefreshReviewSql } from "./coordination-v3-canonical-refresh.js";
 import { chatArchiveActivationSql } from "./chat-archive.js";
 import {settingsTransitionActivationHoldSql} from './coordination-v3-settings-transition-hold.js';
@@ -83,7 +83,7 @@ const earlierAssetMaintenanceWaitSql = `EXISTS (
 
 // The lease selector and read-side classifications use the same durable
 // predicate. Previewing does not run asynchronous provider preflight.
-function runnableActivationSql(sqlite: Database.Database): string {
+function runnableActivationSql(sqlite: Database.Database, checkSteering = true): string {
   const branchTables = branchInstallationTables(sqlite);
   const installationFence = branchTables === "ready"
     ? `AND NOT ${branchInstallationHoldSql("a.agent_id", "CASE WHEN a.scope_key LIKE 'conversation:%' THEN substr(a.scope_key,14) END")}`
@@ -97,7 +97,7 @@ function runnableActivationSql(sqlite: Database.Database): string {
           AND NOT ${branchAdmissionHoldActivationSql(sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
-          AND NOT ${unresolvedSteeringForActivationSql('a.id')}
+          ${checkSteering ? `AND NOT ${unresolvedSteeringForActivationSql('a.id', true)}` : ''}
           AND ${canonicalRefreshLeaseSql('a')}
           ${installationFence}
           AND NOT ${generationExitHoldSql('a.agent_id',"CASE WHEN a.scope_key LIKE 'conversation:%' THEN substr(a.scope_key,14) END")}
@@ -182,9 +182,12 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
   agentIds?: readonly string[];
   activationIds?: readonly string[];
   now?: string;
-}, settledSteering?: ReadonlySet<string>): { activationId: string; agentId: string; scopeKey: string; engine?: string; deliveryKey?: string; eligibility: DeliveryEligibilityDto }[] {
+}, settledSteering?: ReadonlySet<string>, unresolvedDelivery?: ReadonlySet<string>): { activationId: string; agentId: string; scopeKey: string; engine?: string; deliveryKey?: string; eligibility: DeliveryEligibilityDto }[] {
   if (!(input.agentIds?.length || input.activationIds?.length)) return [];
   const now = input.now ?? new Date().toISOString();
+  const deliveryHold = unresolvedDelivery
+    ? 'a.id IN (SELECT value FROM json_each(@unresolvedDelivery))'
+    : unresolvedSteeringForActivationSql('a.id', true);
   const rows = sqlite.prepare(`
     SELECT a.id, a.agent_id, a.scope_key, a.state, a.updated_at, a.available_at,
       ${hasCanonicalRefreshReviewSql("a")} AS canonical_review,
@@ -199,11 +202,11 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
       CASE
         WHEN a.state='attached' THEN NULL
         WHEN ${settingsTransitionActivationHoldSql("a")} THEN 'settings_transition'
-        WHEN a.state='outcome_unknown' OR ${unresolvedSteeringForActivationSql('a.id')} THEN 'recovery_required'
+        WHEN a.state='outcome_unknown' OR ${deliveryHold} THEN 'recovery_required'
         WHEN ${pausedActivationSql} THEN 'scope_paused'
         WHEN NOT (${noActiveRunSql}) THEN 'current_run'
         WHEN ${earlierAssetMaintenanceWaitSql} THEN 'asset_maintenance'
-        WHEN (1=1 ${runnableActivationSql(sqlite)}) THEN NULL
+        WHEN (1=1 ${runnableActivationSql(sqlite, false)}) THEN NULL
         ELSE 'scheduler_hold'
       END AS reason
     FROM agent_activations a JOIN agents agent ON agent.id=a.agent_id AND agent.project_id=a.project_id
@@ -222,6 +225,7 @@ export function readSchedulerDeliveryEligibility(sqlite: Database.Database, inpu
     ORDER BY a.created_at, a.rowid
   `).all({
     now, projectId: input.projectId, scopeKey: input.scopeKey,
+    unresolvedDelivery: JSON.stringify([...(unresolvedDelivery ?? [])]),
     agentIds: JSON.stringify(input.agentIds ?? []), activationIds: JSON.stringify(input.activationIds ?? []),
   }) as { id: string; agent_id: string; scope_key: string; state: string; updated_at: string; available_at: string;
     maintenance_since: string | null; canonical_review: number; engine: string | null; delivery_key: string | null; reason: DeliveryEligibilityDto["reason"] | null }[];
@@ -300,10 +304,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
    * accounting rather than replaying its exact Activation. */
   canRetryUninjectedRun(runId: string): boolean {
     return Boolean(this.sqlite.prepare(`SELECT 1 FROM scheduler_runs run WHERE run.id=?
-      AND ((run.prompt_injection_state='not_injected' AND run.started_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM provider_inputs WHERE scheduler_run_id=run.id)
-      AND NOT EXISTS (SELECT 1 FROM scheduler_prompt_injections attempt WHERE attempt.run_id=run.id
-        AND NOT (attempt.kind='turn' AND ${pendingPromptUnsubmittedSql('attempt')} OR ${refusedSteeringAttemptSql('attempt')}))) OR ${assistantMemoryRefreshUnsubmittedSql('run')})`).get(runId));
+      AND (${runUnsubmittedSql('run')} OR ${assistantMemoryRefreshUnsubmittedSql('run')})`).get(runId));
   }
 
   recoverOrphanedRuns(
@@ -622,7 +623,7 @@ export class CoordinationV3SchedulerLeaseAuthority {
           AND NOT ${branchAdmissionHoldActivationSql(this.sqlite, "a")}
           AND ${heldSteeringRecovery}
           AND NOT ${settingsTransitionActivationHoldSql('a')}
-          AND NOT ${unresolvedSteeringForActivationSql('a.id')}
+          AND NOT ${unresolvedSteeringForActivationSql('a.id', true)}
           AND ${canonicalRefreshLeaseSql('a')}
           AND NOT EXISTS(SELECT 1 FROM provider_context_recovery_requests recovery WHERE recovery.agent_id=a.agent_id AND recovery.state='unsupported_fenced')
           AND NOT EXISTS(SELECT 1 FROM agent_run_pauses pause WHERE pause.agent_id=a.agent_id

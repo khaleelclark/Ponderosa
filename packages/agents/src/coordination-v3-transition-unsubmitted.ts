@@ -1,14 +1,13 @@
-import { refusedSteeringAttemptSql, refusedSteeringMemberSql } from "./coordination-v3-prompt-evidence.js";
+import { openingPromptUnsubmittedSql, refusedSteeringAttemptSql, refusedSteeringMemberSql } from "./coordination-v3-prompt-evidence.js";
 
 function noSubmissionSql(run:string):string {
   return `(${run}.prompt_injection_state='not_injected'
     AND NOT EXISTS(SELECT 1 FROM scheduler_prompt_injections injection WHERE injection.run_id=${run}.id
-      AND NOT (injection.kind='turn' AND injection.state IN ('pending','cancelled')
-        AND injection.submitted_at IS NULL AND injection.acknowledged_at IS NULL AND injection.provider_turn_id IS NULL
+      AND NOT (${openingPromptUnsubmittedSql('injection')}
         OR ${refusedSteeringAttemptSql('injection')})))`;
 }
 
-function runUnsubmittedSql(run:string):string {
+export function runUnsubmittedSql(run:string):string {
   return `(${noSubmissionSql(run)} AND ${run}.started_at IS NULL
     AND NOT EXISTS(SELECT 1 FROM provider_inputs input WHERE input.scheduler_run_id=${run}.id OR input.execution_id=${run}.id))`;
 }

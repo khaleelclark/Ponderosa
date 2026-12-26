@@ -6,6 +6,14 @@ export function pendingPromptUnsubmittedSql(attempt: string): string {
     AND ${attempt}.acknowledged_at IS NULL AND ${attempt}.provider_turn_id IS NULL)`;
 }
 
+/** Orphan recovery can close a never-submitted opening without changing its proof. */
+export function openingPromptUnsubmittedSql(attempt: string): string {
+  return `(${attempt}.kind='turn' AND ${attempt}.sequence=0
+    AND (${pendingPromptUnsubmittedSql(attempt)} OR (
+      ${attempt}.state='cancelled' AND ${attempt}.terminal_at IS NOT NULL AND ${attempt}.submitted_at IS NULL
+      AND ${attempt}.acknowledged_at IS NULL AND ${attempt}.provider_turn_id IS NULL)))`;
+}
+
 /** Cancelled steering is only negative evidence with a receipt for this exact member. */
 export function refusedSteeringMemberSql(attempt: string, member: string): string {
   return `(${attempt}.kind='steer' AND ${attempt}.state='cancelled'
@@ -33,13 +41,15 @@ export function unresolvedSteeringMemberSql(attempt: string, member: string): st
 }
 
 /** Avoid a legacy membership scan once the indexed backfill is complete. */
-export function unresolvedSteeringForActivationSql(activationId: string): string {
+export function unresolvedSteeringForActivationSql(activationId: string, includeUnknownOpening = false): string {
+  const unresolved = (member: string) => `(${unresolvedSteeringMemberSql('attempt', member)}
+    ${includeUnknownOpening ? "OR attempt.kind='turn' AND attempt.state='outcome_unknown'" : ""})`;
   return `(CASE WHEN (SELECT complete FROM prompt_injection_backfill WHERE singleton=1)=1 THEN EXISTS (
     SELECT 1 FROM prompt_injection_members member JOIN scheduler_prompt_injections attempt ON attempt.id=member.injection_id
-    WHERE member.activation_id=${activationId} AND ${unresolvedSteeringMemberSql('attempt', 'member.activation_id')}
+    WHERE member.activation_id=${activationId} AND ${unresolved('member.activation_id')}
   ) ELSE EXISTS (
     SELECT 1 FROM scheduler_prompt_injections attempt, json_each(attempt.activation_ids_json) member
-    WHERE member.value=${activationId} AND ${unresolvedSteeringMemberSql('attempt', 'member.value')}
+    WHERE member.value=${activationId} AND ${unresolved('member.value')}
   ) END)`;
 }
 

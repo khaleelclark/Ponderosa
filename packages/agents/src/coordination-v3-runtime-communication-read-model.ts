@@ -1,5 +1,5 @@
-import { unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
-import { deliveryInjectionOrder, mappedSteeringRecoveryJoins, mappedSteeringRecoverySettledSql } from "./coordination-v3-steering-recovery-read.js";
+import { unresolvedSteeringMemberSql } from "./coordination-v3-prompt-evidence.js";
+import { deliveryInjectionMembership, deliveryInjectionOrder, mappedSteeringRecoveryJoins, mappedSteeringRecoverySettledSql } from "./coordination-v3-steering-recovery-read.js";
 import { readSchedulerDeliveryEligibility } from "./coordination-v3-scheduler-lease-authority.js";
 import { settingsTransitionDeliveryHolds } from "./coordination-v3-settings-transition-hold.js";
 import {heldTaskDecisionRepairs,heldTaskDecisionRepairRuns} from './coordination-v3-task-decision-repair-hold.js';
@@ -586,18 +586,23 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           root.communication.sender.userId === "local-operator" && cancellationHashes.has(payloadHash({activationId:activation.id})),
       });
     }
-    // One membership scan per batch; enrich only the latest injection for each activation.
+    // Read history once per batch. Keep older uncertainty even when a later
+    // receipt is newer, and enrich only the latest attempt.
+    const { membership, activation: member } = deliveryInjectionMembership(this.sqlite);
     const latestInjections = (ids: string[]) => {
       const rows = ids.length ? this.sqlite.prepare(`
         WITH matches AS MATERIALIZED (
-          SELECT member.value AS activation_id, injection.id, injection.run_id, injection.kind,
+          SELECT ${member} AS activation_id, injection.id, injection.run_id, injection.kind,
             injection.state, injection.updated_at, injection.acknowledged_at,
-            ROW_NUMBER() OVER (PARTITION BY member.value
-              ORDER BY ${deliveryInjectionOrder}) AS receipt_rank
-          FROM scheduler_prompt_injections injection, json_each(injection.activation_ids_json) member
-          WHERE member.value IN (SELECT value FROM json_each(?))
+            ROW_NUMBER() OVER (PARTITION BY ${member}
+              ORDER BY ${deliveryInjectionOrder}) AS receipt_rank,
+            MAX(CASE WHEN injection.kind='steer' THEN ${unresolvedSteeringMemberSql('injection', member)} ELSE 0 END)
+              OVER (PARTITION BY ${member}) AS unresolved_steering,
+            MAX(injection.kind='turn' AND injection.state='outcome_unknown')
+              OVER (PARTITION BY ${member}) AS unknown_opening
+          ${membership}
         )
-        SELECT activation_id, id, run_id, kind, state, updated_at, acknowledged_at,
+        SELECT activation_id, id, run_id, kind, state, updated_at, acknowledged_at, unresolved_steering, unknown_opening,
           (SELECT operation.state FROM provider_operation_outbox operation
             WHERE operation.run_id = matches.run_id AND operation.operation = 'interrupt'
               AND operation.idempotency_key LIKE 'cancel:%'
@@ -609,7 +614,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
       `).all(JSON.stringify(ids)) as Array<{
         activation_id: string; id: string; run_id: string; kind: "turn" | "steer";
         state: string; updated_at: string; acknowledged_at: string | null;
-        execution_id: string | null; run_stop_operation_state: string | null;
+        execution_id: string | null; run_stop_operation_state: string | null; unresolved_steering: number; unknown_opening: number;
       }> : [];
       return new Map(rows.map(row => [row.activation_id, row]));
     };
@@ -624,10 +629,13 @@ export class CoordinationV3RuntimeCommunicationReadModel {
     })));
     const decisionRepairRuns = heldTaskDecisionRepairRuns(this.sqlite,projectId,[...new Set([...heldRollovers.values()].map(held=>held.candidate_run_id))]);
     const injections = latestInjections(selected.map(activation => activation.id));
-    const unresolvedSteering = new Set((this.sqlite.prepare(`
-      SELECT value id FROM json_each(?) selected WHERE ${unresolvedSteeringForActivationSql('selected.value')}
-    `).all(JSON.stringify(selected.map(activation => activation.id))) as Array<{id:string}>).map(row => row.id));
-    const settingsHolds = settingsTransitionDeliveryHolds(this.sqlite,projectId,selected.map(activation=>activation.id));
+    const unresolvedSteering = new Set([...injections.values()]
+      .filter(row => row.unresolved_steering).map(row => row.activation_id));
+    const unresolvedDelivery = new Set([...injections.values()]
+      .filter(row => row.unresolved_steering || row.unknown_opening).map(row => row.activation_id));
+    const settingsHolds = settingsTransitionDeliveryHolds(
+      this.sqlite,projectId,selected.map(activation=>activation.id),"human",unresolvedDelivery,
+    );
     const failures = this.deliveryProviderFailures(projectId, selected.map(activation => activation.id));
     const recoveries = new Map(selected.map(activation => {
       const injection = injections.get(activation.id);
@@ -656,7 +664,7 @@ export class CoordinationV3RuntimeCommunicationReadModel {
       recovery?.settled ? [activationId] : []));
     const pendingEligibility = new Map(readSchedulerDeliveryEligibility(this.sqlite, {
       projectId, activationIds: selected.filter(row => ["pending", "retry_pending", "attached", "outcome_unknown"].includes(row.state)).map(row => row.id),
-    }, settledSteering).map(row => [row.activationId, row.eligibility]));
+    }, settledSteering, unresolvedDelivery).map(row => [row.activationId, row.eligibility]));
     const recoveryInjections = latestInjections([...recoveries.values()].flatMap(recovery =>
       recovery?.recovery_activation_id ? [recovery.recovery_activation_id] : []));
     for (const [communicationEventId, latestByRecipient] of latestByCommunication) {
@@ -700,8 +708,8 @@ export class CoordinationV3RuntimeCommunicationReadModel {
           else {
             state = recovery.state === "wait_for_run" ? "waiting_for_run" : "recovery_queued";
           }
-        } else if (unresolvedSteering.has(activation.id) &&
-          (activation.state === "pending" || activation.state === "retry_pending" || activation.state === "failed")) state = "unconfirmed";
+        } else if ((unresolvedDelivery.has(activation.id) && ["pending", "retry_pending"].includes(activation.state)) ||
+          (unresolvedSteering.has(activation.id) && activation.state === "failed")) state = "unconfirmed";
         else if (activation.state === "failed") state = "failed";
         else if (activation.state === "consumed") state = "processed";
         else if (injection?.state === "acknowledged") state = "delivered";

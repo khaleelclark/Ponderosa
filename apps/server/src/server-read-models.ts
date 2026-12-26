@@ -169,8 +169,8 @@ export function createServerReadModels(context: ReadModelContext) {
         receipt.canRetry=true;
         continue;
       }
-      if(!recovery && independentProviderSwitchInput(store,agent,receipt.activationId) &&
-         interruptedProviderSwitch({store,coordinationV3,workspace},agent,boundary.scopeKey)) continue;
+      const independent=!recovery && interruptedProviderSwitch({store,coordinationV3,workspace},agent,boundary.scopeKey);
+      if(independent && independentProviderSwitchInput(store,agent,receipt.activationId,independent.resumesNative)) continue;
       receipt.contextRecoveryRequired={sourceRunId:boundary.sourceRunId,...(recovery?{recoveryId:recovery.id}:{})};
       if (receipt.eligibility) receipt.eligibility = { ...receipt.eligibility, state: "held", reason: "recovery_required" };
       delete receipt.canRetry;
@@ -914,7 +914,9 @@ export function createServerReadModels(context: ReadModelContext) {
         const agent = agentsById.get(agentId)!;
         const recovery = recoveryByAgent.get(agentId)!;
         const recoveryHeld = eligibility.state === "ready" && recovery.boundary?.scopeKey === scopeKey &&
-          !(recovery.independentlyAdmissible && independentProviderSwitchInput(store, agent, activationId));
+          !(recovery.independentlyAdmissible && independentProviderSwitchInput(
+            store, agent, activationId, recovery.independentlyAdmissible.resumesNative,
+          ));
         if (eligibility.state === "ready" && !recoveryHeld) candidates.add(agentId);
         if (!deliveryKey) continue;
         const { provider, schedulerWait } = readAdmission(agent, engine);

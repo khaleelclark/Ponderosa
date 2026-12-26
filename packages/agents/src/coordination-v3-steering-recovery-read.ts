@@ -36,8 +36,8 @@ export const mappedSteeringRecoverySettledSql =
 
 export const deliveryInjectionOrder = "injection.created_at DESC, injection.sequence DESC, injection.id DESC";
 
-export function settledSteeringDeliveries(db: Database.Database, activationIds: string[]): ReadonlySet<string> {
-  if (!activationIds.length) return new Set();
+/** Use the attachment-independent projection after its canonical backfill. */
+export function deliveryInjectionMembership(db: Database.Database) {
   const indexed = db.prepare("SELECT complete FROM prompt_injection_backfill WHERE singleton=1").pluck().get();
   const membership = indexed
     ? `FROM prompt_injection_members member
@@ -47,6 +47,12 @@ export function settledSteeringDeliveries(db: Database.Database, activationIds: 
         JOIN json_each(injection.activation_ids_json) member
         WHERE member.value IN (SELECT value FROM json_each(?))`;
   const activation = indexed ? "member.activation_id" : "member.value";
+  return { membership, activation };
+}
+
+export function settledSteeringDeliveries(db: Database.Database, activationIds: string[]): ReadonlySet<string> {
+  if (!activationIds.length) return new Set();
+  const { membership, activation } = deliveryInjectionMembership(db);
   const rows = db.prepare(`
     WITH latest AS (
       SELECT ${activation} AS activation_id, injection.id,

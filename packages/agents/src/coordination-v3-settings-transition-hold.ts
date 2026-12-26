@@ -1,3 +1,4 @@
+import { unresolvedSteeringForActivationSql } from "./coordination-v3-prompt-evidence.js";
 import { failedSettingsHandoffUnsubmittedSql, transitionUnsubmittedActivationSql } from "./coordination-v3-transition-unsubmitted.js";
 import type Database from "better-sqlite3";
 
@@ -138,14 +139,20 @@ export type SettingsTransitionDeliveryHold = {
  * exists. This query is batched across receipts. */
 export function settingsTransitionDeliveryHolds(
   db:Database.Database, projectId:string, activationIds:string[], mode:"human"|"request"="human",
+  unresolvedDelivery?: ReadonlySet<string>,
 ):Map<string,SettingsTransitionDeliveryHold> {
   const result=new Map<string,SettingsTransitionDeliveryHold>();
   if (!activationIds.length) return result;
+  const deliveryHold = unresolvedDelivery
+    ? 'a.id IN (SELECT value FROM json_each(@unresolvedDelivery))'
+    : unresolvedSteeringForActivationSql('a.id', true);
   const rows=db.prepare(`SELECT a.id,a.state,a.kind,a.prompt_class,
       EXISTS(SELECT 1 FROM activation_sources x JOIN runtime_communications m ON m.id=x.source_id
         WHERE x.activation_id=a.id AND x.source_kind='communication' AND m.project_id=a.project_id
           AND json_extract(m.sender_json,'$.kind')='user' AND json_extract(m.sender_json,'$.userId')='local-operator') AS operator_authored,
-      ${transitionUnsubmittedActivationSql('a')} AS unsubmitted,
+      CASE WHEN r.id IS NOT NULL OR EXISTS (SELECT 1 FROM activation_sources hold
+        WHERE hold.activation_id=a.id AND hold.source_kind='settings_transition_reservation_wait')
+        THEN ${transitionUnsubmittedActivationSql('a')} AND NOT (${deliveryHold}) ELSE 0 END AS unsubmitted,
       (SELECT x.source_id FROM activation_sources x WHERE x.activation_id=a.id
         AND x.source_kind='settings_transition_reservation_wait' ORDER BY x.source_id LIMIT 1) AS reservation,
       ag.active_session_id,ag.active_session_contract_hash,
@@ -169,9 +176,10 @@ export function settingsTransitionDeliveryHolds(
         AND json_extract(h.payload_json,'$.settingsTransition.activationId')=a.id)
     LEFT JOIN agent_activations handoff ON handoff.id=source.activation_id AND handoff.kind='context_rollover_handoff'
       AND json_extract(handoff.payload_json,'$.settingsTransition.activationId')=a.id
-    WHERE a.project_id=? AND a.id IN (SELECT value FROM json_each(?))
+    WHERE a.project_id=@projectId AND a.id IN (SELECT value FROM json_each(@activationIds))
     ORDER BY a.id,r.created_at,r.id,handoff.created_at,handoff.id`)
-    .all(projectId,JSON.stringify([...new Set(activationIds)])) as Array<{
+    .all({projectId,activationIds:JSON.stringify([...new Set(activationIds)]),
+      unresolvedDelivery:JSON.stringify([...(unresolvedDelivery ?? [])])}) as Array<{
       id:string;state:string;kind:string;prompt_class:string;operator_authored:number;unsubmitted:number;reservation:string|null;active_session_id:string|null;active_session_contract_hash:string|null;
       rollover_id:string|null;rollover_state:string|null;handoff_event_id:string|null;replacement_run_id:string|null;
       handoff_id:string|null;handoff_state:string|null;old_session_id:string|null;old_contract_hash:string|null;rollover_attached:number;rollover_unsubmitted:number;

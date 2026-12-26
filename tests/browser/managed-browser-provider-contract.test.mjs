@@ -8,7 +8,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { AgentStore } from '../../packages/agents/dist/index.js';
+import { CoordinationV3ContextRecoveryAuthority } from '../../packages/agents/dist/coordination-v3-context-recovery-authority.js';
+import { AgentStore, CoordinationV3Store } from '../../packages/agents/dist/index.js';
 import { CAPABILITY_IDS, PONDEROSA_BROWSER_TOOLS, PONDEROSA_COMPUTER_USE_TOOL, computerUseWithoutManagedBrowser } from '../../packages/core/dist/index.js';
 import { encodeSessionTools } from '../../packages/engines/dist/ponderosa-mcp-contract.js';
 import { until, withFixture } from '../shared/fixture.mjs';
@@ -300,3 +301,396 @@ test('cold-off Assistant, Workspace worker and managed teammate share the browse
     assert.deepEqual(browser.includedTools, []);
   }, { onProviderOpen: options => launches.set(options.agentId, options) });
 });
+
+for (const recovery of ['explicit', 'later seed', 'later seed missing source', 'automatic', 'changed instructions', 'replacement lost acknowledgment', 'cancel after reconstruction', 'cancel after reconstruction missing source', 'missing steering proof', 'revoked steering proof', 'late steering proof']) {
+  test(`installation off handles an uncertain Codex generation with ${recovery} recovery`, { timeout: 45_000 }, async t => {
+    const previous = process.env.PONDEROSA_MANAGED_BROWSER;
+    t.after(() => {
+      if (previous === undefined) delete process.env.PONDEROSA_MANAGED_BROWSER;
+      else process.env.PONDEROSA_MANAGED_BROWSER = previous;
+    });
+    process.env.PONDEROSA_MANAGED_BROWSER = 'on';
+    let store, native;
+    const turns = async () => (await native.requests()).filter(row => row.method === 'turn/start');
+    await withFixture(t, async f => {
+      const chat = await f.createChat('Retired contract with a held outcome');
+      const agent = await f.createIdleAgent(chat, 'Codex');
+      f.ok(await f.api('PATCH', '/api/workspace/preferences', { contextRolloverEnabled: false }));
+      await f.send(agent.id, 'Record the accepted synthetic inventory.');
+      const opening = await until(async () => (await turns())[0], 'accepted old-generation opening');
+      const sessionId = opening.params.threadId;
+      const checkSteeringProof = recovery.endsWith('steering proof');
+      await native.sendTool('ponderosa_message', { text: 'The synthetic inventory is ready.' }, { threadId: sessionId, keepTurnOpen: checkSteeringProof });
+      if (checkSteeringProof) {
+        await until(async () => (await f.detail(agent.id)).messages.some(message => message.text === 'The synthetic inventory is ready.'), 'exact opening reply');
+      } else {
+        await f.settled(agent.id);
+        await native.loseNextTurnAcknowledgement();
+      }
+      const unknown = await f.send(agent.id, 'Unknown write marker requiring reconciliation.', checkSteeringProof ? { activeRunDelivery: 'steer' } : {});
+      if (checkSteeringProof) {
+        await until(() => store.sqlite.prepare("SELECT 1 FROM scheduler_prompt_injections WHERE kind='steer' AND state='outcome_unknown'").get(), 'uncertain steer');
+        await native.sendTool('ponderosa_team_directory', {}, { threadId: sessionId });
+        await f.settled(agent.id);
+      }
+      const boundary = await until(() => store.uncertainProviderContextRecoveryBoundary(agent.id), 'retained uncertain generation');
+      assert.equal(boundary.providerSessionId, sessionId);
+      const snapshot = () => ({
+        attempts: store.sqlite.prepare('SELECT * FROM scheduler_prompt_injections WHERE run_id=? ORDER BY id').all(boundary.sourceRunId),
+        replies: store.sqlite.prepare('SELECT * FROM required_reply_obligations WHERE run_id=? ORDER BY source_activation_id').all(boundary.sourceRunId),
+        owner: store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId),
+      });
+      const heldSource = snapshot();
+      assert.equal(heldSource.owner.status, checkSteeringProof ? 'completed' : 'outcome_unknown');
+      const nativeOpens = async () => (await native.requests()).filter(frame =>
+        ['thread/start','thread/resume','thread/compact/start'].includes(frame.method));
+      const opensBeforeRetirement = (await nativeOpens()).length;
+      process.env.PONDEROSA_MANAGED_BROWSER = 'off';
+      await f.reopen();
+      if (recovery !== 'automatic') {
+        const response = await f.api('POST', `/api/agents/${agent.id}/context-recoveries`, {
+          idempotencyKey: randomUUID(), expectedSessionId: sessionId, expectedSourceRunId: boundary.sourceRunId,
+          expectedToolContractHash: boundary.toolContractHash, acknowledgeUnknownEffects: true,
+        });
+        assert.equal(response.status, 409);
+        assert.equal(response.body.request.sourceRunId, boundary.sourceRunId);
+      }
+      if (checkSteeringProof) {
+        const corruptSteer = () => assert.equal(store.sqlite.prepare(`UPDATE agent_activations
+          SET payload_json=json_set(payload_json,'$.communication.eventId','contradictory-fixture-event')
+          WHERE id=?`).run(unknown.deliveryId).changes, 1);
+        const authority = CoordinationV3ContextRecoveryAuthority.prototype;
+        const pendingInputs = authority.pendingMaintenanceInputIds;
+        let sawMaintenanceInput = false;
+        t.mock.method(authority, 'pendingMaintenanceInputIds', function(input, firstOnly) {
+          const ids = pendingInputs.call(this, input, firstOnly);
+          if (input.agentId === agent.id && ids.length) sawMaintenanceInput = true;
+          return ids;
+        });
+        let reserved = false;
+        let rolloverId;
+        if (recovery === 'missing steering proof') {
+          corruptSteer();
+        } else if (recovery === 'late steering proof') {
+          const requestRollover = CoordinationV3Store.prototype.requestContextRollover;
+          t.mock.method(CoordinationV3Store.prototype, 'requestContextRollover', function(input) {
+            const result = requestRollover.call(this, input);
+            if (input.agentId === agent.id && input.recoveryReconstruction) {
+              corruptSteer();
+              reserved = true;
+              rolloverId = result.rollover.id;
+            }
+            return result;
+          });
+        } else {
+          const reserve = authority.reserveRetiredBrowserReconstruction;
+          t.mock.method(authority, 'reserveRetiredBrowserReconstruction', function(agentId, id, proof) {
+            reserve.call(this, agentId, id, proof);
+            if (agentId === agent.id) {
+              corruptSteer();
+              reserved = true;
+            }
+          });
+        }
+        const later = await f.send(agent.id, 'Independent work while steering proof is unavailable.');
+        await until(() => sawMaintenanceInput && (recovery === 'missing steering proof' || reserved), 'explicit hold evaluated by canonical maintenance');
+        const otherChat = await f.createChat('Unrelated recovery control');
+        const other = await f.createIdleAgent(otherChat, 'Control Codex');
+        await f.send(other.id, 'Reply in an independent Chat.');
+        const control = await until(async () => (await turns()).find(frame =>
+          JSON.stringify(frame.params.input).includes('Reply in an independent Chat.')), 'other Chat proceeds');
+        await native.sendTool('ponderosa_message', { text: 'Control completed.' }, { threadId: control.params.threadId });
+        await f.settled(other.id);
+        await f.reopen();
+        const held = new CoordinationV3Store(store.sqlite).contextRecovery.active(agent.id);
+        assert.ok(held, 'explicit recovery remains held');
+        assert.equal(Boolean(held.progress?.retiredBrowserReconstruction), reserved);
+        assert.equal(held.progress?.reconstructionRolloverId, rolloverId);
+        assert.equal(store.resumeSessionId(agent.id), sessionId);
+        assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(later.deliveryId).state, 'pending');
+        assert.deepEqual(snapshot(), heldSource);
+        assert.deepEqual((await nativeOpens()).slice(opensBeforeRetirement).map(frame => frame.method), ['thread/start']);
+        assert.equal((await turns()).length, 2, 'only the old opening and the unrelated control produced turns');
+        return;
+      }
+      if (recovery === 'explicit') await f.reopen();
+      if (recovery === 'replacement lost acknowledgment') await native.loseNextTurnAcknowledgement();
+      if (recovery === 'changed instructions')
+        f.ok(await f.api('PATCH', `/api/conversations/${chat.id}`, { instructions: 'Use revised instructions.' }));
+      const input = 'Answer the separate question about synthetic inventory categories.';
+      let cancelledTarget;
+      if (recovery.startsWith('cancel after reconstruction')) {
+        const lease = CoordinationV3Store.prototype.leaseNextRun;
+        const leaseGate = t.mock.method(CoordinationV3Store.prototype, 'leaseNextRun', function(options) {
+          if (options.expectedActivationId && store.sqlite.prepare(
+            "SELECT 1 FROM provider_context_recovery_requests WHERE state='dismissed' AND json_extract(progress_json,'$.retiredBrowserReconstruction.activationId')=?"
+          ).get(options.expectedActivationId)) return undefined;
+          return lease.call(this, options);
+        });
+        const held = await f.send(agent.id, 'Cancelled synthetic inventory instruction.', { activeRunDelivery: 'queue' });
+        cancelledTarget = held;
+        await until(()=>store.sqlite.prepare(
+          "SELECT 1 FROM provider_context_recovery_requests WHERE agent_id=? AND state='dismissed' AND json_extract(progress_json,'$.retiredBrowserReconstruction.activationId')=?"
+        ).get(agent.id,held.deliveryId),'retirement completed before the new Send acquires a lease');
+        const cancelPath = `/api/agents/${agent.id}/queued-messages/${held.deliveryId}/cancel`;
+        const cancelKey = randomUUID();
+        const cancelResult = f.ok(await f.api('POST', cancelPath, { idempotencyKey: cancelKey }));
+        assert.equal(cancelResult.message.communicationEventId, held.communicationEventId);
+        assert.equal(cancelResult.cancelled, true);
+        assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(held.deliveryId).state, 'cancelled');
+        leaseGate.mock.restore();
+        t.diagnostic('Exact cancellation returned HTTP 200 before any Run lease.');
+        await f.reopen();
+        assert.equal(f.ok(await f.api('POST', cancelPath, { idempotencyKey: cancelKey })).replayed, true);
+        assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(held.deliveryId).state, 'cancelled');
+        assert.equal(store.sqlite.prepare('SELECT COUNT(*) AS count FROM scheduler_run_activations WHERE activation_id=?').get(held.deliveryId).count, 0);
+        assert.equal((await turns()).length, 2);
+        assert.deepEqual(snapshot(), heldSource);
+      }
+      const deliveryKey = randomUUID();
+      const first = await f.send(agent.id, input, { idempotencyKey: deliveryKey });
+      const duplicate = await f.send(agent.id, input, { idempotencyKey: deliveryKey });
+      assert.equal(duplicate.communicationEventId, first.communicationEventId);
+      assert.equal(duplicate.deliveryId, first.deliveryId);
+      if (recovery === 'changed instructions') {
+        const otherChat = await f.createChat('Independent control');
+        const other = await f.createIdleAgent(otherChat, 'Other Codex');
+        await f.send(other.id, 'Reply in the unrelated Chat.');
+        const otherStart = await until(async () => (await turns())[2], 'ordinary input proceeds in the unrelated Chat');
+        assert.match(JSON.stringify(otherStart.params.input), /Reply in the unrelated Chat/);
+        await native.sendTool('ponderosa_message', {text:'The other Chat completed.'}, {threadId:otherStart.params.threadId});
+        await f.settled(other.id);
+        assert.equal((await turns()).length, 3);
+        assert.equal(store.resumeSessionId(agent.id), sessionId);
+        assert.deepEqual(snapshot(), heldSource);
+        assert.equal(store.sqlite.prepare("SELECT state FROM provider_context_recovery_requests WHERE agent_id=?").get(agent.id).state, 'unsupported_fenced');
+        return;
+      }
+      const fresh = await until(async () => (await turns())[2], 'exact independent input in a fresh browser-off provider session');
+      assert.notEqual(fresh.params.threadId, sessionId);
+      if (cancelledTarget) {
+        assert.doesNotMatch(JSON.stringify(fresh.params.input), /Cancelled synthetic inventory instruction/);
+        assert.ok(!JSON.stringify(fresh.params.input).includes(cancelledTarget.communicationEventId));
+      }
+      assert.ok(JSON.stringify(fresh.params.input).includes(input));
+      assert.doesNotMatch(JSON.stringify(fresh.params.input), /Unknown write marker requiring reconciliation/);
+      assert.ok(!JSON.stringify(fresh.params.input).includes(unknown.communicationEventId));
+      const opens = (await nativeOpens()).slice(opensBeforeRetirement);
+      assert.deepEqual(opens.map(frame => frame.method), ['thread/start']);
+      checkOffTools(opens[0].params.dynamicTools, opens[0].params.developerInstructions);
+      const reconstructed = store.sqlite.prepare('SELECT state,progress_json FROM provider_context_recovery_requests WHERE agent_id=?').get(agent.id);
+      assert.equal(reconstructed.state, 'dismissed');
+      const progress = JSON.parse(reconstructed.progress_json);
+      assert.equal(progress.phase, 'canonical_reconstructed');
+      assert.equal(progress.nativeInvoked, undefined);
+      assert.equal(progress.sourceWork, 'held_unknown');
+      assert.equal(progress.retiredBrowserReconstruction.activationId, cancelledTarget?.deliveryId ?? first.deliveryId);
+      const attempts = () => store.sqlite.prepare(`SELECT a.state,i.state AS injectionState,i.submitted_at,i.acknowledged_at
+        FROM agent_activations a JOIN scheduler_run_activations attached ON attached.activation_id=a.id
+        JOIN scheduler_prompt_injections i ON i.run_id=attached.run_id AND i.kind='turn'
+        AND EXISTS(SELECT 1 FROM json_each(i.activation_ids_json) WHERE value=a.id)
+        WHERE a.id=? AND i.submitted_at IS NOT NULL`).all(first.deliveryId);
+      if (recovery === 'replacement lost acknowledgment') {
+        const uncertain = await until(() => {
+          const rows = attempts();
+          return rows.length === 1 && rows[0].state === 'outcome_unknown' && rows;
+        }, 'exact ambiguous fresh input');
+        assert.equal(uncertain[0].injectionState, 'outcome_unknown');
+        assert.equal(uncertain[0].acknowledged_at, null);
+        await f.reopen();
+        assert.deepEqual(attempts(), uncertain);
+        assert.deepEqual(snapshot(), heldSource);
+        assert.equal((await turns()).length, 3);
+        return;
+      }
+      const reply = 'The unrelated classification has one result.';
+      await native.sendTool('ponderosa_message', { text: reply }, { threadId: fresh.params.threadId });
+      await f.settled(agent.id, [boundary.sourceRunId]);
+      await f.reopen();
+      assert.equal((await turns()).length, 3);
+      assert.deepEqual(snapshot(), heldSource);
+      const admitted = attempts();
+      assert.equal(admitted.length, 1);
+      assert.equal(admitted[0].state, 'consumed');
+      assert.equal(admitted[0].injectionState, 'acknowledged');
+      assert.ok(admitted[0].acknowledged_at);
+      assert.notEqual(first.communicationEventId, unknown.communicationEventId);
+      assert.equal((await f.detail(agent.id)).messages.filter(message => message.text === reply).length, 1);
+      if (recovery.startsWith('later seed') || cancelledTarget) {
+        assert.equal(store.resumeSessionId(agent.id), fresh.params.threadId);
+        assert.ok(store.clearResumeSession(agent.id, 'tool_contract_changed'));
+        const missingSource = recovery.endsWith('missing source');
+        if (missingSource) {
+          assert.equal(store.sqlite.prepare("DELETE FROM activation_sources WHERE activation_id=? AND source_kind='communication'")
+            .run(cancelledTarget?.deliveryId ?? unknown.deliveryId).changes, 1);
+          await f.reopen();
+        }
+        const originalState = () => store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(unknown.deliveryId);
+        const heldState = originalState();
+        const laterAttempts = id => store.sqlite.prepare('SELECT run_id FROM scheduler_run_activations WHERE activation_id=?').all(id);
+        const laterText = 'One more independently seeded classification.';
+        const laterInput = await f.send(agent.id, laterText);
+        assert.notEqual(laterInput.deliveryId, unknown.deliveryId);
+        assert.notEqual(laterInput.communicationEventId, unknown.communicationEventId);
+        const outcome = await until(async () => (await turns())[3] || store.sqlite.prepare(`SELECT 1 FROM activation_sources
+          WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'`).get(laterInput.deliveryId),
+          'later exact provider input or durable source proof hold');
+        if (missingSource) {
+          assert.equal(outcome.method, undefined, 'missing opening source must hold before any later wire turn');
+          assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(laterInput.deliveryId).state, 'pending');
+          await f.reopen();
+          assert.equal((await turns()).length, 3);
+          assert.deepEqual(laterAttempts(laterInput.deliveryId), []);
+          assert.deepEqual((await nativeOpens()).slice(opensBeforeRetirement).map(frame => frame.method), ['thread/start']);
+        } else {
+          assert.equal(outcome.method, 'turn/start');
+          assert.notEqual(outcome.params.threadId, fresh.params.threadId);
+          assert.notEqual(outcome.params.threadId, sessionId);
+          const packet = JSON.stringify(outcome.params.input);
+          assert.ok(packet.includes(laterText));
+          const leaksId = packet.includes(unknown.communicationEventId);
+          const leaksText = packet.includes('Unknown write marker requiring reconciliation');
+          t.diagnostic(JSON.stringify({ heldCommunicationInLaterInput: leaksId, heldOpeningTextInLaterInput: leaksText }));
+          assert.equal(leaksId, false, 'held canonical Communication ID must stay out of the later seed');
+          assert.equal(leaksText, false, 'held opening text must stay out of the later seed');
+          if (cancelledTarget) {
+            assert.ok(!packet.includes(cancelledTarget.communicationEventId), 'cancelled Communication ID must stay out of the later seed');
+            assert.doesNotMatch(packet, /Cancelled synthetic inventory instruction/);
+            assert.deepEqual(laterAttempts(cancelledTarget.deliveryId), []);
+            assert.equal(store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(cancelledTarget.deliveryId).state, 'cancelled');
+          }
+          await native.sendTool('ponderosa_message', { text: 'One more result.' }, { threadId: outcome.params.threadId });
+          await f.settled(agent.id, [boundary.sourceRunId]);
+          await f.reopen();
+          assert.equal((await turns()).length, 4);
+          assert.equal(laterAttempts(laterInput.deliveryId).length, 1);
+          assert.deepEqual((await nativeOpens()).slice(opensBeforeRetirement).map(frame => frame.method), ['thread/start', 'thread/start']);
+        }
+        assert.deepEqual(originalState(), heldState);
+        assert.deepEqual(snapshot(), heldSource);
+      }
+
+    }, {
+      storeFactory: dir => (store = new AgentStore(dir)),
+      nativeAdapterForEngine: async root => (native = await inertCodex(root, { advertiseModels: true, uniqueThreads: true })).adapter,
+    });
+  });
+}
+
+for (const debate of [true, false]) {
+  test(`retired browser recovery isolates four retained Codex Agents in a ${debate ? 'debate' : 'non-debate'} Chat`, { timeout: 90_000 }, async t => {
+    const previous = process.env.PONDEROSA_MANAGED_BROWSER;
+    t.after(() => {
+      if (previous === undefined) delete process.env.PONDEROSA_MANAGED_BROWSER;
+      else process.env.PONDEROSA_MANAGED_BROWSER = previous;
+    });
+    process.env.PONDEROSA_MANAGED_BROWSER = 'on';
+    let store, native;
+    const turns = async () => (await native.requests()).filter(frame => frame.method === 'turn/start');
+    const opens = async () => (await native.requests()).filter(frame =>
+      ['thread/start', 'thread/resume', 'thread/compact/start'].includes(frame.method));
+    await withFixture(t, async f => {
+      const chat = await f.createChat(debate ? 'Synthetic relocation debate' : 'Synthetic inventory reconciliation');
+      f.ok(await f.api('PATCH', '/api/workspace/preferences', { contextRolloverEnabled: false }));
+      const retained = [];
+      for (let index = 0; index < 4; index++) {
+        const agent = await f.createIdleAgent(chat, debate && index === 3 ? 'Moderator' : `Agent ${index}`);
+        const openingText = debate ? `Present relocation position ${index}.` : `Record inventory category ${index}.`;
+        await f.send(agent.id, openingText);
+        const opening = await until(async () => (await turns()).find(frame =>
+          JSON.stringify(frame.params.input).includes(openingText)), 'exact opening');
+        const sessionId = opening.params.threadId;
+        if (index === 3) {
+          const peerText = debate ? 'Challenge: reconsider the second relocation cost.' : 'Check the count on the second inventory sheet.';
+          await native.sendTool('ponderosa_message', {
+            intent: 'collaboration', recipientAgentIds: [retained[0].agent.id], text: peerText,
+          }, { threadId: sessionId, keepTurnOpen: true });
+          await until(() => store.sqlite.prepare(`SELECT 1 FROM agent_activations
+            WHERE agent_id=? AND json_extract(payload_json,'$.communication.text')=? AND state='pending'`)
+            .get(retained[0].agent.id, peerText), 'held peer follow-up');
+        }
+        const openingReply = `Opening reply for Agent ${index}.`;
+        await native.sendTool('ponderosa_message', { text: openingReply }, { threadId: sessionId, keepTurnOpen: index !== 3 });
+        await until(async () => (await f.detail(agent.id)).messages.some(message => message.text === openingReply), 'accepted opening reply');
+        const unknownText = `Unknown legacy instruction ${index}.`;
+        if (index === 3) {
+          await f.settled(agent.id);
+          await native.loseNextTurnAcknowledgement();
+          await f.send(agent.id, unknownText);
+        } else {
+          await f.send(agent.id, unknownText, { activeRunDelivery: 'steer' });
+          await until(() => store.sqlite.prepare(`SELECT 1 FROM scheduler_prompt_injections i
+            JOIN scheduler_runs r ON r.id=i.run_id WHERE r.agent_id=? AND i.kind='steer' AND i.state='outcome_unknown'`)
+            .get(agent.id), 'unknown steer');
+          await native.sendTool('ponderosa_team_directory', {}, { threadId: sessionId });
+        }
+        const boundary = await until(() => store.uncertainProviderContextRecoveryBoundary(agent.id), 'retained boundary');
+        assert.equal(boundary.providerSessionId, sessionId);
+        const snapshot = () => ({
+          run: store.sqlite.prepare('SELECT * FROM scheduler_runs WHERE id=?').get(boundary.sourceRunId),
+          inputs: store.sqlite.prepare('SELECT * FROM scheduler_prompt_injections WHERE run_id=? ORDER BY id').all(boundary.sourceRunId),
+          replies: store.sqlite.prepare('SELECT * FROM required_reply_obligations WHERE run_id=? ORDER BY source_activation_id').all(boundary.sourceRunId),
+        });
+        const old = snapshot();
+        assert.equal(old.run.status, index === 3 ? 'outcome_unknown' : 'completed');
+        retained.push({ agent, boundary, sessionId, snapshot, old });
+      }
+      const peer = () => store.sqlite.prepare(`SELECT id,state FROM agent_activations WHERE agent_id=? AND kind='ordinary_message'`)
+        .all(retained[0].agent.id);
+      const peerBefore = peer();
+      assert.equal(peerBefore.length, 1);
+      assert.equal(peerBefore[0].state, 'pending');
+
+      const missing = retained[0];
+      // Remove the saved opening's prompt evidence while preserving all delivery receipts.
+      const packet = store.acceptedProviderSessionInput(missing.agent.id, true);
+      assert.ok(packet.exactSystemPrompt);
+      assert.equal(store.sqlite.prepare("UPDATE provider_inputs SET provider_system_prompt='' WHERE execution_id=?")
+        .run(packet.executionId).changes, 1);
+      const startsBeforeCutover = (await turns()).length;
+      const opensBeforeCutover = (await opens()).length;
+      process.env.PONDEROSA_MANAGED_BROWSER = 'off';
+      await f.reopen();
+      const freshInputs = [];
+      for (const [index, { agent }] of retained.entries()) {
+        const text = `Independent after-retirement instruction ${index}.`;
+        const key = randomUUID();
+        const sent = await f.send(agent.id, text, { idempotencyKey: key });
+        freshInputs.push({ sent, text, key });
+      }
+      const state = id => store.sqlite.prepare('SELECT state FROM agent_activations WHERE id=?').get(id)?.state;
+      await until(() => store.sqlite.prepare(`SELECT 1 FROM activation_sources
+        WHERE activation_id=? AND source_kind='settings_transition_reservation_wait'`).get(freshInputs[0].sent.deliveryId),
+      'the missing packet holds only its owner');
+      for (const [index, { agent, sessionId }] of retained.entries()) {
+        if (index === 0) continue;
+        const { text, sent, key } = freshInputs[index];
+        const fresh = await until(async () => (await turns()).slice(startsBeforeCutover).find(frame =>
+          JSON.stringify(frame.params.input).includes(text)), 'independent input on fresh generation');
+        assert.notEqual(fresh.params.threadId, sessionId);
+        assert.doesNotMatch(JSON.stringify(fresh.params.input), /Unknown legacy instruction/);
+        const reply = `Fresh canonical reply ${index}.`;
+        await native.sendTool('ponderosa_message', { text: reply }, { threadId: fresh.params.threadId });
+        await until(() => store.sqlite.prepare(`SELECT 1 FROM scheduler_run_activations member
+          JOIN scheduler_runs run ON run.id=member.run_id WHERE member.activation_id=? AND run.status='completed'`)
+          .get(sent.deliveryId), 'exact fresh Run completed');
+        assert.equal(state(sent.deliveryId), 'consumed');
+        assert.equal((await f.detail(agent.id)).messages.filter(item => item.text === reply).length, 1);
+        assert.equal((await f.send(agent.id, text, { idempotencyKey: key })).deliveryId, sent.deliveryId);
+      }
+      await f.reopen();
+      assert.equal(state(freshInputs[0].sent.deliveryId), 'pending');
+      assert.equal(store.resumeSessionId(missing.agent.id), missing.sessionId);
+      assert.deepEqual(peer(), peerBefore);
+      for (const { snapshot, old } of retained) assert.deepEqual(snapshot(), old);
+      const replacementOpens = (await opens()).slice(opensBeforeCutover);
+      assert.deepEqual(replacementOpens.map(frame => frame.method), Array(3).fill('thread/start'));
+      for (const { params } of replacementOpens) checkOffTools(params.dynamicTools, params.developerInstructions);
+      assert.equal((await turns()).length - startsBeforeCutover, 3);
+      t.diagnostic('Four retained Agents: three exact fresh starts, one missing-evidence hold, one held peer follow-up, zero old-session reopen or replay.');
+    }, {
+      storeFactory: dir => (store = new AgentStore(dir)),
+      nativeAdapterForEngine: async root => (native = await inertCodex(root, { advertiseModels: true, uniqueThreads: true })).adapter,
+    });
+  });
+}
